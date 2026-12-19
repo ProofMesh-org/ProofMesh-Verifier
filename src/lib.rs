@@ -1,53 +1,26 @@
-//! Offline envelope validation only. No jobs, network, or authoritative verdicts.
-use serde::{Deserialize, Serialize};
+//! Offline envelope validation, execution lease queue, and receipt state
+//! machine for the standalone ProofMesh Verifier (`#1`/`#3`).
+//!
+//! Offline mode never issues a passing verdict; trusted verdicts require an
+//! explicit process-local [`queue::TrustPolicy`] that is never persisted.
+
+pub mod protocol;
+pub mod queue;
+
+use crate::protocol::{Request, MAX_PREVIEW_BYTES};
 use serde_json::{json, Value};
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    schema_version: u8,
-    request_id: String,
-    project_id: String,
-    bench_id: String,
-    manifest_version: String,
-    work_id: String,
-    work_version: u64,
-    delivery_id: String,
-    capability: String,
-    environment_id: String,
-    content_sha256: String,
-}
-
-fn identifier(value: &str) -> bool {
-    (1..=128).contains(&value.len())
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_:.".contains(&c))
-}
-
+/// Validate a versioned verification request offline without issuing a verdict.
 pub fn preview(bytes: &[u8]) -> Option<Value> {
-    let req: Request = serde_json::from_slice(bytes).ok()?;
-    if req.schema_version != 1
-        || req.work_version == 0
-        || ![
-            &req.request_id,
-            &req.project_id,
-            &req.bench_id,
-            &req.manifest_version,
-            &req.work_id,
-            &req.delivery_id,
-            &req.capability,
-            &req.environment_id,
-        ]
-        .iter()
-        .all(|id| identifier(id))
-        || req.content_sha256.len() != 64
-        || !req
-            .content_sha256
-            .bytes()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-    {
+    if bytes.len() > MAX_PREVIEW_BYTES {
         return None;
     }
-    Some(json!({"request": req, "mode":"offline", "execution":"not_run", "verdict":null}))
+    let req: Request = serde_json::from_slice(bytes).ok()?;
+    req.validate().ok()?;
+    Some(json!({
+        "request": req,
+        "mode": "offline",
+        "execution": "not_run",
+        "verdict": null
+    }))
 }

@@ -1,15 +1,18 @@
 # ProofMesh Verifier
 
-独立验证服务的第一步是锁定输入与回执的关联关系。当前 CLI 只校验协议 v1 的元数据。读取单个不超过 16 KiB 的 JSON，检查标识、内容摘要格式和版本，拒绝未知字段。合法输入返回原请求、`execution=not_run` 和空判定。退出码 0 只表示输入合法。
+独立验证服务的离线协议校验、执行租约队列与回执状态机（关联 `#1` / `#3`）。
+
+- 默认无参数模式向后兼容：从 `stdin` 读取单个不超过 `16 KiB` 的 JSON，校验协议 v1 字段并返回 `execution=not_run`、`verdict=null`。
+- 队列子命令：`preview`、`enqueue`、`claim`、`renew`、`reap`、`complete`、`status`，使用跨进程锁与原子替换持久化到本地 `<state-dir>/queue.json`。
+- **信任边界**：默认离线模式永不签发 `passed` 回执；`--trusted-executor <worker_id>` 仅对当次进程生效，绝不落盘到 `queue.json`。
+- **执行与故障契约**：不透明 22 字节 `lease_id`、单调 `epoch` 与时钟保护、`InfraFault` 在 `max_attempts` 内自动重排、超时毒丸自动进入 `exhausted` 防止队头饥饿。
 
 ```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo run --locked --quiet < examples/lean4-proof.json
 cargo run --locked --quiet < examples/parity-725.json
 ```
 
-样例使用研究台 ID 的 UTF-8 字节作为合成产物。部署前还需验证实际产物摘要、身份、作业租约、执行环境及结果回放。目前无队列、网络、编译、证书或可信签发功能。v3 Worker 继续独立运行。
-
-## 协作
-
-使用 Rust 1.88+，建议在 Linux 运行。参见[主仓架构提案](https://github.com/ProofMesh-org/ProofMesh/issues/885)和[本仓首期任务](https://github.com/ProofMesh-org/ProofMesh-Verifier/issues/1)。开发变更请基于 `dev`，稳定基线保留在 `main`。
+参见 [docs/PARITY.md](docs/PARITY.md)、[docs/QUEUE_BRIDGE.md](docs/QUEUE_BRIDGE.md)、[主仓架构提案](https://github.com/ProofMesh-org/ProofMesh/issues/885) 与 [本仓 #1](https://github.com/ProofMesh-org/ProofMesh-Verifier/issues/1) / [#3](https://github.com/ProofMesh-org/ProofMesh-Verifier/issues/3)。开发变更请基于 `dev`，稳定基线保留在 `main`。

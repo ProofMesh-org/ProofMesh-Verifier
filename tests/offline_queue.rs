@@ -1,0 +1,340 @@
+use pm_verifier_contract::protocol::{
+    FailureClass, Outcome, Receipt, Request, LEASE_ID_LEN, MAX_IDENTIFIER_LEN, PARITY_CAPABILITIES,
+};
+use pm_verifier_contract::queue::{
+    CompleteResult, EnqueueResult, JobState, QueueError, QueueState, QueueStore, TrustPolicy,
+};
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "pm-verifier-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn sample_request(request_id: &str, capability: &str) -> Request {
+    Request {
+        schema_version: 1,
+        request_id: request_id.to_string(),
+        project_id: "proj-alpha".to_string(),
+        bench_id: "lean4-proof".to_string(),
+        manifest_version: "0.1.0".to_string(),
+        work_id: "work-1".to_string(),
+        work_version: 1,
+        delivery_id: "del-1".to_string(),
+        capability: capability.to_string(),
+        environment_id: "env-v1".to_string(),
+        content_sha256: "a".repeat(64),
+    }
+}
+
+#[test]
+fn max_len_ids_and_colon_separators_never_overflow_or_hijack_renew() {
+    let mut queue = QueueState::default();
+
+    // 128-byte request_id and 128-byte worker_id must succeed end-to-end.
+    let long_req_id = "r".repeat(MAX_IDENTIFIER_LEN);
+    let long_worker_id = "w".repeat(MAX_IDENTIFIER_LEN);
+    queue
+        .enqueue(sample_request(&long_req_id, "lean4:l1"))
+        .expect("enqueue 128B request_id");
+    let lease = queue
+        .claim(&long_worker_id, &[], 100, 30)
+        .expect("claim with 128B worker_id")
+        .expect("lease issued");
+    assert_eq!(lease.lease_id.len(), LEASE_ID_LEN);
+
+    let renewed = queue
+        .renew(&long_req_id, &lease.lease_id, &long_worker_id, 110, 40)
+        .expect("renew 128B ids");
+    assert_eq!(renewed.expires_at, 150);
+
+    let receipt = Receipt::from_request_and_lease(
+        &sample_request(&long_req_id, "lean4:l1"),
+        &renewed,
+        Outcome::NotRun,
+        None,
+        false,
+        None,
+    );
+    let done = queue
+        .complete(receipt, &TrustPolicy::offline_only(), 120)
+        .expect("complete 128B ids");
+    assert!(matches!(done, CompleteResult::Completed { .. }));
+
+    // Colon separator collision drill: (a, b:c) completed must never hijack (a:b, c) renew.
+    queue
+        .enqueue(sample_request("a", "lean4:l1"))
+        .expect("enqueue a");
+    queue
+        .enqueue(sample_request("a:b", "lean4:l1"))
+        .expect("enqueue a:b");
+
+    let lease_a = queue.claim("b:c", &[], 200, 30).unwrap().unwrap();
+    let rec_a = Receipt::from_request_and_lease(
+        &sample_request("a", "lean4:l1"),
+        &lease_a,
+        Outcome::NotRun,
+        None,
+        false,
+        None,
+    );
+    queue
+        .complete(rec_a, &TrustPolicy::offline_only(), 210)
+        .expect("complete a");
+    // Completed job must clear active_lease.
+    assert!(queue.status("a").unwrap().active_lease.is_none());
+
+    let lease_ab = queue.claim("c", &[], 220, 30).unwrap().unwrap();
+    assert_ne!(lease_a.lease_id, lease_ab.lease_id);
+    let renewed_ab = queue
+        .renew("a:b", &lease_ab.lease_id, "c", 230, 50)
+        .expect("renew a:b must not be hijacked by completed a");
+    assert_eq!(renewed_ab.expires_at, 280);
+}
+
+#[test]
+fn infra_fault_requeues_until_max_attempts_then_completes() {
+    let mut queue = QueueState::new(3).unwrap();
+    let req = sample_request("req-infra", "lab725:holdout-check");
+    queue.enqueue(req.clone()).unwrap();
+
+    // Attempt 1: ResourceLimit -> requeued with lease cleared.
+    let l1 = queue.claim("w1", &[], 10, 20).unwrap().unwrap();
+    let r1 = Receipt::from_request_and_lease(
+        &req,
+        &l1,
+        Outcome::InfraFault,
+        Some(FailureClass::ResourceLimit),
+        false,
+        Some("cgroup thread limit".into()),
+    );
+    let c1 = queue
+        .complete(r1, &TrustPolicy::offline_only(), 15)
+        .unwrap();
+    assert!(matches!(
+        c1,
+        CompleteResult::Requeued {
+            attempt: 1,
+            remaining_attempts: 2,
+            ..
+        }
+    ));
+    let s1 = queue.status("req-infra").unwrap();
+    assert_eq!(s1.state, JobState::Queued);
+    assert!(s1.active_lease.is_none());
+    assert!(s1.receipt.is_none());
+    assert_eq!(s1.attempt_history.len(), 1);
+
+    // Attempt 2 on a different worker: Environment fault -> requeued again.
+    let l2 = queue.claim("w2", &[], 20, 20).unwrap().unwrap();
+    assert!(l2.epoch > l1.epoch);
+    assert_eq!(l2.attempt, 2);
+    let r2 = Receipt::from_request_and_lease(
+        &req,
+        &l2,
+        Outcome::InfraFault,
+        Some(FailureClass::Environment),
+        false,
+        Some("container start failed".into()),
+    );
+    let c2 = queue
+        .complete(r2, &TrustPolicy::offline_only(), 25)
+        .unwrap();
+    assert!(matches!(
+        c2,
+        CompleteResult::Requeued {
+            attempt: 2,
+            remaining_attempts: 1,
+            ..
+        }
+    ));
+
+    // Attempt 3 reaches max_attempts=3 -> terminal Completed with history preserved.
+    let l3 = queue.claim("w3", &[], 30, 20).unwrap().unwrap();
+    assert!(l3.epoch > l2.epoch);
+    assert_eq!(l3.attempt, 3);
+    let r3 = Receipt::from_request_and_lease(
+        &req,
+        &l3,
+        Outcome::InfraFault,
+        Some(FailureClass::Timeout),
+        false,
+        Some("deadline reached".into()),
+    );
+    let c3 = queue
+        .complete(r3.clone(), &TrustPolicy::offline_only(), 35)
+        .unwrap();
+    assert!(matches!(c3, CompleteResult::Completed { .. }));
+    let s3 = queue.status("req-infra").unwrap();
+    assert_eq!(s3.state, JobState::Completed);
+    assert!(s3.active_lease.is_none());
+    assert_eq!(s3.attempt_history.len(), 3);
+    assert_eq!(s3.receipt, Some(r3));
+}
+
+#[test]
+fn ttl_zero_overflow_clock_rollback_and_poison_pill_exhaustion() {
+    let mut queue = QueueState::new(2).unwrap();
+    queue.enqueue(sample_request("poison", "lean4:l1")).unwrap();
+    queue
+        .enqueue(sample_request("healthy", "lean4:l1"))
+        .unwrap();
+
+    // ttl == 0 and u64::MAX + ttl overflow are rejected.
+    assert_eq!(queue.claim("w1", &[], 10, 0), Err(QueueError::InvalidTtl));
+    assert_eq!(
+        queue.claim("w1", &[], u64::MAX - 5, 10),
+        Err(QueueError::TimeOverflow)
+    );
+
+    // Attempt 1 & 2 on poison job expire without completion -> Exhausted.
+    let p1 = queue.claim("w1", &[], 100, 10).unwrap().unwrap();
+    assert_eq!(p1.request_id, "poison");
+    // Clock rollback must fail closed.
+    assert_eq!(
+        queue.renew("poison", &p1.lease_id, "w1", 99, 10),
+        Err(QueueError::ClockRollback {
+            last: 100,
+            provided: 99,
+        })
+    );
+    let p2 = queue.claim("w2", &[], 110, 10).unwrap().unwrap();
+    assert_eq!(p2.request_id, "poison");
+    assert!(p2.epoch > p1.epoch);
+
+    // At t=120 poison exceeds max_attempts=2 -> Exhausted; healthy job is claimed next.
+    let next = queue.claim("w3", &[], 120, 10).unwrap().unwrap();
+    assert_eq!(next.request_id, "healthy");
+    assert_eq!(queue.status("poison").unwrap().state, JobState::Exhausted);
+    assert_eq!(queue.status("poison").unwrap().attempt_history.len(), 2);
+}
+
+#[test]
+fn trust_boundary_not_run_trusted_false_and_replay_conflicts() {
+    let mut queue = QueueState::default();
+    let req = sample_request("req-trust", "lean4:certificate");
+    assert!(matches!(
+        queue.enqueue(req.clone()).unwrap(),
+        EnqueueResult::Enqueued { .. }
+    ));
+    assert!(matches!(
+        queue.enqueue(req.clone()).unwrap(),
+        EnqueueResult::Replayed { .. }
+    ));
+
+    // Mutating content_sha256 under same request_id conflicts.
+    let mut changed = req.clone();
+    changed.content_sha256 = "b".repeat(64);
+    assert!(matches!(
+        queue.enqueue(changed),
+        Err(QueueError::RequestConflict(_))
+    ));
+
+    let lease = queue.claim("w1", &[], 10, 30).unwrap().unwrap();
+
+    // NotRun with trusted=true is invalid protocol.
+    let bad_not_run =
+        Receipt::from_request_and_lease(&req, &lease, Outcome::NotRun, None, true, None);
+    assert!(matches!(
+        queue.complete(bad_not_run, &TrustPolicy::offline_only(), 15),
+        Err(QueueError::Protocol(_))
+    ));
+
+    // Passed in offline mode is rejected.
+    let pass_receipt =
+        Receipt::from_request_and_lease(&req, &lease, Outcome::Passed, None, true, None);
+    assert!(matches!(
+        queue.complete(pass_receipt.clone(), &TrustPolicy::offline_only(), 16),
+        Err(QueueError::UntrustedVerdict(_))
+    ));
+
+    // Wrong trusted executor is rejected.
+    let wrong_policy = TrustPolicy::with_trusted_executor("w2").unwrap();
+    assert!(matches!(
+        queue.complete(pass_receipt.clone(), &wrong_policy, 17),
+        Err(QueueError::UntrustedVerdict(_))
+    ));
+
+    // Matching process-local TrustPolicy accepts Passed and allows idempotent replay.
+    let good_policy = TrustPolicy::with_trusted_executor("w1").unwrap();
+    assert!(matches!(
+        queue
+            .complete(pass_receipt.clone(), &good_policy, 18)
+            .unwrap(),
+        CompleteResult::Completed { .. }
+    ));
+    assert!(matches!(
+        queue
+            .complete(pass_receipt.clone(), &good_policy, 19)
+            .unwrap(),
+        CompleteResult::Replayed { .. }
+    ));
+
+    // Conflicting receipt for completed job fails with ReceiptConflict.
+    let mut diff_receipt = pass_receipt;
+    diff_receipt.detail = Some("tampered".into());
+    assert!(matches!(
+        queue.complete(diff_receipt, &good_policy, 20),
+        Err(QueueError::ReceiptConflict(_))
+    ));
+}
+
+#[test]
+fn parity_capability_matrix_and_store_fail_closed_invariants() {
+    let mut queue = QueueState::default();
+    for (idx, cap) in PARITY_CAPABILITIES.iter().enumerate() {
+        let id = format!("cap-{idx}");
+        let req = sample_request(&id, cap);
+        queue.enqueue(req.clone()).unwrap();
+        let lease = queue
+            .claim("offline-worker", &[(*cap).to_string()], 10 + idx as u64, 30)
+            .unwrap()
+            .expect("capability matched");
+        let rec = Receipt::from_request_and_lease(&req, &lease, Outcome::NotRun, None, false, None);
+        let res = queue
+            .complete(rec, &TrustPolicy::offline_only(), 10 + idx as u64)
+            .unwrap();
+        assert!(matches!(res, CompleteResult::Completed { .. }));
+    }
+
+    // Tampered queue.json containing unknown `trusted_executor` field fails closed.
+    let dir = TempDir::new("tamper");
+    let store = QueueStore::in_state_dir(&dir.path);
+    fs::write(
+        store.queue_path(),
+        br#"{"schema_version":1,"max_attempts":3,"last_clock":0,"next_enqueue_seq":1,"next_lease_seq":1,"next_epoch":1,"jobs":{},"receipts":{},"trusted_executor":"w1"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        store.read(|_| Ok(())),
+        Err(QueueError::CorruptState(_))
+    ));
+
+    // Non-NotFound open error (queue.json is a directory) fails closed instead of empty queue.
+    let bad_dir = TempDir::new("is-dir");
+    fs::create_dir_all(bad_dir.path.join("queue.json")).unwrap();
+    let bad_store = QueueStore::in_state_dir(&bad_dir.path);
+    assert!(matches!(bad_store.read(|_| Ok(())), Err(QueueError::Io(_))));
+}
