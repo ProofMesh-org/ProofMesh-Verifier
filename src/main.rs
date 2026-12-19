@@ -1,4 +1,4 @@
-use pm_verifier_contract::protocol::{Receipt, Request, DEFAULT_MAX_ATTEMPTS, MAX_PREVIEW_BYTES};
+use pm_verifier_contract::protocol::{Receipt, Request, MAX_PREVIEW_BYTES};
 use pm_verifier_contract::queue::{QueueStore, TrustPolicy};
 use serde_json::json;
 use std::env;
@@ -74,8 +74,10 @@ fn run_enqueue(args: &[String]) -> Result<String, String> {
     let bytes = read_limited_stdin(MAX_PREVIEW_BYTES)?;
     let req: Request =
         serde_json::from_slice(&bytes).map_err(|err| format!("invalid request JSON: {err}"))?;
-    let store = QueueStore::with_max_attempts(&dir, max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS))
-        .map_err(|err| err.to_string())?;
+    let store = match max_attempts {
+        Some(n) => QueueStore::with_max_attempts(&dir, n).map_err(|err| err.to_string())?,
+        None => QueueStore::in_state_dir(&dir),
+    };
     let res = store
         .transact(|q| q.enqueue(req))
         .map_err(|err| err.to_string())?;

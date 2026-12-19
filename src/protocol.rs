@@ -335,6 +335,11 @@ impl Receipt {
                         "failed receipt requires failure_class=proof_rejected",
                     ));
                 }
+                if !self.trusted {
+                    return Err(ProtocolError::new(
+                        "failed verdict receipt must come from a trusted executor",
+                    ));
+                }
             }
             Outcome::InfraFault => {
                 if !matches!(

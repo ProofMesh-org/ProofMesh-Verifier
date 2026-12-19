@@ -20,7 +20,7 @@
 | --- | --- | --- | --- | --- |
 | `not_run` | `null`（禁止携带） | 必须 `false` | 进入终态 `completed` | 离线未执行 |
 | `passed` | `null`（禁止携带） | 必须 `true` 且命中当次进程 `TrustPolicy` | 进入终态 `completed` | `ok = true` |
-| `failed` | 必须 `proof_rejected` | `true` 时须命中 `TrustPolicy` | 进入终态 `completed`（不换 Worker 重试） | `LEAN_DIAG` |
+| `failed` | 必须 `proof_rejected` | 必须 `true` 且命中当次进程 `TrustPolicy` | 进入终态 `completed`（不换 Worker 重试） | `LEAN_DIAG` |
 | `infra_fault` | `resource_limit` / `timeout` / `environment` | `true` 时须命中 `TrustPolicy` | `attempts < max_attempts` 时清租约重排回 `queued`；达上限后入终态 `completed` | `RESOURCE_LIMIT` / `TRANSPORT` / `ENV_FAULT` |
 
 ## 边界说明

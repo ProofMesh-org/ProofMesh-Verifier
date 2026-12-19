@@ -311,3 +311,23 @@ fn multiprocess_concurrent_claim_issues_unique_leases_without_corruption() {
     assert_eq!(empty_count, 4);
     check_no_leftover_temps(&dir.path);
 }
+
+#[test]
+fn cli_rejects_mismatched_max_attempts_on_existing_queue() {
+    let dir = TempDir::new("max-attempts");
+    let sd = dir.path.to_str().unwrap();
+    let req1 = make_request_json("ma-1", "lean4:l1");
+    parse_stdout_json(&run_cli(
+        &["enqueue", "--state-dir", sd, "--max-attempts", "2"],
+        Some(&req1),
+    ));
+
+    let req2 = make_request_json("ma-2", "lean4:l1");
+    let mismatch = run_cli(
+        &["enqueue", "--state-dir", sd, "--max-attempts", "5"],
+        Some(&req2),
+    );
+    assert!(!mismatch.status.success());
+    let stderr = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(stderr.contains("max_attempts mismatch"), "{stderr}");
+}

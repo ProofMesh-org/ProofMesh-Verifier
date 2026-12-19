@@ -18,7 +18,7 @@
 use crate::protocol::{
     format_lease_id, is_valid_identifier, parse_lease_id_seq, ExecutionLease, FailureClass,
     Outcome, ProtocolError, Receipt, Request, DEFAULT_MAX_ATTEMPTS, MAX_ATTEMPTS_LIMIT,
-    MAX_QUEUE_FILE_BYTES, MAX_QUEUE_JOBS, MAX_QUEUE_RECEIPTS, SCHEMA_VERSION,
+    MAX_DETAIL_LEN, MAX_QUEUE_FILE_BYTES, MAX_QUEUE_JOBS, MAX_QUEUE_RECEIPTS, SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,12 +33,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(5);
+pub const DEFAULT_STALE_LOCK_AGE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueueError {
     Protocol(String),
     InvalidTtl,
     InvalidMaxAttempts(u32),
+    MaxAttemptsMismatch { existing: u32, requested: u32 },
     TimeOverflow,
     CounterOverflow(&'static str),
     ClockRollback { last: u64, provided: u64 },
@@ -62,6 +64,13 @@ impl fmt::Display for QueueError {
             Self::InvalidMaxAttempts(n) => write!(
                 f,
                 "max_attempts must be in 1..={MAX_ATTEMPTS_LIMIT}, got {n}"
+            ),
+            Self::MaxAttemptsMismatch {
+                existing,
+                requested,
+            } => write!(
+                f,
+                "queue max_attempts mismatch: existing={existing}, requested={requested}"
             ),
             Self::TimeOverflow => write!(f, "lease expiry timestamp overflow"),
             Self::CounterOverflow(name) => write!(f, "monotonic counter overflow: {name}"),
@@ -285,6 +294,7 @@ impl QueueState {
             ));
         }
 
+        let mut seen_enqueue_seqs = BTreeSet::new();
         for (key, job) in &self.jobs {
             job.request
                 .validate()
@@ -301,6 +311,23 @@ impl QueueState {
                     job.enqueue_seq
                 )));
             }
+            if !seen_enqueue_seqs.insert(job.enqueue_seq) {
+                return Err(QueueError::CorruptState(format!(
+                    "duplicate enqueue_seq {} on job '{key}'",
+                    job.enqueue_seq
+                )));
+            }
+            if job.attempts > self.max_attempts {
+                return Err(QueueError::CorruptState(format!(
+                    "job '{key}' attempts {} exceeds max_attempts {}",
+                    job.attempts, self.max_attempts
+                )));
+            }
+            if job.state == JobState::Completed && !self.receipts.contains_key(key) {
+                return Err(QueueError::CorruptState(format!(
+                    "completed job '{key}' is missing its receipt"
+                )));
+            }
             match (job.state, &job.active_lease) {
                 (JobState::Leased, Some(lease)) => {
                     lease
@@ -309,6 +336,12 @@ impl QueueState {
                     if lease.request_id != job.request.request_id {
                         return Err(QueueError::CorruptState(format!(
                             "job '{key}' lease request_id mismatch"
+                        )));
+                    }
+                    if lease.attempt != job.attempts {
+                        return Err(QueueError::CorruptState(format!(
+                            "job '{key}' lease attempt {} != job attempts {}",
+                            lease.attempt, job.attempts
                         )));
                     }
                     let seq = parse_lease_id_seq(&lease.lease_id)
@@ -332,6 +365,16 @@ impl QueueState {
                 (_, None) => {}
             }
             for rec in &job.attempt_history {
+                if rec.attempt == 0 || rec.epoch == 0 || !is_valid_identifier(&rec.worker_id) {
+                    return Err(QueueError::CorruptState(format!(
+                        "job '{key}' history has invalid attempt/epoch/worker_id"
+                    )));
+                }
+                if rec.detail.as_ref().is_some_and(|d| d.len() > MAX_DETAIL_LEN) {
+                    return Err(QueueError::CorruptState(format!(
+                        "job '{key}' history detail exceeds limit"
+                    )));
+                }
                 let seq = parse_lease_id_seq(&rec.lease_id).ok_or_else(|| {
                     QueueError::CorruptState(format!("job '{key}' history invalid lease_id"))
                 })?;
@@ -378,13 +421,18 @@ impl QueueState {
         Ok(())
     }
 
-    fn advance_clock(&mut self, now: u64) -> Result<(), QueueError> {
+    fn check_clock(&self, now: u64) -> Result<(), QueueError> {
         if now < self.last_clock {
             return Err(QueueError::ClockRollback {
                 last: self.last_clock,
                 provided: now,
             });
         }
+        Ok(())
+    }
+
+    fn advance_clock(&mut self, now: u64) -> Result<(), QueueError> {
+        self.check_clock(now)?;
         self.last_clock = now;
         Ok(())
     }
@@ -563,18 +611,19 @@ impl QueueState {
             return Err(QueueError::InvalidTtl);
         }
         let expires_at = now.checked_add(lease_ttl).ok_or(QueueError::TimeOverflow)?;
-        self.advance_clock(now)?;
+        self.check_clock(now)?;
 
+        // Validate job & active lease before mutating `last_clock` or `expires_at`.
         let job = self
             .jobs
-            .get_mut(request_id)
+            .get(request_id)
             .ok_or_else(|| QueueError::UnknownJob(request_id.to_string()))?;
         if job.state != JobState::Leased {
             return Err(QueueError::StaleLease(format!(
                 "job '{request_id}' is not actively leased"
             )));
         }
-        let Some(lease) = job.active_lease.as_mut() else {
+        let Some(lease) = job.active_lease.as_ref() else {
             return Err(QueueError::StaleLease(format!(
                 "job '{request_id}' has no active lease"
             )));
@@ -590,6 +639,15 @@ impl QueueState {
                 lease.expires_at
             )));
         }
+
+        self.last_clock = now;
+        let lease = self
+            .jobs
+            .get_mut(request_id)
+            .expect("job verified above")
+            .active_lease
+            .as_mut()
+            .expect("lease verified above");
         lease.expires_at = expires_at;
         Ok(lease.clone())
     }
@@ -602,7 +660,7 @@ impl QueueState {
         now: u64,
     ) -> Result<CompleteResult, QueueError> {
         receipt.validate()?;
-        self.advance_clock(now)?;
+        self.check_clock(now)?;
 
         let job = self
             .jobs
@@ -613,15 +671,12 @@ impl QueueState {
         }
 
         // Enforce process-local trust boundary before any state change or replay acceptance.
-        if receipt.trusted && !trust_policy.allows_executor(&receipt.worker_id) {
+        // Authoritative verdicts (`Passed` and `Failed`) always require an authorized executor.
+        if (receipt.trusted || matches!(receipt.outcome, Outcome::Passed | Outcome::Failed))
+            && !trust_policy.allows_executor(&receipt.worker_id)
+        {
             return Err(QueueError::UntrustedVerdict(format!(
                 "worker '{}' is not authorized by process-local trust policy",
-                receipt.worker_id
-            )));
-        }
-        if receipt.outcome == Outcome::Passed && !trust_policy.allows_executor(&receipt.worker_id) {
-            return Err(QueueError::UntrustedVerdict(format!(
-                "worker '{}' cannot issue passed verdict in offline mode",
                 receipt.worker_id
             )));
         }
@@ -629,17 +684,13 @@ impl QueueState {
         // Idempotent replay of an already-recorded terminal receipt.
         if let Some(existing) = self.receipts.get(&receipt.request_id) {
             if existing == &receipt {
-                return Ok(CompleteResult::Replayed {
-                    receipt: existing.clone(),
-                });
+                let replayed = existing.clone();
+                self.last_clock = now;
+                return Ok(CompleteResult::Replayed { receipt: replayed });
             }
             return Err(QueueError::ReceiptConflict(receipt.request_id));
         }
 
-        let job = self
-            .jobs
-            .get_mut(&receipt.request_id)
-            .expect("job verified above");
         if job.state != JobState::Leased {
             return Err(QueueError::StaleLease(format!(
                 "job '{}' is not actively leased",
@@ -669,8 +720,17 @@ impl QueueState {
             )));
         }
 
-        // Always clear active_lease on settlement or requeue so completed/requeued jobs
-        // can never retain stale lease handles.
+        let will_requeue = receipt.outcome == Outcome::InfraFault && job.attempts < self.max_attempts;
+        if !will_requeue && self.receipts.len() >= MAX_QUEUE_RECEIPTS {
+            return Err(QueueError::CapacityExceeded("receipts"));
+        }
+
+        // All preconditions verified — commit state transitions atomically in memory.
+        self.last_clock = now;
+        let job = self
+            .jobs
+            .get_mut(&receipt.request_id)
+            .expect("job verified above");
         job.active_lease = None;
         job.attempt_history.push(AttemptRecord {
             attempt: receipt.attempt,
@@ -683,8 +743,7 @@ impl QueueState {
             recorded_at: now,
         });
 
-        // InfraFault requeues while attempts remain, matching docs/PARITY.md.
-        if receipt.outcome == Outcome::InfraFault && job.attempts < self.max_attempts {
+        if will_requeue {
             job.state = JobState::Queued;
             return Ok(CompleteResult::Requeued {
                 request_id: receipt.request_id,
@@ -694,9 +753,6 @@ impl QueueState {
             });
         }
 
-        if self.receipts.len() >= MAX_QUEUE_RECEIPTS {
-            return Err(QueueError::CapacityExceeded("receipts"));
-        }
         job.state = JobState::Completed;
         self.receipts
             .insert(receipt.request_id.clone(), receipt.clone());
@@ -730,7 +786,40 @@ struct FileLockGuard {
 }
 
 impl FileLockGuard {
-    fn acquire(lock_path: PathBuf) -> Result<Self, QueueError> {
+    fn try_reap_stale(lock_path: &Path, stale_age: Duration) -> bool {
+        let Ok(meta) = fs::metadata(lock_path) else {
+            return false;
+        };
+        let Ok(modified) = meta.modified() else {
+            return false;
+        };
+        let Ok(elapsed) = modified.elapsed() else {
+            return false;
+        };
+        if elapsed < stale_age {
+            return false;
+        }
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let Some(name) = lock_path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        // Atomically rename before unlinking so concurrent recoverers never unlink a fresh lock.
+        let retired = lock_path.with_file_name(format!(
+            ".{name}.stale-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        if fs::rename(lock_path, &retired).is_ok() {
+            let _ = fs::remove_file(&retired);
+            return true;
+        }
+        false
+    }
+
+    fn acquire(lock_path: PathBuf, stale_age: Duration) -> Result<Self, QueueError> {
         if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| {
                 QueueError::Io(format!("create lock dir {}: {e}", parent.display()))
@@ -748,6 +837,9 @@ impl FileLockGuard {
                     return Ok(Self { path: lock_path });
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    if Self::try_reap_stale(&lock_path, stale_age) {
+                        continue;
+                    }
                     if Instant::now() >= deadline {
                         return Err(QueueError::LockTimeout(lock_path.display().to_string()));
                     }
@@ -839,12 +931,19 @@ pub struct QueueStore {
     queue_path: PathBuf,
     lock_path: PathBuf,
     default_max_attempts: u32,
+    explicit_max_attempts: Option<u32>,
+    stale_lock_age: Duration,
 }
 
 impl QueueStore {
     pub fn in_state_dir(state_dir: &Path) -> Self {
-        Self::with_max_attempts(state_dir, DEFAULT_MAX_ATTEMPTS)
-            .expect("default max_attempts is valid")
+        Self {
+            queue_path: state_dir.join("queue.json"),
+            lock_path: state_dir.join("queue.json.lock"),
+            default_max_attempts: DEFAULT_MAX_ATTEMPTS,
+            explicit_max_attempts: None,
+            stale_lock_age: DEFAULT_STALE_LOCK_AGE,
+        }
     }
 
     pub fn with_max_attempts(state_dir: &Path, max_attempts: u32) -> Result<Self, QueueError> {
@@ -855,11 +954,22 @@ impl QueueStore {
             queue_path: state_dir.join("queue.json"),
             lock_path: state_dir.join("queue.json.lock"),
             default_max_attempts: max_attempts,
+            explicit_max_attempts: Some(max_attempts),
+            stale_lock_age: DEFAULT_STALE_LOCK_AGE,
         })
+    }
+
+    pub fn with_stale_lock_age(mut self, age: Duration) -> Self {
+        self.stale_lock_age = age;
+        self
     }
 
     pub fn queue_path(&self) -> &Path {
         &self.queue_path
+    }
+
+    pub fn lock_path(&self) -> &Path {
+        &self.lock_path
     }
 
     fn load_unlocked(&self) -> Result<QueueState, QueueError> {
@@ -894,6 +1004,14 @@ impl QueueStore {
             QueueError::CorruptState(format!("parse {}: {e}", self.queue_path.display()))
         })?;
         state.validate_invariants()?;
+        if let Some(requested) = self.explicit_max_attempts {
+            if state.max_attempts != requested {
+                return Err(QueueError::MaxAttemptsMismatch {
+                    existing: state.max_attempts,
+                    requested,
+                });
+            }
+        }
         Ok(state)
     }
 
@@ -910,7 +1028,7 @@ impl QueueStore {
     where
         F: FnOnce(&QueueState) -> Result<T, QueueError>,
     {
-        let _guard = FileLockGuard::acquire(self.lock_path.clone())?;
+        let _guard = FileLockGuard::acquire(self.lock_path.clone(), self.stale_lock_age)?;
         let state = self.load_unlocked()?;
         f(&state)
     }
@@ -921,7 +1039,7 @@ impl QueueStore {
     where
         F: FnOnce(&mut QueueState) -> Result<T, QueueError>,
     {
-        let _guard = FileLockGuard::acquire(self.lock_path.clone())?;
+        let _guard = FileLockGuard::acquire(self.lock_path.clone(), self.stale_lock_age)?;
         let mut state = self.load_unlocked()?;
         let out = f(&mut state)?;
         self.save_unlocked(&state)?;
