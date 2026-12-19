@@ -48,8 +48,7 @@ fn parse_u32_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<u32, S
 
 fn run_preview() -> Result<String, String> {
     let bytes = read_limited_stdin(MAX_PREVIEW_BYTES)?;
-    let value =
-        pm_verifier_contract::preview(&bytes).ok_or_else(|| "invalid input".to_string())?;
+    let value = pm_verifier_contract::preview(&bytes).ok_or_else(|| "invalid input".to_string())?;
     serde_json::to_string(&value).map_err(|err| format!("serialize output failed: {err}"))
 }
 

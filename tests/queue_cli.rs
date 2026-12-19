@@ -122,7 +122,17 @@ fn trusted_executor_is_process_local_and_never_persisted() {
     let req1 = make_request_json("job-1", "lean4:l1-glue");
     parse_stdout_json(&run_cli(&["enqueue", "--state-dir", sd], Some(&req1)));
     let claim1 = parse_stdout_json(&run_cli(
-        &["claim", "--state-dir", sd, "--worker", "w1", "--now", "10", "--ttl", "30"],
+        &[
+            "claim",
+            "--state-dir",
+            sd,
+            "--worker",
+            "w1",
+            "--now",
+            "10",
+            "--ttl",
+            "30",
+        ],
         None,
     ));
     let lease1 = &claim1["lease"];
@@ -171,7 +181,17 @@ fn trusted_executor_is_process_local_and_never_persisted() {
     let req2 = make_request_json("job-2", "lean4:l1-glue");
     parse_stdout_json(&run_cli(&["enqueue", "--state-dir", sd], Some(&req2)));
     let claim2 = parse_stdout_json(&run_cli(
-        &["claim", "--state-dir", sd, "--worker", "w1", "--now", "20", "--ttl", "30"],
+        &[
+            "claim",
+            "--state-dir",
+            sd,
+            "--worker",
+            "w1",
+            "--now",
+            "20",
+            "--ttl",
+            "30",
+        ],
         None,
     ));
     let lease2 = &claim2["lease"];
@@ -197,12 +217,22 @@ fn trusted_executor_is_process_local_and_never_persisted() {
     .unwrap();
 
     let denied_offline = run_cli(
-        &["complete", "--state-dir", sd, "--now", "25", "--offline-only"],
+        &[
+            "complete",
+            "--state-dir",
+            sd,
+            "--now",
+            "25",
+            "--offline-only",
+        ],
         Some(&pass2),
     );
     assert!(!denied_offline.status.success());
 
-    let denied_no_flag = run_cli(&["complete", "--state-dir", sd, "--now", "26"], Some(&pass2));
+    let denied_no_flag = run_cli(
+        &["complete", "--state-dir", sd, "--now", "26"],
+        Some(&pass2),
+    );
     assert!(
         !denied_no_flag.status.success(),
         "flag-less complete must remain offline-only after prior --trusted-executor run"
@@ -211,7 +241,11 @@ fn trusted_executor_is_process_local_and_never_persisted() {
 
 fn check_no_leftover_temps(dir: &Path) {
     for entry in fs::read_dir(dir).expect("read state dir") {
-        let name = entry.expect("entry").file_name().to_string_lossy().to_string();
+        let name = entry
+            .expect("entry")
+            .file_name()
+            .to_string_lossy()
+            .to_string();
         assert!(!name.contains(".tmp-"), "leftover temp file: {name}");
         assert!(!name.ends_with(".lock"), "leftover lock file: {name}");
     }

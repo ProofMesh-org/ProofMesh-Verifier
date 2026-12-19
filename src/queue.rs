@@ -66,11 +66,17 @@ impl fmt::Display for QueueError {
             Self::TimeOverflow => write!(f, "lease expiry timestamp overflow"),
             Self::CounterOverflow(name) => write!(f, "monotonic counter overflow: {name}"),
             Self::ClockRollback { last, provided } => {
-                write!(f, "clock rollback rejected: last={last}, provided={provided}")
+                write!(
+                    f,
+                    "clock rollback rejected: last={last}, provided={provided}"
+                )
             }
             Self::CapacityExceeded(kind) => write!(f, "queue capacity exceeded for {kind}"),
             Self::RequestConflict(id) => {
-                write!(f, "request_id '{id}' already exists with different bindings")
+                write!(
+                    f,
+                    "request_id '{id}' already exists with different bindings"
+                )
             }
             Self::UnknownJob(id) => write!(f, "unknown request_id '{id}'"),
             Self::BindingMismatch(id) => {
@@ -180,8 +186,14 @@ pub struct QueueState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum EnqueueResult {
-    Enqueued { request_id: String, enqueue_seq: u64 },
-    Replayed { request_id: String, enqueue_seq: u64 },
+    Enqueued {
+        request_id: String,
+        enqueue_seq: u64,
+    },
+    Replayed {
+        request_id: String,
+        enqueue_seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

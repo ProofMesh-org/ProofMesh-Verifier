@@ -312,7 +312,9 @@ impl Receipt {
                     ));
                 }
                 if self.trusted {
-                    return Err(ProtocolError::new("not_run receipt cannot set trusted=true"));
+                    return Err(ProtocolError::new(
+                        "not_run receipt cannot set trusted=true",
+                    ));
                 }
             }
             Outcome::Passed => {
