@@ -376,11 +376,21 @@ fn hardening_stale_lock_recovery_atomic_errors_and_offline_failed_rejection() {
 
     // 2. Failed renew/complete with huge timestamp never poisons last_clock or active_lease.
     assert!(matches!(
-        queue.renew("req-fail-offline", &lease.lease_id, "wrong-worker", u64::MAX - 10, 5),
+        queue.renew(
+            "req-fail-offline",
+            &lease.lease_id,
+            "wrong-worker",
+            u64::MAX - 10,
+            5
+        ),
         Err(QueueError::StaleLease(_))
     ));
     assert_eq!(queue.last_clock, 10);
-    assert!(queue.status("req-fail-offline").unwrap().active_lease.is_some());
+    assert!(queue
+        .status("req-fail-offline")
+        .unwrap()
+        .active_lease
+        .is_some());
 
     // 3. Stale lockfile left by a crashed process is atomically recovered without deadlock.
     let dir = TempDir::new("stale-lock");

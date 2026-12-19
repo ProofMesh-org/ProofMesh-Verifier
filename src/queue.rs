@@ -370,7 +370,11 @@ impl QueueState {
                         "job '{key}' history has invalid attempt/epoch/worker_id"
                     )));
                 }
-                if rec.detail.as_ref().is_some_and(|d| d.len() > MAX_DETAIL_LEN) {
+                if rec
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| d.len() > MAX_DETAIL_LEN)
+                {
                     return Err(QueueError::CorruptState(format!(
                         "job '{key}' history detail exceeds limit"
                     )));
@@ -720,7 +724,8 @@ impl QueueState {
             )));
         }
 
-        let will_requeue = receipt.outcome == Outcome::InfraFault && job.attempts < self.max_attempts;
+        let will_requeue =
+            receipt.outcome == Outcome::InfraFault && job.attempts < self.max_attempts;
         if !will_requeue && self.receipts.len() >= MAX_QUEUE_RECEIPTS {
             return Err(QueueError::CapacityExceeded("receipts"));
         }
