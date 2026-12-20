@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "job_id": "example-runner-1",
+  "runner": "example-cli",
+  "config": {
+    "command": [
+      "echo",
+      "runner-v1"
+    ]
+  },
+  "config_sha256": "2616dca5d0907b11fd8576b968dc13ecc496ed0472c9fd91a9d0137e30025fcb",
+  "artifacts": []
+}

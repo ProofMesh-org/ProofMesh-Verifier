@@ -1,0 +1,589 @@
+//! Local checks in an already isolated, immutable Lean workspace.
+//! This adapter does not provision isolation, grant admission or emit L2 receipts.
+use crate::{guard, probe, LeanProbe, Limits, ProbeOutcome, TrustedBaseline};
+use pm_verifier_contract::{strict_lean_tokens, ExecutionClass};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+
+pub struct Verifier<'a> {
+    pub lean: &'a Path,
+    /// Use the pinned Lake environment for project imports.
+    pub lake: Option<&'a Path>,
+    pub directory: &'a Path,
+    pub baseline: TrustedBaseline<'a>,
+    pub memory_mb: u32,
+    pub threads: u16,
+    pub limits: Limits,
+    /// Stable path shared by all readers and builders of this Lake workspace.
+    pub workspace_lock: &'a Path,
+}
+
+/// Each signature comes from the evaluator and excludes the assignment.
+pub struct Module<'a> {
+    pub source: &'a str,
+    pub signatures: &'a [&'a str],
+    pub allowed_imports: &'a BTreeSet<String>,
+    pub target_module: Option<&'a str>,
+}
+
+#[derive(Debug)]
+pub struct Verdict {
+    pub ok: bool,
+    pub guard_ok: bool,
+    pub compiler_checked: bool,
+    pub execution_class: Option<ExecutionClass>,
+    pub diagnostic: String,
+    pub lean_error_digest: String,
+    pub elapsed: Duration,
+}
+impl Verdict {
+    pub fn counts_toward_job_outcome(&self) -> bool {
+        self.ok || self.execution_class == Some(ExecutionClass::LeanDiag)
+    }
+}
+
+fn frozen_type_expr(signature: &str) -> Option<String> {
+    let normalized = signature.replace("\r\n", "\n");
+    let rest = normalized.strip_prefix("theorem ")?;
+    let name = rest.split_whitespace().next()?;
+    let after_name = rest.strip_prefix(name)?.trim_start();
+    let mut depth = 0usize;
+    let mut colon_pos = None;
+    for (idx, ch) in after_name.char_indices() {
+        match ch {
+            '(' | '[' | '{' | '⦃' => depth += 1,
+            ')' | ']' | '}' | '⦄' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 && !after_name[idx..].starts_with(":=") => {
+                colon_pos = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let idx = colon_pos?;
+    let binders = after_name[..idx].trim();
+    let ty = after_name[idx + 1..].trim();
+    if ty.is_empty() {
+        return None;
+    }
+    if binders.is_empty() {
+        Some(format!("({ty})"))
+    } else {
+        Some(format!("(∀ {binders}, ({ty}))"))
+    }
+}
+
+fn frozen<'a>(visible: &str, signature: &'a str) -> Option<&'a str> {
+    let name = signature
+        .strip_prefix("theorem ")?
+        .split_whitespace()
+        .next()?;
+    if !probe::valid_declaration(name) || !signature.contains(':') {
+        return None;
+    }
+    let signature = signature.replace("\r\n", "\n");
+    let mut words = visible
+        .split(|ch: char| !ch.is_alphanumeric() && !matches!(ch, '_' | '.' | '\''))
+        .filter(|w| !w.is_empty())
+        .peekable();
+    let mut declarations = 0;
+    while let Some(token) = words.next() {
+        if matches!(token, "theorem" | "lemma" | "def" | "abbrev") && words.peek() == Some(&name) {
+            declarations += 1;
+        }
+    }
+    if declarations != 1 {
+        return None;
+    }
+    let matches = visible
+        .match_indices(&signature)
+        .filter(|(i, _)| {
+            let prefix = visible[..*i].rsplit('\n').next().unwrap_or("");
+            let tail = &visible[*i + signature.len()..];
+            prefix.trim_matches([' ', '\t']).is_empty()
+                && tail.starts_with(char::is_whitespace)
+                && tail
+                    .trim_start()
+                    .strip_prefix(":=")
+                    .is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+        })
+        .count();
+    (matches == 1).then_some(name)
+}
+
+/// Deliberately separate from a strict proof verdict. Placeholders may remain.
+#[derive(Debug)]
+pub struct TemplateResult {
+    pub elaborated: bool,
+    pub compiler_checked: bool,
+    pub guard_ok: bool,
+    pub execution_class: Option<ExecutionClass>,
+    pub diagnostic: String,
+    pub lean_error_digest: String,
+}
+
+fn mask_placeholders(source: &str) -> String {
+    let mut text = source.as_bytes().to_vec();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for (pos, _) in source.match_indices("sorry") {
+        if (pos == 0 || !word(text[pos - 1])) && text.get(pos + 5).is_none_or(|b| !word(*b)) {
+            text[pos..pos + 5].fill(b' ');
+        }
+    }
+    String::from_utf8(text).expect("only ASCII bytes replaced")
+}
+
+#[derive(Clone, Copy)]
+enum Check<'a> {
+    Strict,
+    #[cfg(target_os = "linux")]
+    Overlay(&'a crate::overlay::Prepared),
+    #[cfg(target_os = "linux")]
+    Preflight(crate::preflight::Toolkit<'a>),
+    Template,
+    Axioms(&'a str),
+    Environment,
+}
+
+impl Verifier<'_> {
+    /// Compile a fixed environment probe. A successful measurement is not an admission grant.
+    pub fn check_environment(
+        &self,
+        imports: &[&str],
+        stop: &AtomicBool,
+    ) -> Result<String, ExecutionClass> {
+        if imports.is_empty() || imports.len() > 1024 {
+            return Err(ExecutionClass::EnvFault);
+        }
+        let mut source = String::new();
+        let mut allowed = BTreeSet::new();
+        for name in imports {
+            if !name.is_ascii() || !probe::valid_declaration(name) || name.len() > 1024 {
+                return Err(ExecutionClass::EnvFault);
+            }
+            source.push_str(&format!("import {name}\n"));
+            allowed.insert((*name).to_owned());
+        }
+        source.push_str("theorem proofMeshSelfcheck : 1 + 1 = 2 := by decide");
+        let result = self.check(
+            &Module {
+                source: &source,
+                signatures: &["theorem proofMeshSelfcheck : 1 + 1 = 2"],
+                allowed_imports: &allowed,
+                target_module: None,
+            },
+            stop,
+            Check::Environment,
+        );
+        if result.ok {
+            Ok(self
+                .baseline
+                .lean_toolchain
+                .trim_start_matches("leanprover/lean4:v")
+                .into())
+        } else {
+            Err(match result.execution_class {
+                Some(ExecutionClass::ResourceLimit) => ExecutionClass::ResourceLimit,
+                Some(ExecutionClass::Transport) => ExecutionClass::Transport,
+                _ => ExecutionClass::EnvFault,
+            })
+        }
+    }
+
+    /// Independent AXIOMS lane. Require a visible local theorem, never just an imported name.
+    pub fn check_axioms(
+        &self,
+        source: &str,
+        target: &str,
+        allowed_imports: &BTreeSet<String>,
+        stop: &AtomicBool,
+    ) -> Verdict {
+        self.check(
+            &Module {
+                source,
+                signatures: &[],
+                allowed_imports,
+                target_module: Some(target),
+            },
+            stop,
+            Check::Axioms(target),
+        )
+    }
+
+    /// Run once and require independent axiom evidence for every frozen theorem.
+    pub fn verify(&self, module: &Module<'_>, stop: &AtomicBool) -> Verdict {
+        self.check(module, stop, Check::Strict)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn verify_with_overlays(
+        &self,
+        module: &Module<'_>,
+        overlays: &crate::overlay::Prepared,
+        stop: &AtomicBool,
+    ) -> Verdict {
+        self.check(module, stop, Check::Overlay(overlays))
+    }
+
+    /// L2 is never inferred from a strict L1 result. The operator supplies the
+    /// heavy-tier verifier configuration and a mandatory trusted guard launcher.
+    #[cfg(target_os = "linux")]
+    pub fn preflight(
+        &self,
+        module: &Module<'_>,
+        toolkit: crate::preflight::Toolkit<'_>,
+        stop: &AtomicBool,
+    ) -> Verdict {
+        self.check(module, stop, Check::Preflight(toolkit))
+    }
+
+    pub fn verify_template(&self, module: &Module<'_>, stop: &AtomicBool) -> TemplateResult {
+        let r = self.check(module, stop, Check::Template);
+        TemplateResult {
+            elaborated: r.ok,
+            compiler_checked: r.compiler_checked,
+            guard_ok: r.guard_ok,
+            execution_class: r.execution_class,
+            diagnostic: r.diagnostic,
+            lean_error_digest: r.lean_error_digest,
+        }
+    }
+
+    fn check(&self, module: &Module<'_>, stop: &AtomicBool, mode: Check<'_>) -> Verdict {
+        let template = matches!(mode, Check::Template);
+        use ExecutionClass::*;
+        let start = Instant::now();
+        let finish =
+            |guard_ok, compiler_checked, class: Option<ExecutionClass>, message: &str| Verdict {
+                ok: class.is_none() && guard_ok && compiler_checked,
+                guard_ok,
+                compiler_checked,
+                execution_class: class,
+                diagnostic: message.chars().take(4096).collect(),
+                lean_error_digest: message
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(300)
+                    .collect(),
+                elapsed: start.elapsed(),
+            };
+        if stop.load(Ordering::Acquire) {
+            return finish(true, false, Some(Transport), "verification cancelled");
+        }
+        if (module.signatures.is_empty() && !matches!(mode, Check::Axioms(_)))
+            || module.signatures.len() > 128
+            || module.signatures.iter().any(|s| s.len() > 16384)
+        {
+            return finish(
+                false,
+                false,
+                Some(EnvFault),
+                "invalid frozen declaration set",
+            );
+        }
+        let header = guard::check_import_header(
+            module.source,
+            Some(module.allowed_imports),
+            module.target_module,
+            guard::MAX_COMMUNITY_IMPORTS,
+        )
+        .expect("constant community limit");
+        if !header.errors.is_empty() {
+            return finish(false, false, Some(LeanDiag), &header.errors.join("\n"));
+        }
+        if module.source.contains("@[simp]") {
+            return finish(
+                false,
+                false,
+                Some(EnvFault),
+                "global simp normalization requires the legacy executor",
+            );
+        }
+        let issues = if matches!(mode, Check::Environment) {
+            Vec::new()
+        } else if template {
+            strict_lean_tokens(&mask_placeholders(module.source))
+        } else {
+            strict_lean_tokens(module.source)
+        };
+        if !issues.is_empty() {
+            return finish(false, false, Some(LeanDiag), &issues.join("\n"));
+        }
+        let visible = guard::mask_comments(module.source)
+            .expect("balanced header")
+            .replace("\r\n", "\n");
+        let mut names = BTreeSet::new();
+        let mut targets = Vec::new();
+        if let Check::Axioms(target) = mode {
+            if !probe::valid_declaration(target) {
+                return finish(false, false, Some(EnvFault), "invalid audit target");
+            }
+            if visible
+                .lines()
+                .filter(|line| {
+                    line.trim_start()
+                        .strip_prefix("theorem ")
+                        .is_some_and(|rest| rest.split_whitespace().next() == Some(target))
+                })
+                .count()
+                != 1
+            {
+                return finish(
+                    false,
+                    false,
+                    Some(LeanDiag),
+                    "expected exactly one local audit declaration",
+                );
+            }
+            targets.push(target);
+        }
+        let mut frozen_types = Vec::with_capacity(module.signatures.len());
+        for signature in module.signatures {
+            if !signature
+                .strip_prefix("theorem ")
+                .and_then(|s| s.split_whitespace().next())
+                .is_some_and(probe::valid_declaration)
+                || !signature.contains(':')
+            {
+                return finish(false, false, Some(EnvFault), "invalid frozen signature");
+            }
+            let Some(type_expr) = frozen_type_expr(signature) else {
+                return finish(false, false, Some(EnvFault), "invalid frozen signature");
+            };
+            let Some(name) = frozen(&visible, signature) else {
+                return finish(
+                    true,
+                    false,
+                    Some(LeanDiag),
+                    "expected exactly one frozen theorem signature",
+                );
+            };
+            if !names.insert(name) {
+                return finish(false, false, Some(EnvFault), "duplicate audit target");
+            }
+            targets.push(name);
+            frozen_types.push(type_expr);
+        }
+        let Some(qualified) = crate::scope::resolve(&visible, &targets) else {
+            return finish(
+                false,
+                false,
+                Some(EnvFault),
+                "unsupported or ambiguous declaration scope",
+            );
+        };
+        let targets = qualified.iter().map(String::as_str).collect::<Vec<_>>();
+        let frozen_checks: Vec<(&str, String)> =
+            if matches!(mode, Check::Environment | Check::Axioms(_)) {
+                Vec::new()
+            } else {
+                targets.iter().copied().zip(frozen_types).collect()
+            };
+        #[cfg(target_os = "linux")]
+        let _reader = match crate::workspace_lock(
+            self.workspace_lock,
+            false,
+            Limits {
+                timeout: self.limits.timeout.saturating_sub(start.elapsed()),
+                ..self.limits
+            },
+            stop,
+        ) {
+            Ok(Ok(lock)) => lock,
+            Ok(Err(crate::Termination::Cancelled)) => {
+                return finish(true, false, Some(Transport), "verification cancelled")
+            }
+            Ok(Err(_)) => {
+                return finish(
+                    true,
+                    false,
+                    Some(ResourceLimit),
+                    "workspace lock deadline exceeded",
+                )
+            }
+            Err(_) => return finish(true, false, Some(EnvFault), "workspace lock unavailable"),
+        };
+        let version = match self.baseline.checked_version(self.directory) {
+            Ok(v) => v,
+            Err(e) => return finish(true, false, Some(EnvFault), e),
+        };
+        let lean_path = match mode {
+            #[cfg(target_os = "linux")]
+            Check::Overlay(plan) => match plan.path_for(self) {
+                Some(path) => Some(path),
+                None => return finish(true, false, Some(EnvFault), "overlay evidence mismatch"),
+            },
+            _ => None,
+        };
+        let mut limits = self.limits;
+        #[cfg(target_os = "linux")]
+        if let Check::Preflight(toolkit) = mode {
+            let Some(target) = module.target_module else {
+                return finish(false, false, Some(EnvFault), "missing L2 target");
+            };
+            if targets.as_slice() != [target] || self.lake.is_none() {
+                return finish(
+                    false,
+                    false,
+                    Some(EnvFault),
+                    "L2 target or environment mismatch",
+                );
+            }
+            limits.timeout = limits.timeout.saturating_sub(start.elapsed());
+            match toolkit.check(module, target, limits, stop) {
+                Ok(bytes) => limits.output_bytes = limits.output_bytes.saturating_sub(bytes),
+                Err(class) => {
+                    return finish(
+                        true,
+                        false,
+                        Some(class),
+                        "Toolkit preflight did not complete",
+                    )
+                }
+            }
+            limits.timeout = self.limits.timeout;
+            if limits.output_bytes == 0 {
+                return finish(
+                    true,
+                    false,
+                    Some(ResourceLimit),
+                    "preflight diagnostic budget exhausted",
+                );
+            }
+        }
+        limits.timeout = limits.timeout.saturating_sub(start.elapsed());
+        if limits.timeout.is_zero() {
+            return finish(
+                true,
+                false,
+                Some(ResourceLimit),
+                "verification deadline exceeded",
+            );
+        }
+        let request = LeanProbe {
+            lean: self.lean,
+            directory: self.directory,
+            source: module.source,
+            declaration: targets[0],
+            memory_mb: self.memory_mb,
+            threads: self.threads,
+        };
+        let audit = if template {
+            probe::Audit::Template
+        } else {
+            probe::Audit::Strict(&targets)
+        };
+        let result = probe::execute_targets(
+            &request,
+            limits,
+            stop,
+            Some(version),
+            audit,
+            &frozen_checks,
+            if lean_path.is_some() { None } else { self.lake },
+            lean_path,
+        );
+        if stop.load(Ordering::Acquire) {
+            return finish(true, false, Some(Transport), "verification cancelled");
+        }
+        match result {
+            ProbeOutcome::Checked => finish(true, true, None, ""),
+            ProbeOutcome::Failed { class, diagnostic } => {
+                let message = diagnostic
+                    .lines()
+                    .filter(|line| !line.starts_with("ProofMeshSelfcheckLean:"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                finish(true, class == LeanDiag, Some(class), &message)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Verifier<'_> {
+    /// Only for modules in an operator-controlled Lake project. Lake owns its
+    /// incremental build cache. A zero exit without an object is not a build.
+    pub fn build_module(&self, name: &str, stop: &AtomicBool) -> ProbeOutcome {
+        use crate::Termination;
+        use pm_verifier_contract::ExecutionClass::*;
+        use std::ffi::OsStr;
+        let start = Instant::now();
+        let fail = |class, message: &str| ProbeOutcome::Failed {
+            class,
+            diagnostic: message.into(),
+        };
+        let Some(lake) = self.lake else {
+            return fail(EnvFault, "Lake unavailable");
+        };
+        if !name.is_ascii()
+            || !probe::valid_declaration(name)
+            || name.len() > guard::MAX_PROOF_BYTES
+            || !lake.is_absolute()
+        {
+            return fail(EnvFault, "invalid module build configuration");
+        }
+        let _writer = match crate::workspace_lock(self.workspace_lock, true, self.limits, stop) {
+            Ok(Ok(lock)) => lock,
+            Ok(Err(Termination::Cancelled)) => return fail(Transport, "build cancelled"),
+            Ok(Err(_)) => return fail(ResourceLimit, "workspace lock deadline exceeded"),
+            Err(_) => return fail(EnvFault, "workspace lock unavailable"),
+        };
+        let version = match self.baseline.checked_version(self.directory) {
+            Ok(v) => v,
+            Err(e) => return fail(EnvFault, e),
+        };
+        let target = format!("+{name}:olean");
+        let mut remaining = self.limits;
+        for args in [vec!["--version"], vec!["build", &target]] {
+            remaining.timeout = self.limits.timeout.saturating_sub(start.elapsed());
+            if remaining.timeout.is_zero() || remaining.output_bytes == 0 {
+                return fail(ResourceLimit, "module build budget exceeded");
+            }
+            let argv: Vec<_> = args.iter().map(OsStr::new).collect();
+            let Ok(out) = crate::run(lake, &argv, self.directory, b"", remaining, stop) else {
+                return fail(EnvFault, "Lake unavailable");
+            };
+            remaining.output_bytes -= out.diagnostic.len();
+            match out.termination {
+                Termination::Cancelled => return fail(Transport, "build cancelled"),
+                Termination::TimedOut | Termination::OutputLimit => {
+                    return fail(ResourceLimit, "module build budget exceeded")
+                }
+                Termination::Exited(status) if !status.success() => {
+                    return fail(EnvFault, "module build failed")
+                }
+                Termination::Exited(_) => {}
+            }
+            if args[0] == "--version"
+                && !String::from_utf8_lossy(&out.diagnostic)
+                    .trim_end()
+                    .ends_with(&format!("(Lean version {version})"))
+            {
+                return fail(EnvFault, "Lake toolchain mismatch");
+            }
+        }
+        let object = self
+            .directory
+            .join(".lake/build/lib/lean")
+            .join(name.replace('.', "/"))
+            .with_extension("olean");
+        if stop.load(Ordering::Acquire) {
+            return fail(Transport, "build cancelled");
+        }
+        if !object
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+            || self.baseline.checked_version(self.directory) != Ok(version)
+        {
+            return fail(EnvFault, "missing module object or changed baseline");
+        }
+        ProbeOutcome::Checked
+    }
+}

@@ -1,0 +1,26 @@
+[package]
+name = "pm-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "pm_worker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pm-worker"
+path = "src/main.rs"
+
+[dependencies]
+pm-verifier-contract = { path = "../.." }
+pm-executor = { path = "../pm-executor" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+getrandom.workspace = true

@@ -15,6 +15,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup default stable
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo fmt --check --all
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --bin pm-verifier-server --bin pm-worker

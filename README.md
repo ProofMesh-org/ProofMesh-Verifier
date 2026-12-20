@@ -1,15 +1,32 @@
 # ProofMesh Verifier
 
-独立验证服务的第一步是锁定输入与回执的关联关系。当前 CLI 只校验协议 v1 的元数据。读取单个不超过 16 KiB 的 JSON，检查标识、内容摘要格式和版本，拒绝未知字段。合法输入返回原请求、`execution=not_run` 和空判定。退出码 0 只表示输入合法。
+ProofMesh Verifier is an independent HTTP-only execution service. It has no dependency on the ProofMesh main database.
 
-```sh
-cargo test --locked
-cargo run --locked --quiet < examples/lean4-proof.json
-cargo run --locked --quiet < examples/parity-725.json
-```
+## Workspace
 
-样例使用研究台 ID 的 UTF-8 字节作为合成产物。部署前还需验证实际产物摘要、身份、作业租约、执行环境及结果回放。目前无队列、网络、编译、证书或可信签发功能。v3 Worker 继续独立运行。
+- pm-verifier-contract contains envelope, queue, receipt, HMAC, Lean and Lab Runner v1 types.
+- pm-executor is the migrated Lean executor with static sorry and axiom guards, scope and overlay support, cgroup/resource limits, certificates and probes.
+- pm-worker provides inventory paging, lease fencing, SQLite completion journaling, reconnect handling and the pm-executor client.
+- pm-verifier-server exposes the authenticated queue and health endpoint.
 
-## 协作
+Build both binaries with cargo build --locked --bin pm-verifier-server --bin pm-worker.
 
-使用 Rust 1.88+，建议在 Linux 运行。参见[主仓架构提案](https://github.com/ProofMesh-org/ProofMesh/issues/885)和[本仓首期任务](https://github.com/ProofMesh-org/ProofMesh-Verifier/issues/1)。开发变更请基于 `dev`，稳定基线保留在 `main`。
+## Secure startup
+
+The server binds to 127.0.0.1:8787 by default and refuses to start without tokens. Give each role its own token with --submit-token, --worker-token, --executor-token, and --admin-token. --trusted-executor WORKER_ID additionally requires the executor token. Non-loopback binding requires --allow-non-loopback-bind. Anonymous mode is limited to an explicitly requested loopback server and cannot enable trusted execution.
+
+    cargo run --locked --bin pm-verifier-server -- --state-dir ./verifier-state \
+      --submit-token "$SUBMIT_TOKEN" --worker-token "$WORKER_TOKEN" \
+      --executor-token "$EXECUTOR_TOKEN" --admin-token "$ADMIN_TOKEN" \
+      --trusted-executor worker-a --receipt-hmac-secret "$RECEIPT_SECRET"
+
+All mutating endpoints require JSON, have an 8 MiB request limit and a 30 second total request timeout. Bearer comparisons use constant-time equality. GET /healthz is public. Ordinary workers can claim, renew and send diagnostic receipts. Only an executor token, the configured executor identity, and a valid HMAC can submit a trusted passed or failed receipt.
+
+## End-to-end worker
+
+    cargo run --locked --bin pm-worker -- --url http://127.0.0.1:8787 \
+      --token "$EXECUTOR_TOKEN" --worker-id worker-a --lean /path/to/lean \
+      --workdir /path/to/sandbox --trusted-executor \
+      --hmac-secret "$RECEIPT_SECRET" --once
+
+Lean is optional in CI fixture tests. When installed, the worker uses the real Lean executable with the migrated bounded executor. See docs/CUTOVER_AND_WORKER_MIGRATION.md and docs/LAB_RUNNER_CONTRACT.md.

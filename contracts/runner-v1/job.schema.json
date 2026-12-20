@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://proofmesh.org/contracts/runner-v1/job.schema.json",
+  "title": "ProofMesh Lab Runner v1 job",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "job_id", "runner", "config", "config_sha256"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "job_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_:.\\-]{0,127}$"},
+    "runner": {"type": "string", "minLength": 1, "maxLength": 128},
+    "config": {},
+    "config_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "artifacts": {"type": "array", "maxItems": 256, "items": {"$ref": "#/$defs/artifact"}}
+  },
+  "$defs": {"artifact": {"type": "object", "additionalProperties": false, "required": ["path", "sha256"], "properties": {"path": {"type": "string", "pattern": "^[^/\\\\][^\\\\]*$"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}}
+}

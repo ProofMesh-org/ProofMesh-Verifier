@@ -1,11 +1,40 @@
-[package]
-name = "pm-verifier-contract"
-version = "0.1.0"
+[workspace]
+resolver = "2"
+members = [".", "crates/pm-executor", "crates/pm-worker", "crates/pm-verifier-server"]
+default-members = ["crates/pm-verifier-server", "crates/pm-worker"]
+
+[workspace.package]
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
-publish = false
 
-[dependencies]
+[workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+thiserror = "2"
+subtle = "2.6"
+hmac = "0.12"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "fs"] }
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["timeout", "limit", "trace"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+getrandom = "0.3"
+
+[package]
+name = "pm-verifier-contract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+hmac.workspace = true
