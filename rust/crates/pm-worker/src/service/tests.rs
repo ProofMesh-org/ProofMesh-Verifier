@@ -1,3 +1,4 @@
+use super::plan::DEFAULT_LEAN_MEMORY_MB;
 use super::{
     compute_renew_interval, parse_local_lean_config, parse_runner_allowlist_env,
     parse_runner_max_mem_bytes,
@@ -781,6 +782,23 @@ fn local_lean_config_rejects_partial_or_invalid_and_accepts_full_baseline() {
     assert_eq!(cfg.lake, Some(PathBuf::from("/opt/lean/bin/lake")));
     assert_eq!(cfg.timeout_secs, 90);
     assert_eq!(cfg.memory_mb, 2048);
+
+    let default_memory = |name: &'static str| match name {
+        "PM_VERIFY_LEAN_BIN" => Ok(Some("/opt/lean/bin/lean".to_owned())),
+        "PM_VERIFY_LAKE_BIN" => Ok(Some("/opt/lean/bin/lake".to_owned())),
+        "PM_VERIFY_LEAN_DIR" => Ok(Some(dir.path().display().to_string())),
+        "PM_VERIFY_LEAN_TOOLCHAIN" => Ok(Some("leanprover/lean4:v4.36.0".to_owned())),
+        "PM_VERIFY_LAKE_MANIFEST_SHA256" => Ok(Some(manifest_sha.clone())),
+        "PM_VERIFY_PROJECT_REVISION" => Ok(Some(rev.clone())),
+        _ => Ok(None),
+    };
+    assert_eq!(
+        parse_local_lean_config(default_memory)
+            .unwrap()
+            .unwrap()
+            .memory_mb,
+        DEFAULT_LEAN_MEMORY_MB
+    );
 }
 
 #[test]

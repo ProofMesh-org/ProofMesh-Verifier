@@ -30,7 +30,10 @@ use std::{
 
 const DEFAULT_LEAN_TIMEOUT_SECS: u64 = 60;
 const MAX_LEAN_TIMEOUT_SECS: u64 = 600;
-pub(super) const DEFAULT_LEAN_MEMORY_MB: u32 = 1024;
+// Mathlib imports routinely exceed 1 GiB during elaboration. Keep the
+// operator override, while making the default safe for the published
+// participant image and the remote payload path.
+pub(super) const DEFAULT_LEAN_MEMORY_MB: u32 = 8192;
 pub(super) const MIN_LEAN_MEMORY_MB: u32 = 256;
 pub(super) const MAX_LEAN_MEMORY_MB: u32 = 32_768;
 pub(super) const MAX_REMOTE_PAYLOAD_BYTES: u64 = 2_621_440;

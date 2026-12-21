@@ -813,6 +813,16 @@ struct FileLockGuard {
 }
 
 impl FileLockGuard {
+    #[cfg(target_os = "linux")]
+    fn owner_is_alive(pid: u32) -> bool {
+        Path::new("/proc").join(pid.to_string()).exists()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn owner_is_alive(_pid: u32) -> bool {
+        false
+    }
+
     fn try_reap_stale(lock_path: &Path, stale_age: Duration) -> bool {
         let Ok(meta) = fs::metadata(lock_path) else {
             return false;
@@ -825,6 +835,22 @@ impl FileLockGuard {
         };
         if elapsed < stale_age {
             return false;
+        }
+        // A transaction may legitimately hold the lock longer than the
+        // recovery age while compiling or fsyncing. Reaping by mtime alone
+        // can let a second writer replace the lock and lose the first writer's
+        // later snapshot. Old lock files without an owner marker remain
+        // recoverable after the stale age.
+        if let Ok(text) = fs::read_to_string(lock_path) {
+            if let Some(pid) = text
+                .strip_prefix("pid=")
+                .and_then(|value| value.lines().next())
+                .and_then(|value| value.trim().parse::<u32>().ok())
+            {
+                if Self::owner_is_alive(pid) {
+                    return false;
+                }
+            }
         }
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
@@ -861,6 +887,7 @@ impl FileLockGuard {
             {
                 Ok(mut file) => {
                     let _ = writeln!(file, "pid={}", std::process::id());
+                    let _ = file.sync_all();
                     return Ok(Self { path: lock_path });
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
@@ -1047,6 +1074,9 @@ impl QueueStore {
         let mut bytes = serde_json::to_vec_pretty(state)
             .map_err(|e| QueueError::Io(format!("serialize queue state: {e}")))?;
         bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_QUEUE_FILE_BYTES {
+            return Err(QueueError::CapacityExceeded("queue_file_bytes"));
+        }
         atomic_write_bytes(&self.queue_path, &bytes)
     }
 
@@ -1083,5 +1113,94 @@ impl QueueStore {
             self.save_unlocked(&state)?;
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_lock_is_not_reaped_while_owner_process_is_alive() {
+        let path = std::env::temp_dir().join(format!(
+            "pm-verifier-live-lock-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&path, format!("pid={}\n", std::process::id())).unwrap();
+        assert!(!FileLockGuard::try_reap_stale(&path, Duration::ZERO));
+        assert!(path.exists());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn stale_lock_with_dead_owner_is_reaped() {
+        let path = std::env::temp_dir().join(format!(
+            "pm-verifier-dead-lock-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&path, "pid=4294967295\n").unwrap();
+        assert!(FileLockGuard::try_reap_stale(&path, Duration::ZERO));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn oversized_queue_snapshot_is_rejected_before_replacing_previous_file() {
+        let state_dir = std::env::temp_dir().join(format!(
+            "pm-verifier-oversized-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = QueueStore::in_state_dir(&state_dir);
+        let mut state = QueueState::default();
+        let detail = "x".repeat(MAX_DETAIL_LEN);
+
+        for n in 1..=MAX_QUEUE_JOBS {
+            let id = format!("oversized-{n:04}");
+            let request = Request {
+                schema_version: SCHEMA_VERSION,
+                request_id: id.clone(),
+                project_id: "demo".into(),
+                bench_id: "lean4-proof".into(),
+                manifest_version: "1".into(),
+                work_id: id.clone(),
+                work_version: 1,
+                delivery_id: id,
+                capability: "lean4:l1".into(),
+                environment_id: "lean436".into(),
+                content_sha256: "a".repeat(64),
+            };
+            state.enqueue(request.clone()).unwrap();
+            let lease = state.claim("fixture", &[], n as u64, 60).unwrap().unwrap();
+            let receipt = Receipt::from_request_and_lease(
+                &request,
+                &lease,
+                Outcome::NotRun,
+                None,
+                false,
+                Some(detail.clone()),
+            );
+            state
+                .complete(receipt, &TrustPolicy::offline_only(), n as u64)
+                .unwrap();
+            if n % 50 == 0
+                && serde_json::to_vec_pretty(&state).unwrap().len() as u64 > MAX_QUEUE_FILE_BYTES
+            {
+                break;
+            }
+        }
+
+        assert!(serde_json::to_vec_pretty(&state).unwrap().len() as u64 > MAX_QUEUE_FILE_BYTES);
+        fs::write(store.queue_path(), b"previous-valid-snapshot").unwrap();
+        let error = store.save_unlocked(&state).unwrap_err();
+        assert_eq!(error, QueueError::CapacityExceeded("queue_file_bytes"));
+        assert_eq!(
+            fs::read(store.queue_path()).unwrap(),
+            b"previous-valid-snapshot"
+        );
+        let _ = fs::remove_dir_all(state_dir);
     }
 }
