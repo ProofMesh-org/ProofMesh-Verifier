@@ -1,0 +1,161 @@
+name: Deploy Production Draft Server
+
+on:
+  pull_request:
+    branches: [dev, main]
+    paths:
+      - '.github/workflows/deploy-production.yml'
+      - 'deploy/proofmesh-draft-deploy.sh'
+  workflow_dispatch:
+    inputs:
+      skip_tests:
+        description: 'Skip unit tests when commit already passed CI (fast production draft deploy)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production-draft-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install musl toolchain for static Linux x86_64 binary
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Install Rust stable with musl target
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: pm-draft-server-musl-release
+      - name: Validate receiver script syntax
+        run: bash -n deploy/proofmesh-draft-deploy.sh
+      - name: Run unit tests for pm-verifier-server
+        if: "!(github.event_name == 'workflow_dispatch' && inputs.skip_tests)"
+        run: cargo test --locked -p pm-verifier-server
+      - name: Build static pm-draft-server release binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo build --release --locked \
+            --target x86_64-unknown-linux-musl \
+            -p pm-verifier-server --bin pm-draft-server
+          target="target/x86_64-unknown-linux-musl/release/pm-draft-server"
+          file "$target"
+          if ldd "$target" 2>&1 | grep -q 'libc\.so'; then
+            echo "ERROR: $target unexpectedly linked dynamically against glibc" >&2
+            exit 1
+          fi
+      - name: Assemble release archive
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/draft-release-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage/bin"
+          install -m 0755 target/x86_64-unknown-linux-musl/release/pm-draft-server "$stage/bin/pm-draft-server"
+          strip --strip-all "$stage/bin/pm-draft-server"
+          file "$stage/bin/pm-draft-server"
+          if ldd "$stage/bin/pm-draft-server" 2>&1 | grep -q 'libc\.so'; then
+            echo "ERROR: stripped pm-draft-server unexpectedly linked against glibc" >&2
+            exit 1
+          fi
+          (cd "$stage" && sha256sum bin/pm-draft-server > bin/pm-draft-server.sha256)
+          GZIP=-9 tar -czf "$RUNNER_TEMP/pm-draft-release.tar.gz" -C "$stage" .
+          ls -lh "$RUNNER_TEMP/pm-draft-release.tar.gz"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pm-draft-production-release
+          path: ${{ runner.temp }}/pm-draft-release.tar.gz
+          retention-days: 1
+
+  deploy:
+    needs: [build]
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: prod-deploy
+    concurrency:
+      group: deploy-production-draft-ssh
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pm-draft-production-release
+          path: ${{ runner.temp }}
+      - name: Deploy production pm-draft-server archive over SSH
+        env:
+          PRODUCTION_HOST: ${{ secrets.PRODUCTION_HOST }}
+          PRODUCTION_PORT: ${{ secrets.PRODUCTION_PORT }}
+          PRODUCTION_USER: ${{ secrets.PRODUCTION_USER }}
+          PRODUCTION_SSH_KEY: ${{ secrets.PRODUCTION_SSH_KEY }}
+          PRODUCTION_SSH_KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          host="$(printf '%s' "$PRODUCTION_HOST" | tr -d '\r\n')"
+          port="$(printf '%s' "${PRODUCTION_PORT:-22}" | tr -d '\r\n')"
+          user="$(printf '%s' "$PRODUCTION_USER" | tr -d '\r\n')"
+          archive="$RUNNER_TEMP/pm-draft-release.tar.gz"
+
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$PRODUCTION_SSH_KEY" | tr -d '\r' > "$HOME/.ssh/deploy_key"
+          chmod 600 "$HOME/.ssh/deploy_key"
+          printf '%s\n' "$PRODUCTION_SSH_KNOWN_HOSTS" | tr -d '\r' > "$HOME/.ssh/known_hosts"
+          chmod 644 "$HOME/.ssh/known_hosts"
+          trap 'rm -f "$HOME/.ssh/deploy_key"' EXIT
+
+          for attempt in 1 2; do
+            if ssh \
+              -i "$HOME/.ssh/deploy_key" \
+              -o BatchMode=yes \
+              -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+              -o ConnectTimeout=15 \
+              -o ServerAliveInterval=15 \
+              -o ServerAliveCountMax=4 \
+              -o TCPKeepAlive=yes \
+              -o Compression=no \
+              -p "$port" \
+              "${user}@${host}" \
+              "${GITHUB_SHA}" < "$archive"; then
+              break
+            fi
+            if [ "$attempt" -lt 2 ]; then
+              echo "SSH deploy attempt ${attempt} failed; retrying in 10s..." >&2
+              sleep 10
+            else
+              exit 1
+            fi
+          done
+      - name: External production draft endpoint smoke check
+        env:
+          PRODUCTION_HEALTH_BASE: ${{ vars.PRODUCTION_HEALTH_BASE || 'https://proofmesh.goldbach.tech' }}
+        run: |
+          set -euo pipefail
+          base="${PRODUCTION_HEALTH_BASE%/}"
+          enroll_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -X POST "${base}/v1/draft/enroll")"
+          if [ "$enroll_code" != "401" ]; then
+            echo "Expected 401 from anonymous POST /v1/draft/enroll, got ${enroll_code}" >&2
+            exit 1
+          fi
+          internal_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "${base}/internal/drafts/smoke")"
+          if [ "$internal_code" != "404" ]; then
+            echo "Expected 404 from public GET /internal/drafts/smoke, got ${internal_code}" >&2
+            exit 1
+          fi
+          echo "Production draft endpoints verified: /v1/draft/enroll=${enroll_code}, /internal/drafts/smoke=${internal_code}"
