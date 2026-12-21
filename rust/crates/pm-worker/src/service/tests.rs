@@ -4,7 +4,7 @@ use super::{
     parse_runner_max_mem_bytes,
     plan::{
         execute_runner, parse_runner_result, validate_lean_plan, validate_runner_plan,
-        LocalLeanConfig, Plan, RemoteLeanPayload, RunnerPlan,
+        LocalLeanConfig, Plan, RemoteLeanPayload, RunnerPlan, MATHLIB_LEAN_MEMORY_MB,
     },
     run_loop, tick, Options, ServiceConfig, ServiceError, TickOutcome,
     DEFAULT_RUNNER_MAX_MEM_BYTES,
@@ -453,7 +453,8 @@ fn lean_plan_deserializes_allowed_imports_and_enforces_scope() {
         "directory": dir.path(),
         "revision": "a".repeat(40),
         "toolchain": "leanprover/lean4:v4.36.0",
-        "manifest_sha256": "b".repeat(64)
+        "manifest_sha256": "b".repeat(64),
+        "memory_mb": MATHLIB_LEAN_MEMORY_MB
     });
     let Plan::Lean(plan) = serde_json::from_value::<Plan>(doc).unwrap() else {
         panic!("expected LeanPlan");
@@ -798,6 +799,28 @@ fn local_lean_config_rejects_partial_or_invalid_and_accepts_full_baseline() {
             .unwrap()
             .memory_mb,
         DEFAULT_LEAN_MEMORY_MB
+    );
+
+    let mathlib_payload = RemoteLeanPayload {
+        request: sample_req("lean4:l1", b"mathlib"),
+        source: "import Mathlib\ntheorem goal : True := by trivial\n".into(),
+        signatures: vec!["theorem goal : True".into()],
+        allowed_imports: ["Mathlib".to_owned()].into_iter().collect(),
+        target_module: None,
+    };
+    let local = LocalLeanConfig {
+        lean: PathBuf::from("/opt/lean/bin/lean"),
+        lake: Some(PathBuf::from("/opt/lean/bin/lake")),
+        directory: dir.path().to_path_buf(),
+        revision: "b".repeat(40),
+        toolchain: "leanprover/lean4:v4.36.0".into(),
+        manifest_sha256: "a".repeat(64),
+        timeout_secs: 60,
+        memory_mb: DEFAULT_LEAN_MEMORY_MB,
+    };
+    assert_eq!(
+        local.build_plan(mathlib_payload).memory_mb,
+        MATHLIB_LEAN_MEMORY_MB
     );
 }
 

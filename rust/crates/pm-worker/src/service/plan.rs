@@ -30,10 +30,11 @@ use std::{
 
 const DEFAULT_LEAN_TIMEOUT_SECS: u64 = 60;
 const MAX_LEAN_TIMEOUT_SECS: u64 = 600;
-// Mathlib imports routinely exceed 1 GiB during elaboration. Keep the
-// operator override, while making the default safe for the published
-// participant image and the remote payload path.
-pub(super) const DEFAULT_LEAN_MEMORY_MB: u32 = 8192;
+// Ordinary Lean tasks retain a small default. Mathlib imports are promoted to
+// the larger budget in build_plan and rejected below if an explicit plan
+// still supplies less than that minimum.
+pub(super) const DEFAULT_LEAN_MEMORY_MB: u32 = 1024;
+pub(super) const MATHLIB_LEAN_MEMORY_MB: u32 = 8192;
 pub(super) const MIN_LEAN_MEMORY_MB: u32 = 256;
 pub(super) const MAX_LEAN_MEMORY_MB: u32 = 32_768;
 pub(super) const MAX_REMOTE_PAYLOAD_BYTES: u64 = 2_621_440;
@@ -123,6 +124,11 @@ pub(super) struct LocalLeanConfig {
 
 impl LocalLeanConfig {
     pub(super) fn build_plan(&self, payload: RemoteLeanPayload) -> LeanPlan {
+        let memory_mb = if requires_mathlib_memory(&payload.allowed_imports) {
+            self.memory_mb.max(MATHLIB_LEAN_MEMORY_MB)
+        } else {
+            self.memory_mb
+        };
         LeanPlan {
             request: payload.request,
             source: payload.source,
@@ -136,9 +142,15 @@ impl LocalLeanConfig {
             toolchain: self.toolchain.clone(),
             manifest_sha256: self.manifest_sha256.clone(),
             timeout_secs: self.timeout_secs,
-            memory_mb: self.memory_mb,
+            memory_mb,
         }
     }
+}
+
+pub(super) fn requires_mathlib_memory(imports: &BTreeSet<String>) -> bool {
+    imports
+        .iter()
+        .any(|name| name == "Mathlib" || name.starts_with("Mathlib."))
 }
 
 #[derive(Deserialize)]
@@ -188,6 +200,8 @@ pub(super) fn validate_lean_plan(plan: &LeanPlan, request: &Request, cfg: &Servi
         && plan.lake.as_deref().is_none_or(is_safe_abs_path)
         && (1..=MAX_LEAN_TIMEOUT_SECS).contains(&plan.timeout_secs)
         && (MIN_LEAN_MEMORY_MB..=MAX_LEAN_MEMORY_MB).contains(&plan.memory_mb)
+        && (!requires_mathlib_memory(&plan.allowed_imports)
+            || plan.memory_mb >= MATHLIB_LEAN_MEMORY_MB)
         && hex::encode(Sha256::digest(plan.source.as_bytes())) == request.content_sha256
 }
 
