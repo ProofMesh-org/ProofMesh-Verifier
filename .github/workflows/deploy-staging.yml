@@ -144,12 +144,12 @@ jobs:
         run: |
           set -euo pipefail
           base="${STAGING_HEALTH_BASE%/}"
-          enroll_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -X POST "${base}/v1/draft/enroll")"
+          enroll_code="$(curl -sS --compressed -o /dev/null -w '%{http_code}' --max-time 15 -X POST "${base}/v1/draft/enroll")"
           if [ "$enroll_code" != "401" ]; then
             echo "Expected 401 from anonymous POST /v1/draft/enroll, got ${enroll_code}" >&2
             exit 1
           fi
-          internal_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "${base}/internal/drafts/smoke")"
+          internal_code="$(curl -sS --compressed -o /dev/null -w '%{http_code}' --max-time 15 "${base}/internal/drafts/smoke")"
           if [ "$internal_code" != "404" ]; then
             echo "Expected 404 from public GET /internal/drafts/smoke, got ${internal_code}" >&2
             exit 1

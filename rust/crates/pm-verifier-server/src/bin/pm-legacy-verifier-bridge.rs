@@ -931,10 +931,8 @@ async fn pool_summary(State(s): State<App>, headers: HeaderMap) -> Result<Json<V
                                 .get("jobs_completed")
                                 .and_then(Value::as_u64)
                                 .unwrap_or(0);
-                            let jobs_failed = item
-                                .get("jobs_failed")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0);
+                            let jobs_failed =
+                                item.get("jobs_failed").and_then(Value::as_u64).unwrap_or(0);
                             draft_workers += 1;
                             if ready {
                                 total_slots += 1;

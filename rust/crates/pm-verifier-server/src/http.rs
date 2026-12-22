@@ -302,18 +302,17 @@ async fn status(State(cfg): State<App>, Json(id): Json<Id>) -> Result<Response, 
 
 async fn claim(State(cfg): State<App>) -> Result<Json<Value>, ApiError> {
     run_blocking(cfg, move |c| {
-        c.queue.transact(|q: &mut QueueState| {
-            let Some(lease) = q.claim(
-                &c.worker_id,
-                std::slice::from_ref(&c.cap),
-                now(),
-                c.lease_ttl_secs,
-            )?
-            else {
-                return Ok(Value::Null);
+        let t = now();
+        c.queue.transact_maybe(|q: &mut QueueState| {
+            let caps = std::slice::from_ref(&c.cap);
+            if !q.claim_has_work(caps, t) {
+                return Ok((Value::Null, false));
+            }
+            let Some(lease) = q.claim(&c.worker_id, caps, t, c.lease_ttl_secs)? else {
+                return Ok((Value::Null, true));
             };
             let job = q.status(&lease.request_id)?.request;
-            Ok(json!({ "request": job, "lease": lease }))
+            Ok((json!({ "request": job, "lease": lease }), true))
         })
     })
     .await
@@ -351,34 +350,42 @@ async fn complete(State(cfg): State<App>, Json(r): Json<Receipt>) -> Result<Json
         return Err(ApiError::new(Code::FORBIDDEN, "scope_mismatch"));
     }
     run_blocking(cfg, move |c| {
-        c.queue.transact(|q| {
+        let result = c.queue.transact(|q| {
             let policy = TrustPolicy::with_trusted_executor(&c.worker_id)?;
             let result = q.complete(r, &policy, now())?;
             match &result {
                 CompleteResult::Completed { receipt } => {
                     let signed = c.signer.sign(receipt)?;
                     c.signer.store_overwrite(&receipt.request_id, &signed)?;
-                    c.payloads.remove(&receipt.request_id);
-                    if receipt.outcome == pm_verifier_contract::protocol::Outcome::Passed {
-                        c.jobs_completed.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        c.jobs_failed.fetch_add(1, Ordering::Relaxed);
-                    }
                 }
                 CompleteResult::Replayed { receipt } => {
                     if c.signer.load(&receipt.request_id, receipt)?.is_none() {
                         let signed = c.signer.sign(receipt)?;
                         c.signer.store_overwrite(&receipt.request_id, &signed)?;
                     }
-                    c.payloads.remove(&receipt.request_id);
                 }
-                CompleteResult::Requeued { .. } => {
+                CompleteResult::Requeued { .. } => {}
+            }
+            Ok(result)
+        })?;
+        match &result {
+            CompleteResult::Completed { receipt } => {
+                c.payloads.remove(&receipt.request_id);
+                if receipt.outcome == pm_verifier_contract::protocol::Outcome::Passed {
+                    c.jobs_completed.fetch_add(1, Ordering::Relaxed);
+                } else {
                     c.jobs_failed.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            serde_json::to_value(&result)
-                .map_err(|e| QueueError::Io(format!("serialize complete result: {e}")))
-        })
+            CompleteResult::Replayed { receipt } => {
+                c.payloads.remove(&receipt.request_id);
+            }
+            CompleteResult::Requeued { .. } => {
+                c.jobs_failed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        serde_json::to_value(&result)
+            .map_err(|e| QueueError::Io(format!("serialize complete result: {e}")))
     })
     .await
     .map(Json)
