@@ -3,6 +3,12 @@
 set -eu
 mode=$(cat scenario)
 case "$1" in
+  Conjectures.Demo.Test|--export-kproof|--check-kproof)
+    [ -n "$LEAN_SYSROOT" ] && [ -d "$LEAN_SYSROOT" ] || exit 6 ;;
+esac
+case "$1" in
+  --print-prefix)
+    if [ "$mode" = bad-prefix ]; then echo relative; else echo "$PWD"; fi ;;
   env)
     if [ "$2" = /usr/bin/printenv ]; then echo "$PWD/base"; exit; fi
     cat >/dev/null

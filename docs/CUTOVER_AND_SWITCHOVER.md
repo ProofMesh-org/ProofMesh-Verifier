@@ -2,6 +2,8 @@
 
 本指南适用于将 `ProofMesh` 主仓内置的 `pm-worker` / `pm-executor` 切换至独立仓库 `ProofMesh-org/ProofMesh-Verifier`（关联 `ProofMesh#985` / `ProofMesh#1018` 与本仓 `#9`）。
 
+新增 AXIOMS、L2、BUILD_L1、BUILD_L2、CERTIFICATE 时，按 [受信 Lean 验证服务](TRUSTED_LEAN_LANES.md) 单独配置和验收。专用档位使用 `/v1/enqueue-lean` 接受数据，独立于下文的同机计划模式。
+
 ## 1. 切换前置检查清单
 - 本仓 CI 全绿：`cargo fmt --all --check`、`cargo clippy --workspace --locked --all-targets -- -D warnings`、`cargo test --workspace --locked` 以及 `tests/service_e2e.py`（涵盖 Lean `4.36.0` L1 编译与 `sorry` 拒收、角色鉴权隔离、服务重启回读、外部实验 Runner `Lab Runner Contract v1` 绑定校验与拒收 `lean4:*` 冒充）。
 - 主仓 `tests/cross_repo/workbenches-v1.json` 中 `verifier.commit` 已固定为本仓验收通过的 40 位 SHA。

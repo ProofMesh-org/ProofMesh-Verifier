@@ -5,6 +5,7 @@
 //! explicit process-local [`queue::TrustPolicy`] that is never persisted.
 
 pub mod http;
+pub mod lean;
 pub mod protocol;
 pub mod queue;
 

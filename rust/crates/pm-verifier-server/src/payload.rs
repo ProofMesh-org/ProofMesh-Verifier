@@ -2,6 +2,7 @@
 //! `POST /v1/payload`). Only source, frozen declarations, and import allowlists
 //! cross the network; executable and workspace paths stay pinned on the worker.
 use pm_verifier_contract::{
+    lean::{valid_module_name, LeanLane},
     protocol::{is_valid_sha256_hex, Request},
     queue::QueueError,
 };
@@ -21,7 +22,6 @@ const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SIGNATURES: usize = 128;
 const MAX_SIGNATURE_BYTES: usize = 16_384;
 const MAX_ALLOWED_IMPORTS: usize = 256;
-const MAX_MODULE_NAME_BYTES: usize = 256;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -37,25 +37,11 @@ pub struct LeanPayload {
     pub target_module: Option<String>,
 }
 
-fn is_valid_module_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_MODULE_NAME_BYTES
-        && name.split('.').all(|part| {
-            let mut bytes = part.bytes();
-            bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
-                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        })
-}
-
 impl LeanPayload {
     pub fn validate(&self) -> Result<(), &'static str> {
         self.request.validate().map_err(|_| "invalid request")?;
-        if !matches!(
-            self.request.capability.as_str(),
-            "lean4:l1" | "lean4:l1-glue"
-        ) {
-            return Err("unsupported capability for lean payload");
-        }
+        let lane = LeanLane::from_scope(&self.request.capability, &self.request.environment_id)
+            .ok_or("unsupported capability for lean payload")?;
         if self.source.is_empty()
             || self.source.len() > MAX_SOURCE_BYTES
             || self.source.as_bytes().contains(&0)
@@ -66,7 +52,7 @@ impl LeanPayload {
         if !is_valid_sha256_hex(&digest) || digest != self.request.content_sha256 {
             return Err("source sha256 mismatch");
         }
-        if self.signatures.is_empty()
+        if !lane.valid_target(self.target_module.as_deref(), &self.signatures)
             || self.signatures.len() > MAX_SIGNATURES
             || self.signatures.iter().any(|sig| {
                 sig.trim().is_empty()
@@ -77,16 +63,10 @@ impl LeanPayload {
             return Err("invalid signatures");
         }
         if self.allowed_imports.len() > MAX_ALLOWED_IMPORTS
-            || !self.allowed_imports.iter().all(|m| is_valid_module_name(m))
+            || !self.allowed_imports.iter().all(|m| valid_module_name(m))
+            || (lane.is_build() && !self.allowed_imports.is_empty())
         {
             return Err("invalid allowed_imports");
-        }
-        if !self
-            .target_module
-            .as_deref()
-            .is_none_or(is_valid_module_name)
-        {
-            return Err("invalid target_module");
         }
         Ok(())
     }

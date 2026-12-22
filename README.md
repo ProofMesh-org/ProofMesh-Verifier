@@ -1,6 +1,10 @@
 # ProofMesh Verifier
 
-独立验证服务的离线协议校验、执行租约队列与回执状态机（关联 `#1` / `#3`）。
+独立验证服务的协议校验、执行租约队列与回执状态机（关联 `#1` / `#3`）。
+
+受信服务使用 `pm-verifier-server` 和 `pm-worker --service`。L1、公理审计、L2 预检、分档模块构建及证书检查的部署与验收见 [受信 Lean 验证服务](docs/TRUSTED_LEAN_LANES.md)。
+
+## 离线协议工具
 
 - 默认无参数模式向后兼容：从 `stdin` 读取单个不超过 `16 KiB` 的 JSON，校验协议 v1 字段并返回 `execution=not_run`、`verdict=null`。
 - 队列子命令：`preview`、`enqueue`、`claim`、`renew`、`reap`、`complete`、`status`，使用跨进程锁与原子替换持久化到本地 `<state-dir>/queue.json`。

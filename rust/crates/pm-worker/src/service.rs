@@ -1,7 +1,9 @@
 //! Production verifier queue worker (`--service` and `--service-once`).
 //!
-//! Only operator-pinned local plans under `PM_VERIFY_PLANS` may execute.
+//! The operator pins executable paths and the local baseline. Specialized
+//! Lean lanes consume data-only payloads and ignore any same-host plans.
 //! Periodic `/v1/renew` keeps leases alive during long Lean or Runner jobs.
+mod lanes;
 mod plan;
 #[cfg(test)]
 mod tests;
@@ -145,6 +147,7 @@ struct ServiceConfig {
     environment: Option<String>,
     plans: Option<PathBuf>,
     local_lean: Option<LocalLeanConfig>,
+    specialized: Option<lanes::Specialized>,
     poll_interval: Duration,
     renew_interval: Option<Duration>,
     runner_allowlist: Option<BTreeSet<PathBuf>>,
@@ -216,6 +219,12 @@ impl ServiceConfig {
             }
         }
         let local_lean = parse_local_lean_config(optional_env_var)?;
+        let specialized = lanes::Specialized::load(
+            capability.as_deref(),
+            environment.as_deref(),
+            local_lean.as_ref(),
+            optional_env_var,
+        )?;
         if plans.is_none() && local_lean.is_none() {
             return Err(ServiceError::Config(
                 "PM_VERIFY_PLANS or complete PM_VERIFY_LEAN_* baseline required",
@@ -269,6 +278,7 @@ impl ServiceConfig {
             environment,
             plans,
             local_lean,
+            specialized,
             poll_interval: Duration::from_millis(poll_ms),
             renew_interval: renew_secs.map(Duration::from_secs),
             runner_allowlist,
@@ -649,8 +659,20 @@ fn tick(
         .join("v1/complete")
         .map_err(|_| ServiceError::Config("invalid complete endpoint"))?;
 
-    let claim_resp = client
-        .post(claim_url)
+    let mut claim = client.post(claim_url);
+    if cfg.specialized.is_some() {
+        claim = claim
+            .header(
+                "x-pm-capability",
+                cfg.capability.as_deref().unwrap_or_default(),
+            )
+            .header(
+                "x-pm-environment",
+                cfg.environment.as_deref().unwrap_or_default(),
+            )
+            .header("x-pm-worker-id", &cfg.worker_id);
+    }
+    let claim_resp = claim
         .bearer_auth(&cfg.token)
         .send()
         .map_err(|_| ServiceError::Transport)?;
@@ -689,16 +711,22 @@ fn tick(
         &control,
     );
 
-    let local_plan = cfg
-        .plans
-        .as_deref()
-        .and_then(|dir| load_plan(dir, &request.request_id));
+    // Specialized lanes always fetch data only. Even a stale same-host plan
+    // may not replace the admitted toolkit, baseline or compiler.
+    let local_plan = if cfg.specialized.is_some() {
+        None
+    } else {
+        cfg.plans
+            .as_deref()
+            .and_then(|dir| load_plan(dir, &request.request_id))
+    };
     let mut fetch_error: Option<ServiceError> = None;
     let plan = match local_plan {
         Some(plan) => Some(plan),
         None => match cfg.local_lean.as_ref() {
             Some(local_lean)
-                if matches!(request.capability.as_str(), "lean4:l1" | "lean4:l1-glue") =>
+                if cfg.specialized.is_some()
+                    || matches!(request.capability.as_str(), "lean4:l1" | "lean4:l1-glue") =>
             {
                 match fetch_remote_lean_payload(client, cfg, local_lean, &lease, &request) {
                     RemotePayloadFetch::Found(plan) => Some(*plan),

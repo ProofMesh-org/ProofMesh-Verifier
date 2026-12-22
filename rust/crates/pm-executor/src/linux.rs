@@ -61,7 +61,7 @@ pub(super) fn run(
     input: &[u8],
     limits: Limits,
     cancelled: &AtomicBool,
-    lean_path: Option<&OsStr>,
+    env: super::LeanEnv<'_>,
 ) -> io::Result<Output> {
     let start = Instant::now();
     let mut diagnostic = Vec::new();
@@ -91,8 +91,11 @@ pub(super) fn run(
         .stdout(writer.try_clone()?)
         .stderr(writer)
         .process_group(0);
-    if let Some(path) = lean_path {
+    if let Some(path) = env.path {
         command.env("LEAN_PATH", path);
+    }
+    if let Some(root) = env.sysroot {
+        command.env("LEAN_SYSROOT", root);
     }
     // SAFETY: the post-fork closure only uses the async-signal-safe setrlimit
     // syscall and records errno on failure, before any user code is executed.

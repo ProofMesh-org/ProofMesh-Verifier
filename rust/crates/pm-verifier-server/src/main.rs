@@ -149,6 +149,13 @@ fn load_config() -> Result<(App, SocketAddr, bool), StartupError> {
     let worker_id = read_identifier("PM_VERIFY_WORKER_ID")?;
     let cap = read_identifier("PM_VERIFY_CAPABILITY")?;
     let environment = read_identifier("PM_VERIFY_ENVIRONMENT")?;
+    if cap.starts_with("lean4:")
+        && pm_verifier_contract::lean::LeanLane::from_scope(&cap, &environment).is_none()
+    {
+        return Err(StartupError::InvalidConfig(
+            "unsupported Lean capability or unsigned build tier",
+        ));
+    }
     let kid = read_optional_identifier("PM_VERIFY_RECEIPT_KEY_ID")?;
     let lease_ttl_secs = match env::var("PM_VERIFY_LEASE_TTL_SECS") {
         Err(env::VarError::NotPresent) => DEFAULT_LEASE_TTL_SECS,

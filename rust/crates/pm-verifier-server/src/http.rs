@@ -15,6 +15,7 @@ use axum::{
     Json, Router,
 };
 use pm_verifier_contract::{
+    lean::LeanLane,
     protocol::{is_valid_identifier, is_valid_lease_id, Receipt, Request as Job},
     queue::{CompleteResult, JobState, QueueError, QueueState, QueueStore, TrustPolicy},
 };
@@ -137,10 +138,33 @@ async fn auth(State(cfg): State<App>, req: Request, next: Next) -> Response {
     if headers.next().is_some() || !bool::from(Sha256::digest(token).as_slice().ct_eq(&expected)) {
         return Code::UNAUTHORIZED.into_response();
     }
-    if is_worker {
+    let specialized =
+        LeanLane::from_scope(&cfg.cap, &cfg.environment).is_some_and(|lane| lane != LeanLane::L1);
+    // Old workers poll without a scope. Reject them before moving a lease
+    // or advertising a slot for an executor they cannot run.
+    let scoped = ["x-pm-capability", "x-pm-environment", "x-pm-worker-id"]
+        .iter()
+        .any(|name| req.headers().contains_key(*name));
+    if (specialized || scoped) && req.uri().path() == "/v1/claim" {
+        for (header, expected) in [
+            ("x-pm-capability", &cfg.cap),
+            ("x-pm-environment", &cfg.environment),
+            ("x-pm-worker-id", &cfg.worker_id),
+        ] {
+            let mut values = req.headers().get_all(header).iter();
+            if values.next().map(HeaderValue::as_bytes) != Some(expected.as_bytes())
+                || values.next().is_some()
+            {
+                return ApiError::new(Code::UNPROCESSABLE_ENTITY, "worker_scope_mismatch")
+                    .into_response();
+            }
+        }
+    }
+    let response = next.run(req).await;
+    if is_worker && response.status().is_success() {
         cfg.worker_last_seen.store(now(), Ordering::Relaxed);
     }
-    next.run(req).await
+    response
 }
 
 async fn run_blocking<T, F>(cfg: App, f: F) -> Result<T, ApiError>
@@ -177,6 +201,14 @@ async fn enqueue(State(cfg): State<App>, Json(job): Json<Job>) -> Result<Json<Va
     }
     if job.capability != cfg.cap || job.environment_id != cfg.environment {
         return Err(ApiError::new(Code::UNPROCESSABLE_ENTITY, "scope_mismatch"));
+    }
+    // Specialized workers require an immutable data sidecar. Never allow a
+    // bare envelope to consume their retry budget without executable input.
+    if LeanLane::from_scope(&cfg.cap, &cfg.environment).is_some_and(|lane| lane != LeanLane::L1) {
+        return Err(ApiError::new(
+            Code::UNPROCESSABLE_ENTITY,
+            "lean_payload_required",
+        ));
     }
     run_blocking(cfg, move |c| {
         c.queue.transact(|q| {
@@ -312,6 +344,10 @@ async fn claim(State(cfg): State<App>) -> Result<Json<Value>, ApiError> {
                 return Ok((Value::Null, true));
             };
             let job = q.status(&lease.request_id)?.request;
+            // A reused state directory must never move work across environments.
+            if job.capability != c.cap || job.environment_id != c.environment {
+                return Err(QueueError::BindingMismatch(lease.request_id));
+            }
             Ok((json!({ "request": job, "lease": lease }), true))
         })
     })
@@ -423,7 +459,7 @@ async fn stats(State(cfg): State<App>) -> Result<Json<Value>, ApiError> {
         let jobs_failed = c.jobs_failed.load(Ordering::Relaxed);
         let mut workers = Vec::new();
         if last_seen > 0 {
-            workers.push(json!({
+            let mut row = json!({
                 "worker_id": c.worker_id,
                 "status": if online { "ONLINE" } else { "OFFLINE" },
                 "trusted": true,
@@ -434,7 +470,11 @@ async fn stats(State(cfg): State<App>) -> Result<Json<Value>, ApiError> {
                 "jobs_completed": jobs_completed,
                 "jobs_failed": jobs_failed,
                 "last_seen": last_seen,
-            }));
+            });
+            if let Some(lane) = LeanLane::from_scope(&c.cap, &c.environment) {
+                row["effective_kinds"] = json!([lane.name()]);
+            }
+            workers.push(row);
         }
         Ok(json!({
             "online_workers": online_workers,

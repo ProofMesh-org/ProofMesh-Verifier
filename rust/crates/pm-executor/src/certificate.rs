@@ -151,11 +151,27 @@ pub fn export(
         .map_err(|_| EnvFault)?;
     let check = OsStr::new("check");
     let name = OsStr::new(target);
-    let log = budget.invoke(
-        &checker,
-        &[name, proposition.as_os_str(), check],
-        Some(&paths),
-    )?;
+    // Lean.findSysroot otherwise tries to spawn "lean" through PATH, which
+    // is intentionally absent in the executor. Ask the pinned compiler.
+    let prefix = budget.invoke(v.lean, &[OsStr::new("--print-prefix")], None)?;
+    let sysroot_text = std::str::from_utf8(&prefix)
+        .map_err(|_| EnvFault)?
+        .trim_end();
+    let sysroot = Path::new(sysroot_text);
+    if !sysroot.is_absolute() || !sysroot.is_dir() || sysroot_text.contains(['\r', '\n']) {
+        return Err(EnvFault);
+    }
+    let mut invoke = |args: &[&OsStr]| {
+        budget.invoke_with_env(
+            &checker,
+            args,
+            crate::LeanEnv {
+                path: Some(&paths),
+                sysroot: Some(sysroot),
+            },
+        )
+    };
+    let log = invoke(&[name, proposition.as_os_str(), check])?;
     let list = dependencies(&log, target)?;
     let mut paths_out = Vec::new();
     let mut dependencies = Vec::new();
@@ -164,15 +180,11 @@ pub fn export(
     fs::create_dir(&deps_dir).map_err(|_| EnvFault)?;
     for dep in list {
         let file = deps_dir.join(format!("{dep}.kproof"));
-        budget.invoke(
-            &checker,
-            &[
-                OsStr::new("--export-kproof"),
-                OsStr::new(&dep),
-                file.as_os_str(),
-            ],
-            Some(&paths),
-        )?;
+        invoke(&[
+            OsStr::new("--export-kproof"),
+            OsStr::new(&dep),
+            file.as_os_str(),
+        ])?;
         dependencies.push(CertificateDependency {
             module: dep,
             sha256: sha(&read(&file, &mut remaining)?),
@@ -180,11 +192,7 @@ pub fn export(
         paths_out.push(file);
     }
     let leaf = root.join("leaf.kproof");
-    budget.invoke(
-        &checker,
-        &[OsStr::new("--export-kproof"), name, leaf.as_os_str()],
-        Some(&paths),
-    )?;
+    invoke(&[OsStr::new("--export-kproof"), name, leaf.as_os_str()])?;
     let bytes = read(&leaf, &mut remaining)?;
     let mut args = vec![
         OsStr::new("--check-kproof"),
@@ -194,7 +202,7 @@ pub fn export(
         leaf.as_os_str(),
     ];
     args.extend(paths_out.iter().map(|p| p.as_os_str()));
-    budget.invoke(&checker, &args, Some(&paths))?;
+    invoke(&args)?;
     let mut recheck = 64 * 1024 * 1024;
     if read(&leaf, &mut recheck)? != bytes
         || fs::read(&proposition).map_err(|_| EnvFault)? != statement.as_bytes()

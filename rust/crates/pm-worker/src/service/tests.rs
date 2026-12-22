@@ -59,6 +59,7 @@ fn test_cfg(
         environment: environment.map(ToOwned::to_owned),
         plans: Some(plans),
         local_lean: None,
+        specialized: None,
         poll_interval: Duration::from_millis(50),
         renew_interval: None,
         runner_allowlist: allowlist,

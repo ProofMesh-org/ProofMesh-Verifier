@@ -66,6 +66,36 @@ fn run_with_path(
     cancelled: &AtomicBool,
     lean_path: Option<&OsStr>,
 ) -> io::Result<Output> {
+    run_with_lean_env(
+        program,
+        args,
+        directory,
+        input,
+        limits,
+        cancelled,
+        LeanEnv {
+            path: lean_path,
+            sysroot: None,
+        },
+    )
+}
+
+/// Explicit allowlist, independent of the service process environment.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct LeanEnv<'a> {
+    path: Option<&'a OsStr>,
+    sysroot: Option<&'a Path>,
+}
+
+fn run_with_lean_env(
+    program: &Path,
+    args: &[&OsStr],
+    directory: &Path,
+    input: &[u8],
+    limits: Limits,
+    cancelled: &AtomicBool,
+    env: LeanEnv<'_>,
+) -> io::Result<Output> {
     if !program.is_absolute()
         || !directory.is_absolute()
         || limits.timeout.is_zero()
@@ -79,13 +109,11 @@ fn run_with_path(
     }
     #[cfg(target_os = "linux")]
     {
-        linux::run(
-            program, args, directory, input, limits, cancelled, lean_path,
-        )
+        linux::run(program, args, directory, input, limits, cancelled, env)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (args, input, cancelled, lean_path);
+        let _ = (args, input, cancelled, env);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "bounded subprocess execution requires Linux",
