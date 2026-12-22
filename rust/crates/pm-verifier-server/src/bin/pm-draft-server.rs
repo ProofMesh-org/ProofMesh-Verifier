@@ -296,8 +296,8 @@ impl Pool {
         if let Some(member) = member_id {
             w.member_id = Some(member);
         }
+        w.client_sets_memory_mb = client_sets_memory_mb;
         if client_sets_memory_mb {
-            w.client_sets_memory_mb = true;
             w.send_memory_mb = false;
         }
         w.last_seen = t;
@@ -450,7 +450,7 @@ impl Pool {
             if w.active.is_none() && w.last_seen < cutoff {
                 continue;
             }
-            let busy = w.active.is_some();
+            let busy = w.ready && w.active.is_some();
             if w.ready {
                 ready_workers += 1;
             }
@@ -475,7 +475,7 @@ impl Pool {
         }
         workers.sort_by(|a, b| a["worker_id"].as_str().cmp(&b["worker_id"].as_str()));
         json!({
-            "online_workers": workers.len(),
+            "online_workers": ready_workers,
             "total_workers": workers.len(),
             "ready_workers": ready_workers,
             "busy_workers": busy_workers,
@@ -836,6 +836,43 @@ mod tests {
         assert!(!p.workers["v4-worker"].send_memory_mb);
         let resp3 = p.plan("v4-worker", None, false, true).unwrap();
         assert_eq!(resp3.status(), Code::OK);
+        // Downgrading the same PAT back to an older client without `client-memory-mb`
+        // must clear `client_sets_memory_mb` so lazy memory negotiation can engage.
+        let a4 = p.active("v4-worker").unwrap();
+        a4.claimed = true;
+        let r4 = Receipt::from_request_and_lease(
+            &a4.job.request,
+            &a4.lease,
+            Outcome::InfraFault,
+            Some(FailureClass::Environment),
+            false,
+            None,
+        );
+        assert_eq!(p.complete("v4-worker", r4), Err(Code::UNPROCESSABLE_ENTITY));
+        let resp4 = p.plan("v4-worker", None, false, false).unwrap();
+        assert_eq!(resp4.status(), Code::OK);
+        assert!(!p.workers["v4-worker"].client_sets_memory_mb);
+    }
+
+    #[test]
+    fn pool_summary_does_not_count_probing_worker_as_online_or_busy() {
+        let mut p = Pool::default();
+        assert_eq!(
+            p.plan("probe-only-1234", Some("alice".into()), false, true)
+                .unwrap()
+                .status(),
+            Code::OK
+        );
+        let probing = p.pool_summary();
+        assert_eq!(probing["total_workers"], 1);
+        assert_eq!(probing["online_workers"], 0);
+        assert_eq!(probing["ready_workers"], 0);
+        assert_eq!(probing["busy_workers"], 0);
+        assert_eq!(probing["busy_slots"], 0);
+        assert_eq!(probing["total_slots"], 0);
+        assert_eq!(probing["workers"][0]["status"], "PROBING");
+        assert_eq!(probing["workers"][0]["busy"], false);
+        assert_eq!(probing["workers"][0]["active_jobs"], 0);
     }
     #[tokio::test]
     async fn client_memory_mb_capability_omits_memory_mb_in_plan_body() {
@@ -925,7 +962,12 @@ mod tests {
         for path in ["/internal/pool/summary", "/internal/stats"] {
             let unauth = router
                 .clone()
-                .oneshot(HttpRequest::builder().uri(path).body(Body::empty()).unwrap())
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
                 .await
                 .unwrap();
             assert_eq!(unauth.status(), Code::UNAUTHORIZED);
@@ -946,7 +988,10 @@ mod tests {
                 .oneshot(
                     HttpRequest::builder()
                         .uri(path)
-                        .header("authorization", "Bearer operator-secret-token-0123456789abcdef")
+                        .header(
+                            "authorization",
+                            "Bearer operator-secret-token-0123456789abcdef",
+                        )
                         .body(Body::empty())
                         .unwrap(),
                 )

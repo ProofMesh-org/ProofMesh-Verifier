@@ -15,7 +15,7 @@ hex.workspace = true
 sha2.workspace = true
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 thiserror.workspace = true
-reqwest = { workspace = true, features = ["blocking", "json"] }
+reqwest = { workspace = true, features = ["blocking", "json", "gzip"] }
 pm-executor = { path = "../pm-executor" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
