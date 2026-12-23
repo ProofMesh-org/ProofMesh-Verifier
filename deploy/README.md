@@ -29,7 +29,7 @@ PM_VERIFY_ENABLE_DRAFT_COMPAT=1
 
 ## Reverse proxy boundary
 
-Expose **only** the Worker listener (`127.0.0.1:8792`) behind TLS on `POST /v1/claim`, `POST /v1/payload`, `POST /v1/renew`, `POST /v1/complete` (plus transitional `POST /v1/draft/enroll` and `POST /v1/draft/plan` while older containers upgrade). Never proxy `127.0.0.1:8791` or `/internal/*`.
+Expose **only** the Worker listener (`127.0.0.1:8792`) behind TLS on `POST /v1/capacity`, `POST /v1/resource-claim`, `POST /v1/start`, `POST /v1/decline`, `POST /v1/claim`, `POST /v1/payload`, `POST /v1/renew`, `POST /v1/complete` (plus transitional `POST /v1/draft/enroll` and `POST /v1/draft/plan` while older containers upgrade). Never proxy `127.0.0.1:8791` or `/internal/*`.
 
 ## Security invariants
 
@@ -37,3 +37,44 @@ Expose **only** the Worker listener (`127.0.0.1:8792`) behind TLS on `POST /v1/c
 - `lean4:l1-draft` jobs live strictly in memory (30 min TTL) and are never written to `queue.json` or signed.
 - Trusted L1 dispatch, lease renewal, and HMAC signing always re-verify the caller's PAT synchronously against `GET /api/health` and enforce `QuarantineStore` (`state_dir/quarantined.json`).
 - Any worker reporting `passed` on a provably-failing negative canary is quarantined immediately in memory and on disk (`0ms` local block) and reported to `pm-host` (`POST /internal/verifiers/quarantine`).
+
+## Resource protocol v1
+
+Deploy the Server and update the proxy first. Keep each Worker's capacity,
+claim, payload, start, decline, renew and complete calls on the same Server.
+One capacity report authorizes a single resource claim, including its long
+poll. Refresh before each claim. A new report invalidates older waiting polls.
+Capacity, drafts and synthetic challenges are in memory. Give each process a
+distinct Worker identity and partition its cgroup or assign a separate budget.
+See [budget sizing and Personal mode](../docs/RESOURCE_BUDGET.md).
+
+| Worker | Server | Expected behavior |
+| --- | --- | --- |
+| Previous | Updated | Existing `/v1/claim`, payload, renew and complete remain available. |
+| Updated | Updated | Negotiate capacity before claiming, then start or return the lease. |
+| Updated | Previous or partial proxy | No claim. Upgrade the Server and proxy together. A legacy challenge timeout can clear readiness. |
+| Personal | External Host | Existing heartbeat, Host confirmation and draft lease protocol. Native decline is unavailable on that API. |
+
+All operations below use Worker bearer authentication. Identity comes from
+the token. The Worker reports even while paused. A report expires after 90 s
+and cannot authorize another resource claim until refreshed.
+
+| POST path | JSON request | Success |
+| --- | --- | --- |
+| `/v1/capacity` | `{"protocol":1,"available_slots":1,"reason":"ready","config_id":"<configuration fingerprint>","mathlib":true}` | `{"protocol":1,"resource_decline":true,"ttl_secs":90}` |
+| `/v1/resource-claim` | Same headers and long polling as legacy claim | Bound request and lease or `null` |
+| `/v1/start` | `{"request_id":"…","lease_id":"…"}` | Execution boundary acknowledged |
+| `/v1/decline` | Same binding with `"reason":"temporary"` or `"reason":"permanent"` | Returned before execution, no verdict |
+
+Decline retries must reuse the binding. A stale lease cannot return a later
+attempt. Temporary declines back off for that Worker and request. Permanent
+declines exclude the current configuration. A challenge remains due. Execution
+faults after start use ordinary receipts. The trusted queue persists resource
+metadata. Before rollback to an older strict decoder, drain work and retain a
+backup of the state directory. Older binaries may reject snapshots containing
+resource metadata.
+
+For `--service-once`, exit 0 means idle or processed, 75 means temporarily
+unavailable (retry with backoff), and 2 indicates invalid configuration or an
+unsupported Server. Exit 1 covers other errors such as authentication, lease or transport failures.
+Do not schedule a legacy trial claim to test compatibility.

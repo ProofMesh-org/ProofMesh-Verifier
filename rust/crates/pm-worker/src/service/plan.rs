@@ -41,7 +41,6 @@ pub(super) const MIN_LEAN_MEMORY_MB: u32 = 256;
 pub(super) const MAX_LEAN_MEMORY_MB: u32 = 32_768;
 pub(super) const MIN_LEAN_THREADS: u16 = 1;
 pub(super) const MAX_LEAN_THREADS: u16 = 64;
-const AUTO_MAX_LEAN_THREADS: u16 = 16;
 pub(super) const MAX_REMOTE_PAYLOAD_BYTES: u64 = 2_621_440;
 const DEFAULT_RUNNER_TIMEOUT_SECS: u64 = 60;
 const MAX_RUNNER_TIMEOUT_SECS: u64 = 120;
@@ -72,87 +71,90 @@ impl Plan {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct LeanPlan {
     pub(super) request: Request,
     pub(super) source: String,
     pub(super) signatures: Vec<String>,
-    #[serde(default)]
     pub(super) allowed_imports: BTreeSet<String>,
-    #[serde(default)]
     pub(super) lake: Option<PathBuf>,
-    #[serde(default)]
     pub(super) target_module: Option<String>,
     pub(super) lean: PathBuf,
     pub(super) directory: PathBuf,
     pub(super) revision: String,
     pub(super) toolchain: String,
     pub(super) manifest_sha256: String,
-    #[serde(default = "default_lean_timeout")]
     pub(super) timeout_secs: u64,
-    #[serde(default = "default_lean_memory_mb")]
     pub(super) memory_mb: u32,
-    #[serde(default = "default_lean_threads")]
     pub(super) threads: u16,
-    #[serde(default)]
+    pub(super) threads_explicit: bool,
+    pub(super) mathlib_required: bool,
     pub(super) allow_sorry: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LeanPlanWire {
+    request: Request,
+    source: String,
+    signatures: Vec<String>,
+    #[serde(default)]
+    allowed_imports: Option<BTreeSet<String>>,
+    #[serde(default)]
+    lake: Option<PathBuf>,
+    #[serde(default)]
+    target_module: Option<String>,
+    lean: PathBuf,
+    directory: PathBuf,
+    revision: String,
+    toolchain: String,
+    manifest_sha256: String,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    memory_mb: Option<u32>,
+    #[serde(default)]
+    threads: Option<u16>,
+    #[serde(default)]
+    allow_sorry: bool,
+}
+
+impl<'de> Deserialize<'de> for LeanPlan {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = LeanPlanWire::deserialize(deserializer)?;
+        let imports_known = wire.allowed_imports.is_some();
+        let allowed_imports = wire.allowed_imports.unwrap_or_default();
+        let imports = allowed_imports.iter().cloned().collect::<Vec<_>>();
+        let mathlib_required =
+            pm_executor::settings::needs_mathlib(&wire.source, &imports, imports_known);
+        let threads_explicit = wire.threads.is_some();
+        Ok(Self {
+            request: wire.request,
+            source: wire.source,
+            signatures: wire.signatures,
+            allowed_imports,
+            lake: wire.lake,
+            target_module: wire.target_module,
+            lean: wire.lean,
+            directory: wire.directory,
+            revision: wire.revision,
+            toolchain: wire.toolchain,
+            manifest_sha256: wire.manifest_sha256,
+            timeout_secs: wire.timeout_secs.unwrap_or_else(default_lean_timeout),
+            memory_mb: wire.memory_mb.unwrap_or(if mathlib_required {
+                MATHLIB_LEAN_MEMORY_MB
+            } else {
+                DEFAULT_LEAN_MEMORY_MB
+            }),
+            threads: wire.threads.unwrap_or(1),
+            threads_explicit,
+            mathlib_required,
+            allow_sorry: wire.allow_sorry,
+        })
+    }
 }
 
 fn default_lean_timeout() -> u64 {
     DEFAULT_LEAN_TIMEOUT_SECS
-}
-
-fn default_lean_memory_mb() -> u32 {
-    DEFAULT_LEAN_MEMORY_MB
-}
-
-pub(super) fn effective_lean_threads(logical_cores: usize, cpu_max: Option<&str>) -> u16 {
-    let mut cores = logical_cores.max(1) as u64;
-    if let Some(raw) = cpu_max {
-        let mut parts = raw.split_whitespace();
-        if let (Some(quota), Some(period_raw), None) = (parts.next(), parts.next(), parts.next()) {
-            if quota != "max" {
-                if let (Ok(q), Ok(p)) = (quota.parse::<u64>(), period_raw.parse::<u64>()) {
-                    if q > 0 && p > 0 {
-                        cores = cores.min(q.div_ceil(p));
-                    }
-                }
-            }
-        }
-    }
-    cores.clamp(
-        u64::from(MIN_LEAN_THREADS),
-        u64::from(AUTO_MAX_LEAN_THREADS),
-    ) as u16
-}
-
-fn read_cgroup_cpu_max() -> Option<String> {
-    let groups = fs::read_to_string("/proc/self/cgroup").ok()?;
-    let rel = groups
-        .lines()
-        .find_map(|l| l.strip_prefix("0::"))?
-        .trim_start_matches('/');
-    let mut group = PathBuf::from("/sys/fs/cgroup");
-    if Path::new(rel)
-        .components()
-        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-    {
-        for component in Path::new(rel).components() {
-            let next = group.join(component);
-            if !next.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                break;
-            }
-            group = next;
-        }
-    }
-    fs::read_to_string(group.join("cpu.max")).ok()
-}
-
-pub(super) fn default_lean_threads() -> u16 {
-    let logical = thread::available_parallelism().map_or(1, usize::from);
-    let cpu_max = read_cgroup_cpu_max();
-    effective_lean_threads(logical, cpu_max.as_deref())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -162,7 +164,7 @@ pub(super) struct RemoteLeanPayload {
     pub(super) source: String,
     pub(super) signatures: Vec<String>,
     #[serde(default)]
-    pub(super) allowed_imports: BTreeSet<String>,
+    pub(super) allowed_imports: Option<BTreeSet<String>>,
     #[serde(default)]
     pub(super) target_module: Option<String>,
     #[serde(default)]
@@ -179,12 +181,21 @@ pub(super) struct LocalLeanConfig {
     pub(super) manifest_sha256: String,
     pub(super) timeout_secs: u64,
     pub(super) memory_mb: u32,
+    pub(super) memory_explicit: bool,
     pub(super) threads: u16,
+    pub(super) threads_explicit: bool,
 }
 
 impl LocalLeanConfig {
     pub(super) fn build_plan(&self, payload: RemoteLeanPayload) -> LeanPlan {
-        let memory_mb = if requires_mathlib_memory(&payload.allowed_imports) {
+        let imports_known = payload.allowed_imports.is_some();
+        let allowed_imports = payload.allowed_imports.unwrap_or_default();
+        let requires_mathlib = pm_executor::settings::needs_mathlib(
+            &payload.source,
+            &allowed_imports.iter().cloned().collect::<Vec<_>>(),
+            imports_known,
+        );
+        let memory_mb = if requires_mathlib && !self.memory_explicit {
             self.memory_mb.max(MATHLIB_LEAN_MEMORY_MB)
         } else {
             self.memory_mb
@@ -193,7 +204,7 @@ impl LocalLeanConfig {
             request: payload.request,
             source: payload.source,
             signatures: payload.signatures,
-            allowed_imports: payload.allowed_imports,
+            allowed_imports,
             lake: self.lake.clone(),
             target_module: payload.target_module,
             lean: self.lean.clone(),
@@ -204,15 +215,11 @@ impl LocalLeanConfig {
             timeout_secs: self.timeout_secs,
             memory_mb,
             threads: self.threads,
+            threads_explicit: self.threads_explicit,
+            mathlib_required: requires_mathlib,
             allow_sorry: payload.allow_sorry,
         }
     }
-}
-
-pub(super) fn requires_mathlib_memory(imports: &BTreeSet<String>) -> bool {
-    imports
-        .iter()
-        .any(|name| name == "Mathlib" || name.starts_with("Mathlib."))
 }
 
 #[derive(Deserialize)]
@@ -272,8 +279,7 @@ pub(super) fn validate_lean_plan(plan: &LeanPlan, request: &Request, cfg: &Servi
         && (1..=MAX_LEAN_TIMEOUT_SECS).contains(&plan.timeout_secs)
         && (MIN_LEAN_MEMORY_MB..=MAX_LEAN_MEMORY_MB).contains(&plan.memory_mb)
         && (MIN_LEAN_THREADS..=MAX_LEAN_THREADS).contains(&plan.threads)
-        && (!requires_mathlib_memory(&plan.allowed_imports)
-            || plan.memory_mb >= MATHLIB_LEAN_MEMORY_MB)
+        && (!plan.mathlib_required || plan.memory_mb >= MATHLIB_LEAN_MEMORY_MB)
         && hex::encode(Sha256::digest(plan.source.as_bytes())) == request.content_sha256
 }
 

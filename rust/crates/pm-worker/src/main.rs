@@ -131,7 +131,13 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("{err}");
-                ExitCode::FAILURE
+                if matches!(err, service::ServiceError::Config(_)) {
+                    ExitCode::from(2)
+                } else if matches!(err, service::ServiceError::Unavailable(_)) {
+                    ExitCode::from(75)
+                } else {
+                    ExitCode::FAILURE
+                }
             }
         };
     }

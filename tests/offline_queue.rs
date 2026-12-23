@@ -419,3 +419,58 @@ fn hardening_stale_lock_recovery_atomic_errors_and_offline_failed_rejection() {
         Err(QueueError::CorruptState(_))
     ));
 }
+
+#[test]
+fn negotiated_declines_preserve_attempts_and_fence_replays() {
+    let mut q = QueueState::new(1).unwrap();
+    q.enqueue(sample_request("task", "lean4:l1")).unwrap();
+    let a = q.claim("alice", &[], 1, 30).unwrap().unwrap();
+    assert!(q
+        .decline_resources("task", &a.lease_id, "alice", 2, false)
+        .is_err());
+    q.enable_resources(&a, "small").unwrap();
+    for (worker, now) in [("bob", 2), ("alice", 31)] {
+        let before = q.clone();
+        assert!(q
+            .decline_resources("task", &a.lease_id, worker, now, false)
+            .is_err());
+        assert_eq!(before, q);
+    }
+    q.decline_resources("task", &a.lease_id, "alice", 2, false)
+        .unwrap();
+    let mut q: QueueState = serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
+    q.validate_invariants().unwrap();
+    let job = &q.jobs["task"];
+    assert_eq!(job.attempts, 0);
+    assert!(job.attempt_history.is_empty() && q.receipts.is_empty());
+    assert!(!job.resource_eligible("alice", Some("small"), 31));
+    assert!(job.resource_eligible("alice", Some("small"), 32));
+    assert!(job.resource_eligible("bob", Some("small"), 2));
+    let b = q.claim("bob", &[], 3, 30).unwrap().unwrap();
+    assert!(b.epoch > a.epoch && b.attempt == 1);
+    q.enable_resources(&b, "small").unwrap();
+    let before = q.clone();
+    q.decline_resources("task", &a.lease_id, "alice", 4, true)
+        .unwrap();
+    assert_eq!(before, q);
+    q.decline_resources("task", &b.lease_id, "bob", 5, true)
+        .unwrap();
+    assert!(!q.jobs["task"].resource_eligible("bob", Some("small"), 9999));
+    assert!(!q.jobs["task"].resource_eligible("bob", None, 9999));
+    assert!(q.jobs["task"].resource_eligible("bob", Some("large"), 6));
+    assert!(q.claim("bob", &[], 6, 30).unwrap().is_none());
+    let c = q
+        .claim_filtered("bob", &[], 6, 30, |job| {
+            job.resource_eligible("bob", Some("large"), 6)
+        })
+        .unwrap()
+        .unwrap();
+    q.enable_resources(&c, "large").unwrap();
+    q.start_execution("task", &c.lease_id, "bob", 7).unwrap();
+    assert!(q
+        .decline_resources("task", &c.lease_id, "bob", 8, false)
+        .is_err());
+    q.reap_expired(36).unwrap();
+    q.validate_invariants().unwrap();
+    assert_eq!(q.jobs["task"].state, JobState::Exhausted);
+}

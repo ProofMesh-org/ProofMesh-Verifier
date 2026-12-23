@@ -1,7 +1,4 @@
-use super::plan::{
-    effective_lean_threads, failure_class_for_non_diag, DEFAULT_LEAN_MEMORY_MB,
-    DEFAULT_LEAN_TIMEOUT_SECS,
-};
+use super::plan::{failure_class_for_non_diag, DEFAULT_LEAN_MEMORY_MB, DEFAULT_LEAN_TIMEOUT_SECS};
 use super::{
     compute_renew_interval, parse_local_lean_config, parse_runner_allowlist_env,
     parse_runner_max_mem_bytes,
@@ -55,6 +52,14 @@ fn test_cfg(
     environment: Option<&str>,
     allowlist: Option<BTreeSet<PathBuf>>,
 ) -> ServiceConfig {
+    let root = plans.clone();
+    fs::create_dir_all(root.join("proc/self")).unwrap();
+    fs::create_dir_all(root.join("groups")).unwrap();
+    fs::write(root.join("proc/self/cgroup"), "0::/\n").unwrap();
+    fs::write(root.join("groups/memory.max"), "max").unwrap();
+    fs::write(root.join("groups/cpu.max"), "max 100000").unwrap();
+    fs::write(root.join("proc/self/status"), "Cpus_allowed_list:\t0-3\n").unwrap();
+    set_available(&root, 24);
     let heartbeat_file = plans.join("heartbeat");
     ServiceConfig {
         base: reqwest::Url::parse("http://127.0.0.1:8791/").unwrap(),
@@ -71,6 +76,41 @@ fn test_cfg(
         runner_allowlist: allowlist,
         runner_max_mem_bytes: DEFAULT_RUNNER_MAX_MEM_BYTES,
         heartbeat_file,
+        ledger: pm_executor::capacity::ReservationLedger::new(
+            pm_executor::capacity::ResourceBudget {
+                cpu_millis: 4000,
+                memory_bytes: 32 << 30,
+                slots: 1,
+            },
+        ),
+        proc_path: root.join("proc"),
+        cgroups_path: root.join("groups"),
+        pressure: Default::default(),
+        config_id: "test-config".into(),
+        mathlib: false,
+    }
+}
+
+fn set_available(root: &std::path::Path, gib: u64) {
+    fs::write(
+        root.join("proc/meminfo"),
+        format!("MemTotal: 33554432 kB\nMemAvailable: {} kB\n", gib << 20),
+    )
+    .unwrap();
+}
+
+fn resource_ack() -> serde_json::Value {
+    json!({"protocol":1,"resource_decline":true,"ttl_secs":90})
+}
+
+fn next_work_request(listener: &TcpListener) -> (String, Vec<u8>, std::net::TcpStream) {
+    loop {
+        let (path, body, mut stream) = read_http_req(listener.accept().unwrap().0);
+        match path.as_str() {
+            "/v1/capacity" => write_http_json(&mut stream, "200 OK", &resource_ack()),
+            "/v1/start" => write_http_json(&mut stream, "200 OK", &json!({"status":"started"})),
+            _ => return (path, body, stream),
+        }
     }
 }
 
@@ -616,10 +656,9 @@ fn lease_renewer_renews_during_slow_runner_job() {
         let mut renew_count = 0usize;
         let mut completed_outcome = None;
         for _ in 0..10 {
-            let (stream, _) = listener.accept().unwrap();
-            let (path, body, mut stream) = read_http_req(stream);
+            let (path, body, mut stream) = next_work_request(&listener);
             let reply = match path.as_str() {
-                "/v1/claim" => json!({ "request": req_clone, "lease": lease_clone }),
+                "/v1/resource-claim" => json!({ "request": req_clone, "lease": lease_clone }),
                 "/v1/renew" => {
                     renew_count += 1;
                     let mut renewed = lease_clone.clone();
@@ -701,10 +740,9 @@ fn daemon_survives_409_conflict_on_complete_and_continues_polling() {
         let mut claims = 0usize;
         let mut completes = Vec::new();
         for _ in 0..6 {
-            let (stream, _) = listener.accept().unwrap();
-            let (path, body, mut stream) = read_http_req(stream);
+            let (path, body, mut stream) = next_work_request(&listener);
             match path.as_str() {
-                "/v1/claim" => {
+                "/v1/resource-claim" => {
                     claims += 1;
                     let payload = match claims {
                         1 => json!({ "request": req1, "lease": lease1 }),
@@ -831,7 +869,7 @@ fn local_lean_config_rejects_partial_or_invalid_and_accepts_full_baseline() {
         request: sample_req("lean4:l1", b"mathlib"),
         source: "import Mathlib\ntheorem goal : True := by trivial\n".into(),
         signatures: vec!["theorem goal : True".into()],
-        allowed_imports: ["Mathlib".to_owned()].into_iter().collect(),
+        allowed_imports: Some(["Mathlib".to_owned()].into_iter().collect()),
         target_module: None,
         allow_sorry: false,
     };
@@ -844,12 +882,30 @@ fn local_lean_config_rejects_partial_or_invalid_and_accepts_full_baseline() {
         manifest_sha256: "a".repeat(64),
         timeout_secs: DEFAULT_LEAN_TIMEOUT_SECS,
         memory_mb: DEFAULT_LEAN_MEMORY_MB,
+        memory_explicit: false,
         threads: 4,
+        threads_explicit: false,
     };
     let built = local.build_plan(mathlib_payload);
     assert_eq!(built.memory_mb, MATHLIB_LEAN_MEMORY_MB);
     assert_eq!(built.timeout_secs, 180);
     assert_eq!(built.threads, 4);
+
+    let explicit_four_gib = LocalLeanConfig {
+        memory_mb: 4096,
+        memory_explicit: true,
+        ..local
+    };
+    let explicit_plan = explicit_four_gib.build_plan(RemoteLeanPayload {
+        request: sample_req("lean4:l1", b"mathlib"),
+        source: "import Mathlib\ntheorem goal : True := by trivial\n".into(),
+        signatures: vec!["theorem goal : True".into()],
+        allowed_imports: Some(["Mathlib".to_owned()].into_iter().collect()),
+        target_module: None,
+        allow_sorry: false,
+    });
+    assert_eq!(explicit_plan.memory_mb, 4096);
+    assert!(explicit_plan.mathlib_required);
 }
 
 #[test]
@@ -888,11 +944,10 @@ fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
     let req_srv = req.clone();
     let lease_srv = lease.clone();
     let server = thread::spawn(move || {
-        for expected in ["/v1/claim", "/v1/payload"] {
-            let (stream, _) = listener.accept().unwrap();
-            let (path, _, mut stream) = read_http_req(stream);
+        for expected in ["/v1/resource-claim", "/v1/payload"] {
+            let (path, _, mut stream) = next_work_request(&listener);
             assert_eq!(path, expected);
-            if path == "/v1/claim" {
+            if path == "/v1/resource-claim" {
                 write_http_json(
                     &mut stream,
                     "200 OK",
@@ -924,7 +979,9 @@ fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
         manifest_sha256: "a".repeat(64),
         timeout_secs: DEFAULT_LEAN_TIMEOUT_SECS,
         memory_mb: 1024,
+        memory_explicit: false,
         threads: 2,
+        threads_explicit: false,
     });
     cfg.base = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
     let client = Client::builder()
@@ -948,10 +1005,9 @@ fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
         let mut saw_payload = false;
         let mut completed_outcome = None;
         for _ in 0..3 {
-            let (stream, _) = listener2.accept().unwrap();
-            let (path, body, mut stream) = read_http_req(stream);
+            let (path, body, mut stream) = next_work_request(&listener2);
             match path.as_str() {
-                "/v1/claim" => write_http_json(
+                "/v1/resource-claim" => write_http_json(
                     &mut stream,
                     "200 OK",
                     &json!({ "request": req_srv2, "lease": lease_srv2 }),
@@ -1046,6 +1102,23 @@ fn lean_plan_accepts_l1_draft_with_allow_sorry() {
     let mut formal_plan = plan;
     formal_plan.request = formal_req.clone();
     assert!(!validate_lean_plan(&formal_plan, &formal_req, &l1_cfg));
+
+    let missing_metadata = json!({
+        "request": req,
+        "source": "theorem goal : True := by trivial\n",
+        "signatures": ["theorem goal : True"],
+        "lean": dir.path().join("lean"),
+        "directory": dir.path(),
+        "revision": "a".repeat(40),
+        "toolchain": "leanprover/lean4:v4.36.0",
+        "manifest_sha256": "b".repeat(64)
+    });
+    let Plan::Lean(unknown_metadata) = serde_json::from_value::<Plan>(missing_metadata).unwrap()
+    else {
+        panic!("expected LeanPlan");
+    };
+    assert!(unknown_metadata.mathlib_required);
+    assert_eq!(unknown_metadata.memory_mb, MATHLIB_LEAN_MEMORY_MB);
 }
 
 #[test]
@@ -1054,8 +1127,8 @@ fn long_poll_claim_stops_promptly_when_stop_requested() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        if let Ok((stream, _)) = listener.accept() {
-            let (_path, _body, _stream) = read_http_req(stream);
+        {
+            let (_path, _body, _stream) = next_work_request(&listener);
             // Hold the connection open without responding, simulating a 20s long poll.
             thread::sleep(Duration::from_secs(3));
         }
@@ -1085,14 +1158,17 @@ fn long_poll_claim_stops_promptly_when_stop_requested() {
 }
 
 #[test]
-fn effective_lean_threads_respects_cgroup_quota_and_bounds() {
-    assert_eq!(effective_lean_threads(0, None), 1);
-    assert_eq!(effective_lean_threads(12, None), 12);
-    assert_eq!(effective_lean_threads(64, None), 16);
-    assert_eq!(effective_lean_threads(24, Some("max 100000")), 16);
-    assert_eq!(effective_lean_threads(24, Some("400000 100000")), 4);
-    assert_eq!(effective_lean_threads(24, Some("550000 100000")), 6);
-    assert_eq!(effective_lean_threads(2, Some("800000 100000")), 2);
+fn lean_threads_use_shared_effective_cpu_budget() {
+    use pm_executor::settings::{resolve_lean_threads, ThreadConfigError};
+    assert_eq!(resolve_lean_threads(None, 24, 4_000), Ok(4));
+    assert_eq!(resolve_lean_threads(None, 24, 24_000), Ok(16));
+    assert_eq!(resolve_lean_threads(None, 24, 500), Ok(1));
+    assert_eq!(resolve_lean_threads(Some(4), 24, 4_000), Ok(4));
+    assert_eq!(
+        resolve_lean_threads(Some(5), 24, 4_000),
+        Err(ThreadConfigError::OverBudget)
+    );
+    assert_eq!(resolve_lean_threads(Some(64), 64, 64_000), Ok(64));
 }
 
 #[test]
@@ -1190,6 +1266,8 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         timeout_secs: 5,
         memory_mb: 1024,
         threads: 3,
+        threads_explicit: true,
+        mathlib_required: false,
         allow_sorry: false,
     };
     let stop = AtomicBool::new(false);
@@ -1219,6 +1297,8 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         timeout_secs: 5,
         memory_mb: 1024,
         threads: 2,
+        threads_explicit: true,
+        mathlib_required: false,
         allow_sorry: false,
     };
     let (outcome, class, detail) = dispatch_plan(Plan::Lean(oom_plan), &req, &cfg, &stop);
@@ -1247,6 +1327,8 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         timeout_secs: 1,
         memory_mb: 1024,
         threads: 2,
+        threads_explicit: true,
+        mathlib_required: false,
         allow_sorry: false,
     };
     let (outcome, class, detail) = dispatch_plan(Plan::Lean(slow_plan), &req, &cfg, &stop);
@@ -1256,3 +1338,6 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         "{detail:?}"
     );
 }
+
+#[path = "resource_http_tests.rs"]
+mod resource_http_tests;

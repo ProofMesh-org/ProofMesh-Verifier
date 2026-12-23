@@ -9,10 +9,11 @@ mod plan;
 mod tests;
 
 use self::plan::{
-    default_lean_threads, dispatch_plan, is_safe_abs_path, load_plan, LocalLeanConfig, Plan,
-    RemoteLeanPayload, DEFAULT_LEAN_MEMORY_MB, DEFAULT_LEAN_TIMEOUT_SECS, MAX_LEAN_MEMORY_MB,
-    MAX_LEAN_THREADS, MAX_REMOTE_PAYLOAD_BYTES, MIN_LEAN_MEMORY_MB, MIN_LEAN_THREADS,
+    dispatch_plan, is_safe_abs_path, load_plan, LocalLeanConfig, Plan, RemoteLeanPayload,
+    DEFAULT_LEAN_MEMORY_MB, DEFAULT_LEAN_TIMEOUT_SECS, MAX_LEAN_MEMORY_MB, MAX_LEAN_THREADS,
+    MAX_REMOTE_PAYLOAD_BYTES, MIN_LEAN_MEMORY_MB, MIN_LEAN_THREADS,
 };
+use pm_executor::capacity::{MemoryPressure, MemorySample, ReservationLedger, ResourceNeed};
 use pm_verifier_contract::protocol::{
     is_valid_identifier, is_valid_sha256_hex, ExecutionLease, FailureClass, Outcome, Receipt,
     Request,
@@ -30,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -60,6 +61,7 @@ extern "C" fn handle_stop(_: libc::c_int) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceError {
     Config(&'static str),
+    Unavailable(&'static str),
     Signal,
     Transport,
     Unauthorized,
@@ -73,6 +75,7 @@ impl fmt::Display for ServiceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Config(msg) => write!(f, "verifier service config error: {msg}"),
+            Self::Unavailable(msg) => write!(f, "verifier service temporarily unavailable: {msg}"),
             Self::Signal => write!(
                 f,
                 "verifier service error: failed to install signal handler"
@@ -158,6 +161,12 @@ struct ServiceConfig {
     runner_allowlist: Option<BTreeSet<PathBuf>>,
     runner_max_mem_bytes: u64,
     heartbeat_file: PathBuf,
+    config_id: String,
+    mathlib: bool,
+    pub(super) proc_path: PathBuf,
+    pub(super) cgroups_path: PathBuf,
+    pub(super) pressure: Arc<Mutex<MemoryPressure>>,
+    pub(super) ledger: ReservationLedger,
 }
 
 impl ServiceConfig {
@@ -288,6 +297,40 @@ impl ServiceConfig {
             return Err(ServiceError::Config("absolute heartbeat path required"));
         }
 
+        let mathlib = capability
+            .as_deref()
+            .is_none_or(|cap| cap.starts_with("lean4:"))
+            && local_lean.as_ref().is_none_or(|lean| {
+                !lean.memory_explicit || lean.memory_mb >= plan::MATHLIB_LEAN_MEMORY_MB
+            });
+        let config_id = service_config_id(
+            &worker_id,
+            capability.as_deref(),
+            environment.as_deref(),
+            &local_lean,
+            runner_max_mem_bytes,
+        );
+        let (budget, _memory_sample) =
+            pm_executor::resources::sample_budget(Path::new("/proc"), Path::new("/sys/fs/cgroup"));
+        if let Some(lean) = &local_lean {
+            eprintln!(
+                "Lean configuration: memory={} MiB ({}), threads={}, timeout={}s",
+                lean.memory_mb,
+                if lean.memory_explicit {
+                    "explicit"
+                } else {
+                    "default"
+                },
+                if lean.threads_explicit {
+                    lean.threads.to_string()
+                } else {
+                    "auto".into()
+                },
+                lean.timeout_secs
+            );
+        }
+        eprintln!("Worker budget: {} millicores, {} bytes, serial admission; shared RSS attribution unavailable", budget.cpu_millis,budget.memory_bytes);
+        let ledger = ReservationLedger::new(budget);
         Ok(Self {
             base,
             token,
@@ -303,8 +346,43 @@ impl ServiceConfig {
             runner_allowlist,
             runner_max_mem_bytes,
             heartbeat_file,
+            config_id,
+            mathlib,
+            proc_path: PathBuf::from("/proc"),
+            cgroups_path: PathBuf::from("/sys/fs/cgroup"),
+            pressure: Arc::new(Mutex::new(MemoryPressure::default())),
+            ledger,
         })
     }
+}
+
+fn service_config_id(
+    worker_id: &str,
+    capability: Option<&str>,
+    environment: Option<&str>,
+    lean: &Option<LocalLeanConfig>,
+    runner_max_mem_bytes: u64,
+) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"proofmesh-worker-capacity-v1\0");
+    for value in [
+        worker_id,
+        capability.unwrap_or(""),
+        environment.unwrap_or(""),
+    ] {
+        hash.update((value.len() as u64).to_be_bytes());
+        hash.update(value.as_bytes());
+    }
+    hash.update(runner_max_mem_bytes.to_be_bytes());
+    if let Some(lean) = lean {
+        hash.update([lean.memory_explicit as u8, lean.threads_explicit as u8]);
+        hash.update(lean.memory_mb.to_be_bytes());
+        hash.update(lean.threads.to_be_bytes());
+        hash.update(lean.timeout_secs.to_be_bytes());
+        hash.update(lean.toolchain.as_bytes());
+        hash.update(lean.manifest_sha256.as_bytes());
+    }
+    hex::encode(hash.finalize())
 }
 
 fn load_worker_token() -> Result<String, ServiceError> {
@@ -418,6 +496,7 @@ fn parse_local_lean_config(
             "PM_VERIFY_LEAN_TIMEOUT_SECS out of allowed range [1, 600]",
         ));
     }
+    let memory_explicit = memory_raw.is_some();
     let memory_mb = match memory_raw {
         Some(raw) => raw
             .parse::<u32>()
@@ -429,11 +508,12 @@ fn parse_local_lean_config(
             "PM_VERIFY_LEAN_MEMORY_MB out of allowed range",
         ));
     }
+    let threads_explicit = threads_raw.is_some();
     let threads = match threads_raw {
         Some(raw) => raw
             .parse::<u16>()
             .map_err(|_| ServiceError::Config("invalid PM_VERIFY_LEAN_THREADS"))?,
-        None => default_lean_threads(),
+        None => 1,
     };
     if !(MIN_LEAN_THREADS..=MAX_LEAN_THREADS).contains(&threads) {
         return Err(ServiceError::Config(
@@ -450,7 +530,9 @@ fn parse_local_lean_config(
         manifest_sha256,
         timeout_secs,
         memory_mb,
+        memory_explicit,
         threads,
+        threads_explicit,
     }))
 }
 
@@ -553,6 +635,205 @@ fn check_status(
     }
 }
 
+#[derive(Deserialize)]
+struct CapacityReply {
+    protocol: u8,
+    resource_decline: bool,
+    ttl_secs: u64,
+}
+
+fn capacity_url(cfg: &ServiceConfig) -> Result<reqwest::Url, ServiceError> {
+    cfg.base
+        .join("v1/capacity")
+        .map_err(|_| ServiceError::Config("invalid capacity endpoint"))
+}
+
+fn current_capacity(cfg: &ServiceConfig) -> Result<MemorySample, &'static str> {
+    let mut pressure = cfg.pressure.lock().unwrap_or_else(|e| e.into_inner());
+    let (budget, sample) = pm_executor::resources::sample_budget(&cfg.proc_path, &cfg.cgroups_path);
+    cfg.ledger.update_budget(budget);
+    pressure.update(Instant::now(), || {
+        if budget.cpu_millis == 0 || budget.memory_bytes == 0 {
+            MemorySample::default()
+        } else {
+            sample
+        }
+    });
+    if budget.cpu_millis == 0
+        || budget.memory_bytes == 0
+        || sample.available_bytes.is_none()
+        || sample.cgroup_read_error
+    {
+        return Err("resource sample unavailable");
+    }
+    if pressure.paused() {
+        return Err("memory pressure or recovery pending");
+    }
+    Ok(sample)
+}
+
+fn plan_need(plan: &mut Plan, cfg: &ServiceConfig) -> Result<ResourceNeed, &'static str> {
+    let cpu = cfg.ledger.budget().cpu_millis;
+    match plan {
+        Plan::Lean(lean) => {
+            if let Some(operator) = &cfg.local_lean {
+                if operator.memory_explicit && lean.memory_mb > operator.memory_mb {
+                    return Err("plan exceeds PM_VERIFY_LEAN_MEMORY_MB");
+                }
+                if operator.threads_explicit {
+                    if lean.threads_explicit && lean.threads > operator.threads {
+                        return Err("plan exceeds PM_VERIFY_LEAN_THREADS");
+                    }
+                    if !lean.threads_explicit {
+                        lean.threads = operator.threads;
+                        lean.threads_explicit = true;
+                    }
+                }
+            }
+            lean.threads = pm_executor::settings::resolve_lean_threads(
+                lean.threads_explicit.then_some(lean.threads),
+                u16::MAX,
+                cpu,
+            )
+            .map_err(|_| "Lean threads exceed effective CPU quota")?;
+            if lean.mathlib_required && lean.memory_mb < plan::MATHLIB_LEAN_MEMORY_MB {
+                return Err("Mathlib exceeds explicit Lean memory ceiling");
+            }
+            Ok(pm_executor::resources::lean_need(
+                lean.threads,
+                lean.memory_mb,
+                cpu,
+            ))
+        }
+        Plan::Runner(_) => Ok(ResourceNeed {
+            cpu_millis: 1000.min(cpu),
+            memory_bytes: cfg.runner_max_mem_bytes.saturating_add(256 << 20),
+        }),
+    }
+}
+
+fn scoped_request(
+    mut claim: reqwest::blocking::RequestBuilder,
+    cfg: &ServiceConfig,
+) -> reqwest::blocking::RequestBuilder {
+    if cfg.specialized.is_some() {
+        claim = claim
+            .header(
+                "x-pm-capability",
+                cfg.capability.as_deref().unwrap_or_default(),
+            )
+            .header(
+                "x-pm-environment",
+                cfg.environment.as_deref().unwrap_or_default(),
+            )
+            .header("x-pm-worker-id", &cfg.worker_id);
+    } else {
+        claim = claim.header("x-pm-capabilities", "allow-sorry,probe");
+    }
+    claim
+}
+
+/// Announces the current local service capacity. This request is also the
+/// protocol negotiation: an old server cannot safely receive a claim because
+/// it may dispatch a probe or honeypot whose timeout changes worker readiness.
+fn announce_capacity(
+    client: &Client,
+    cfg: &ServiceConfig,
+    available_slots: u8,
+    reason: &str,
+) -> Result<(), ServiceError> {
+    let budget = cfg.ledger.budget();
+    let config_id = hex::encode(Sha256::digest(format!(
+        "{}:{}:{}",
+        cfg.config_id, budget.cpu_millis, budget.memory_bytes
+    )));
+    let mathlib = cfg.mathlib
+        && pm_executor::resources::lean_need(
+            1,
+            cfg.local_lean
+                .as_ref()
+                .map_or(plan::MATHLIB_LEAN_MEMORY_MB, |v| {
+                    v.memory_mb.max(plan::MATHLIB_LEAN_MEMORY_MB)
+                }),
+            budget.cpu_millis,
+        )
+        .memory_bytes
+        .saturating_add(pm_executor::capacity::DEFAULT_SAFETY_MARGIN_BYTES)
+            <= budget.memory_bytes;
+    let response = scoped_request(client.post(capacity_url(cfg)?), cfg)
+        .bearer_auth(&cfg.token)
+        .json(&json!({
+            "protocol": 1,
+            "available_slots": available_slots,
+            "reason": reason,
+            "config_id": config_id,
+            "mathlib": mathlib,
+        }))
+        .send()
+        .map_err(|_| ServiceError::Transport)?;
+    if matches!(response.status().as_u16(), 404 | 405 | 501) {
+        return Err(ServiceError::Config(
+            "Server lacks Worker capacity protocol; upgrade Server before starting Worker",
+        ));
+    }
+    let response = check_status(response)?;
+    if response.status().as_u16() != 200 {
+        return Err(ServiceError::Config(
+            "unexpected capacity status; upgrade Server",
+        ));
+    }
+    let negotiated = response.json::<CapacityReply>().ok().is_some_and(|reply| {
+        reply.protocol == 1 && reply.resource_decline && (1..=90).contains(&reply.ttl_secs)
+    });
+    if !negotiated {
+        return Err(ServiceError::Config(
+            "invalid capacity protocol response; upgrade Server before starting Worker",
+        ));
+    }
+    Ok(())
+}
+
+fn post_lease_action(
+    client: &Client,
+    cfg: &ServiceConfig,
+    endpoint: &str,
+    lease: &ExecutionLease,
+    extra: serde_json::Value,
+) -> Result<(), ServiceError> {
+    let url = cfg
+        .base
+        .join(endpoint)
+        .map_err(|_| ServiceError::Config("invalid lease endpoint"))?;
+    let mut body = json!({ "request_id": lease.request_id, "lease_id": lease.lease_id });
+    if let (Some(dst), Some(src)) = (body.as_object_mut(), extra.as_object()) {
+        dst.extend(src.clone());
+    }
+    let response = client
+        .post(url)
+        .bearer_auth(&cfg.token)
+        .json(&body)
+        .send()
+        .map_err(|_| ServiceError::Transport)?;
+    if response.status().as_u16() == 409 {
+        return Err(ServiceError::LeaseLost);
+    }
+    let response = check_status(response)?;
+    let status = if endpoint == "v1/start" {
+        "started"
+    } else {
+        "declined"
+    };
+    if response.status().as_u16() != 200
+        || response
+            .json::<serde_json::Value>()
+            .ok()
+            .is_none_or(|v| v["status"] != status)
+    {
+        return Err(ServiceError::Decode("lease transition"));
+    }
+    Ok(())
+}
+
 fn compute_renew_interval(lease: &ExecutionLease, override_interval: Option<Duration>) -> Duration {
     override_interval.unwrap_or_else(|| {
         let ttl = lease.expires_at.saturating_sub(lease.acquired_at);
@@ -653,11 +934,17 @@ fn spawn_lease_renewer(
     })
 }
 
+fn stop_lease_renewer(control: &RenewControl, renewer: thread::JoinHandle<()>) {
+    control.done.store(true, Ordering::Release);
+    let _ = renewer.join();
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TickOutcome {
     Idle,
     Processed,
     Stopped,
+    Paused,
 }
 
 enum RemotePayloadFetch {
@@ -722,9 +1009,68 @@ fn tick(
     if should_stop(stop) {
         return Ok(TickOutcome::Stopped);
     }
+    let sample = match current_capacity(cfg) {
+        Ok(sample) => sample,
+        Err(reason) => {
+            eprintln!("verifier service paused: {reason}");
+            announce_capacity(client, cfg, 0, reason)?;
+            return Ok(TickOutcome::Paused);
+        }
+    };
+    let budget = cfg.ledger.budget();
+    if let Some(lean) = &cfg.local_lean {
+        if lean.threads_explicit
+            && pm_executor::settings::resolve_lean_threads(
+                Some(lean.threads),
+                u16::MAX,
+                budget.cpu_millis,
+            )
+            .is_err()
+        {
+            announce_capacity(client, cfg, 0, "configured threads exceed CPU budget")?;
+            return Err(ServiceError::Config(
+                "PM_VERIFY_LEAN_THREADS exceeds effective CPU quota",
+            ));
+        }
+    }
+    let minimum = if let Some(lean) = cfg
+        .local_lean
+        .as_ref()
+        .filter(|_| cfg.plans.is_none() || cfg.specialized.is_some())
+    {
+        pm_executor::resources::lean_need(lean.threads, lean.memory_mb, budget.cpu_millis)
+    } else {
+        pm_executor::resources::lean_need(1, DEFAULT_LEAN_MEMORY_MB, budget.cpu_millis)
+    };
+    if minimum
+        .memory_bytes
+        .saturating_add(pm_executor::capacity::DEFAULT_SAFETY_MARGIN_BYTES)
+        > budget.memory_bytes
+    {
+        announce_capacity(client, cfg, 0, "configured minimum exceeds static budget")?;
+        return Err(ServiceError::Config(
+            "minimum execution budget exceeds memory ceiling",
+        ));
+    }
+    let mut reservation = match cfg.ledger.try_reserve(minimum, sample.available_bytes) {
+        Ok(reservation) => reservation,
+        Err(err) => {
+            announce_capacity(
+                client,
+                cfg,
+                0,
+                &format!("local resource reservation unavailable: {err:?}"),
+            )?;
+            return Ok(TickOutcome::Paused);
+        }
+    };
+    announce_capacity(client, cfg, 1, "ready")?;
+    if should_stop(stop) {
+        return Ok(TickOutcome::Stopped);
+    }
     let claim_url = cfg
         .base
-        .join("v1/claim")
+        .join("v1/resource-claim")
         .map_err(|_| ServiceError::Config("invalid claim endpoint"))?;
     let renew_url = cfg
         .base
@@ -735,21 +1081,7 @@ fn tick(
         .join("v1/complete")
         .map_err(|_| ServiceError::Config("invalid complete endpoint"))?;
 
-    let mut claim = client.post(claim_url);
-    if cfg.specialized.is_some() {
-        claim = claim
-            .header(
-                "x-pm-capability",
-                cfg.capability.as_deref().unwrap_or_default(),
-            )
-            .header(
-                "x-pm-environment",
-                cfg.environment.as_deref().unwrap_or_default(),
-            )
-            .header("x-pm-worker-id", &cfg.worker_id);
-    } else {
-        claim = claim.header("x-pm-capabilities", "allow-sorry,probe");
-    }
+    let mut claim = scoped_request(client.post(claim_url), cfg);
     let wait_enabled = long_poll && cfg.wait_secs > 0;
     if wait_enabled {
         claim = claim.header("x-pm-wait-secs", cfg.wait_secs.to_string());
@@ -778,6 +1110,11 @@ fn tick(
     } else {
         claim_req.send().map_err(|_| ServiceError::Transport)?
     };
+    if claim_resp.status().as_u16() == 422 {
+        return Err(ServiceError::Config(
+            "server scope or mandatory Mathlib challenge incompatible with Worker budget",
+        ));
+    }
     let claim_resp = check_status(claim_resp)?;
     let Some(Claim { lease, request }) = claim_resp
         .json::<Option<Claim>>()
@@ -823,7 +1160,7 @@ fn tick(
             .and_then(|dir| load_plan(dir, &request.request_id))
     };
     let mut fetch_error: Option<ServiceError> = None;
-    let plan = match local_plan {
+    let mut plan = match local_plan {
         Some(plan) => Some(plan),
         None => match cfg.local_lean.as_ref() {
             Some(local_lean)
@@ -846,18 +1183,74 @@ fn tick(
         },
     };
 
-    let (outcome, failure, detail) = match (&fetch_error, plan) {
-        (Some(_), _) => (Outcome::InfraFault, Some(FailureClass::Environment), None),
-        (None, Some(plan)) => dispatch_plan(plan, &request, cfg, &control.cancel),
-        (None, None) => (Outcome::InfraFault, Some(FailureClass::Environment), None),
-    };
-
-    control.done.store(true, Ordering::Release);
-    let _ = renewer.join();
-
     if let Some(err) = fetch_error {
+        stop_lease_renewer(&control, renewer);
         return Err(err);
     }
+    // The claim may have waited longer than a sampling interval. Even a
+    // missing plan must not produce a health fault while admission is frozen.
+    let admission = current_capacity(cfg)
+        .map_err(|why| (false, why))
+        .and_then(|fresh| {
+            if should_stop(stop) || control.cancel.load(Ordering::Acquire) {
+                return Err((false, "cancelled before execution"));
+            }
+            let need = match plan.as_mut() {
+                Some(p) => plan_need(p, cfg).map_err(|why| (true, why))?,
+                None => minimum,
+            };
+            if need
+                .memory_bytes
+                .saturating_add(pm_executor::capacity::DEFAULT_SAFETY_MARGIN_BYTES)
+                > cfg.ledger.budget().memory_bytes
+            {
+                return Err((true, "task and safety margin exceed static memory budget"));
+            }
+            reservation
+                .adjust(need, fresh.available_bytes)
+                .map_err(|err| {
+                    use pm_executor::capacity::AdmissionError;
+                    match err {
+                        AdmissionError::Cpu | AdmissionError::Memory => {
+                            (true, "task exceeds static budget")
+                        }
+                        _ => (false, "insufficient dynamic headroom"),
+                    }
+                })
+        });
+    if let Err((permanent, why)) = admission {
+        stop_lease_renewer(&control, renewer);
+        // The lease is bound to the configuration announced before the poll.
+        // A later downgrade must never blacklist that original configuration.
+        let permanent = permanent && budget == cfg.ledger.budget();
+        let reason = if permanent { "permanent" } else { "temporary" };
+        eprintln!("verifier service decline ({reason}): {why}");
+        post_lease_action(
+            client,
+            cfg,
+            "v1/decline",
+            &lease,
+            json!({ "reason": reason }),
+        )?;
+        drop(reservation);
+        announce_capacity(client, cfg, 0, why)?;
+        if permanent && !long_poll {
+            return Err(ServiceError::Config(why));
+        }
+        return Ok(TickOutcome::Paused);
+    }
+    if let Err(err) = post_lease_action(client, cfg, "v1/start", &lease, json!({})) {
+        stop_lease_renewer(&control, renewer);
+        return Err(err);
+    }
+    // Dispatch is synchronous through process-group termination and wait.
+    // No task RSS is attributed from a shared cgroup sample.
+    let (outcome, failure, detail) = match plan {
+        Some(plan) => dispatch_plan(plan, &request, cfg, &control.cancel),
+        None => (Outcome::InfraFault, Some(FailureClass::Environment), None),
+    };
+    drop(reservation);
+    stop_lease_renewer(&control, renewer);
 
     match control.state.load(Ordering::Acquire) {
         RENEW_UNAUTHORIZED => return Err(ServiceError::Unauthorized),
@@ -934,6 +1327,10 @@ fn run_loop(
                 }
             }
             Ok(TickOutcome::Stopped) => break,
+            Ok(TickOutcome::Paused) => {
+                touch_heartbeat(&cfg.heartbeat_file);
+                sleep_interruptible(cfg.poll_interval.max(Duration::from_secs(1)), stop);
+            }
             Err(ServiceError::LeaseLost) => {
                 eprintln!("verifier service warning: lease lost during execution");
                 backoff = cfg.poll_interval;
@@ -960,8 +1357,13 @@ pub fn run(options: Options, continuous: bool) -> Result<(), ServiceError> {
     let stop = Arc::new(AtomicBool::new(false));
 
     if !continuous {
-        let _ = tick(&client, &cfg, &stop, false)?;
-        return Ok(());
+        return match tick(&client, &cfg, &stop, false)? {
+            TickOutcome::Idle | TickOutcome::Processed => Ok(()),
+            TickOutcome::Paused => Err(ServiceError::Unavailable(
+                "local resources unavailable, retry later",
+            )),
+            TickOutcome::Stopped => Err(ServiceError::Unavailable("stopped before claim")),
+        };
     }
 
     run_loop(&client, &cfg, &stop)

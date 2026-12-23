@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shlex
 import socket
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from lean_lanes import run_lanes
+from resource_protocol import legacy_matrix, trusted_matrix
 
 server, worker, lean = map(lambda p: str(Path(p).resolve()), sys.argv[1:])
 submit, execute, key, key_v2 = [secrets.token_hex(32) for _ in range(4)]
@@ -120,6 +122,15 @@ with tempfile.TemporaryDirectory() as td:
         PM_VERIFY_WORKER_TOKEN=execute,
         PM_VERIFY_WORKER_ID="worker",
     )
+    legacy_matrix(worker, worker_env)
+    observed = root / "lean-argv"
+    wrapper = root / "record-lean"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$@" >> {shlex.quote(str(observed))}\n'
+        f'exec {shlex.quote(lean)} "$@"\n'
+    )
+    wrapper.chmod(0o700)
     proc = start(addr, server_env)
     try:
         # 2. HTTP status mapping for QueueError: 400 invalid id, 404 unknown job.
@@ -147,7 +158,8 @@ with tempfile.TemporaryDirectory() as td:
                 source=source,
                 signatures=["theorem goal : True"],
                 allowed_imports=[],
-                lean=lean,
+                lean=str(wrapper),
+                threads=1,
                 directory=str(workspace),
                 toolchain=pin,
                 revision="a" * 40,
@@ -165,6 +177,8 @@ with tempfile.TemporaryDirectory() as td:
             post(addr, "enqueue", mutated, submit, 409)
             post(addr, "complete", dict(job, outcome="passed", trusted=True), submit, 401)
 
+            if n == 0:
+                trusted_matrix(post, addr, execute, submit, rid)
             subprocess.run(
                 [
                     worker,
@@ -191,6 +205,10 @@ with tempfile.TemporaryDirectory() as td:
             receipt = json.loads(signed["payload"])
             assert all(receipt[k] == v for k, v in job.items())
             assert receipt["trusted"] and receipt["outcome"] == outcome, receipt
+            if n == 0:
+                args = observed.read_text().splitlines()
+                assert args[args.index("-M") + 1] == "1024", args
+                assert args[args.index("-j") + 1] == "1", args
             print(rid, receipt["outcome"])
 
         # Non-secret error logging when worker token is rejected.

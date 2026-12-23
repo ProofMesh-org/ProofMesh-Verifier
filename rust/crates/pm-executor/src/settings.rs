@@ -1,6 +1,77 @@
 //! Operator configuration only. These defaults never grant Worker admission.
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadConfigError {
+    Invalid,
+    OverBudget,
+}
+
+/// CPU budget is the intersection of affinity and every visible ancestor quota.
+/// Each quota is a raw cgroup `cpu.max` value (or v1 quota/period pair).
+pub fn effective_cpu_millis(
+    affinity_cores: u16,
+    quotas: impl IntoIterator<Item = String>,
+) -> Option<u64> {
+    if affinity_cores == 0 {
+        return None;
+    }
+    let mut budget = u64::from(affinity_cores) * 1000;
+    for raw in quotas {
+        let parts: Vec<_> = raw.split_whitespace().collect();
+        if parts.len() != 2 {
+            return None;
+        }
+        if parts[0] == "max" {
+            continue;
+        }
+        let quota = parts[0].parse::<u64>().ok()?;
+        let period = parts[1].parse::<u64>().ok()?;
+        if quota == 0 || period == 0 {
+            return None;
+        }
+        budget = budget.min(quota.saturating_mul(1000) / period);
+    }
+    (budget > 0).then_some(budget)
+}
+
+/// Resolve the integer Lean thread count against the same CPU share used by
+/// admission. Fractional CPU shares still permit one thread (cgroup throttles it).
+pub fn resolve_lean_threads(
+    explicit: Option<u16>,
+    affinity_cores: u16,
+    effective_cpu_millis: u64,
+) -> Result<u16, ThreadConfigError> {
+    let requested =
+        explicit.unwrap_or_else(|| effective_cpu_millis.div_ceil(1000).clamp(1, 16) as u16);
+    if !(1..=64).contains(&requested) || affinity_cores == 0 || effective_cpu_millis == 0 {
+        return Err(ThreadConfigError::Invalid);
+    }
+    let allocatable = effective_cpu_millis
+        .div_ceil(1000)
+        .min(u64::from(affinity_cores))
+        .max(1) as u16;
+    if explicit.is_some() && requested > allocatable {
+        return Err(ThreadConfigError::OverBudget);
+    }
+    Ok(requested)
+}
+
+/// Conservative import detection shared by local, remote, and Personal paths.
+pub fn needs_mathlib(source: &str, imports: &[String], metadata_known: bool) -> bool {
+    if !metadata_known {
+        return true;
+    }
+    pm_verifier_contract::protocol::needs_mathlib(imports)
+        || source.lines().any(|line| {
+            let line = line.trim_start();
+            line.strip_prefix("import ").is_some_and(|rest| {
+                rest.split_whitespace()
+                    .any(|name| name == "Mathlib" || name.starts_with("Mathlib."))
+            })
+        })
+}
+
 pub const DEFAULT_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
@@ -45,24 +116,12 @@ impl Options {
         if mib == 0 {
             return None;
         }
-        let mut cores = host_cores;
-        if let Some(raw) = cpu_max {
-            let mut parts = raw.split_whitespace();
-            let quota = parts.next()?;
-            let period = parts.next()?.parse::<u64>().ok()?;
-            if period == 0 || parts.next().is_some() {
-                return None;
-            }
-            if quota != "max" {
-                let q = quota.parse::<u64>().ok()?;
-                if q == 0 {
-                    return None;
-                }
-                cores = u64::from(cores).min(q.div_ceil(period)) as u16;
-            }
-        }
+        let quotas = cpu_max.map(str::to_owned).into_iter();
+        let cores = effective_cpu_millis(host_cores, quotas)?
+            .div_ceil(1000)
+            .min(u64::from(u16::MAX)) as u16;
         Some((
-            ((u64::from(mib) * 85) / 100).max(1) as u32,
+            crate::resources::slot_heap_mib(mib)?,
             (cores / slots).max(1),
         ))
     }
@@ -142,14 +201,14 @@ mod tests {
     #[test]
     fn presets_never_override_explicit_flags_or_imply_admission() {
         let node = Options::default().with_preset("node").unwrap();
-        assert_eq!(node.slot("8g", 24, None), Some((6963, 24)));
+        assert_eq!(node.slot("8g", 24, None), Some((5051, 24)));
         assert_eq!(node.build, Some(false));
         assert!(!node.admission);
         let ops = Options::default().with_preset("ops").unwrap();
         assert_eq!(ops.build, Some(true));
         assert_eq!(ops.reserve_short_slot, Some(true));
         assert!(!ops.admission);
-        assert_eq!(ops.slot("12G", 24, Some("550000 100000")), Some((10444, 3)));
+        assert_eq!(ops.slot("12G", 24, Some("550000 100000")), Some((8145, 3)));
         let explicit = Options {
             max_concurrency: Some(3),
             build: Some(false),
@@ -157,7 +216,7 @@ mod tests {
             admission: true,
         };
         assert_eq!(explicit.with_preset("ops"), Some(explicit));
-        assert_eq!(explicit.slot("512m", 2, None), Some((435, 1)));
+        assert_eq!(explicit.slot("512m", 2, None), None);
         for value in ["0g", "-1g", "8gb", "4294967295G", "λ"] {
             assert_eq!(node.slot(value, 4, None), None);
         }
@@ -205,6 +264,40 @@ mod tests {
             }
         }
         assert_eq!(Options::default().with_preset("cluster"), None);
+    }
+
+    #[test]
+    fn cpu_intersection_keeps_fractional_capacity_but_rejects_explicit_overrun() {
+        assert_eq!(
+            effective_cpu_millis(24, ["400000 100000".into()]),
+            Some(4000)
+        );
+        assert_eq!(
+            effective_cpu_millis(24, ["400000 100000".into(), "max 100000".into()]),
+            Some(4000)
+        );
+        assert_eq!(resolve_lean_threads(None, 24, 500), Ok(1));
+        assert_eq!(resolve_lean_threads(Some(1), 24, 500), Ok(1));
+        assert_eq!(
+            resolve_lean_threads(Some(2), 24, 500),
+            Err(ThreadConfigError::OverBudget)
+        );
+        assert_eq!(
+            resolve_lean_threads(Some(65), 24, 64000),
+            Err(ThreadConfigError::Invalid)
+        );
+    }
+
+    #[test]
+    fn mathlib_demand_is_conservative_and_uses_contract_rule() {
+        assert!(needs_mathlib("theorem x : True := by trivial", &[], false));
+        assert!(needs_mathlib(
+            "import Mathlib.Data.Nat.Basic\nexample : True := by trivial",
+            &[],
+            true
+        ));
+        assert!(needs_mathlib("", &["Mathlib.Algebra".to_string()], true));
+        assert!(!needs_mathlib("import Lean\n", &["Lean".to_string()], true));
     }
 
     #[test]
