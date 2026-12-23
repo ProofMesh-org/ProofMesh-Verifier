@@ -18,7 +18,7 @@ const USAGE: &str = concat!(
     "Usage: pm-worker --version\n",
     "       pm-worker --healthcheck [--max-age SECS]\n",
     "       pm-worker (--service | --service-once) [--url URL] [--plans DIR] [--worker-id ID] ",
-    "[--capability CAP] [--environment ENV] [--poll-ms MS] [--renew-secs SECS] (Linux only)\n",
+    "[--capability CAP] [--environment ENV] [--poll-ms MS] [--renew-secs SECS] [--drain-timeout-secs SECS] (Linux only)\n",
     "       pm-worker (--personal | --shared-drafts) [--once] [--url URL] [--worker-id ID] ",
     "[--token-file PATH] [--backend lean] [--tier basic] (Linux only)\n",
     "       pm-worker --bundle-info\n",

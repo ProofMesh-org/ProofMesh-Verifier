@@ -1,14 +1,15 @@
 use super::plan::{failure_class_for_non_diag, DEFAULT_LEAN_MEMORY_MB, DEFAULT_LEAN_TIMEOUT_SECS};
 use super::{
-    compute_renew_interval, parse_local_lean_config, parse_runner_allowlist_env,
+    build_renew_client, compute_renew_interval, handle_pre_start_drain, load_worker_token_from,
+    parse_drain_timeout_secs, parse_local_lean_config, parse_runner_allowlist_env,
     parse_runner_max_mem_bytes,
     plan::{
         dispatch_plan, execute_runner, parse_runner_result, validate_lean_plan,
         validate_runner_plan, LeanPlan, LocalLeanConfig, Plan, RemoteLeanPayload, RunnerPlan,
         MATHLIB_LEAN_MEMORY_MB,
     },
-    run_loop, tick, Options, ServiceConfig, ServiceError, TickOutcome,
-    DEFAULT_RUNNER_MAX_MEM_BYTES,
+    run_loop, tick, Options, ServiceConfig, ServiceError, ShutdownControl, ShutdownPhase,
+    TickOutcome, DEFAULT_DRAIN_TIMEOUT_SECS, DEFAULT_RUNNER_MAX_MEM_BYTES,
 };
 use pm_domain::ExecutionClass;
 use pm_verifier_contract::protocol::{ExecutionLease, FailureClass, Outcome, Receipt, Request};
@@ -73,6 +74,7 @@ fn test_cfg(
         poll_interval: Duration::from_millis(50),
         wait_secs: 0,
         renew_interval: None,
+        drain_timeout: Duration::from_secs(DEFAULT_DRAIN_TIMEOUT_SECS),
         runner_allowlist: allowlist,
         runner_max_mem_bytes: DEFAULT_RUNNER_MAX_MEM_BYTES,
         heartbeat_file,
@@ -693,8 +695,8 @@ fn lease_renewer_renews_during_slow_runner_job() {
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let outcome = tick(&client, &cfg, &stop, false).unwrap();
+    let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
+    let outcome = tick(&client, &client, &cfg, &shutdown, false).unwrap();
     assert_eq!(outcome, TickOutcome::Processed);
     let (renew_count, completed_outcome) = server.join().unwrap();
     assert!(renew_count >= 1, "expected at least one /v1/renew call");
@@ -734,8 +736,8 @@ fn daemon_survives_409_conflict_on_complete_and_continues_polling() {
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_server = stop.clone();
+    let shutdown = ShutdownControl::new(Duration::from_secs(DEFAULT_DRAIN_TIMEOUT_SECS), false);
+    let stop_server = shutdown.clone();
     let server = thread::spawn(move || {
         let mut claims = 0usize;
         let mut completes = Vec::new();
@@ -761,7 +763,7 @@ fn daemon_survives_409_conflict_on_complete_and_continues_polling() {
                             &json!({ "error": "stale_lease" }),
                         );
                     } else {
-                        stop_server.store(true, Ordering::Release);
+                        stop_server.request_drain();
                         write_http_json(
                             &mut stream,
                             "200 OK",
@@ -787,7 +789,7 @@ fn daemon_survives_409_conflict_on_complete_and_continues_polling() {
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
-    run_loop(&client, &cfg, &stop).unwrap();
+    run_loop(&client, &client, &cfg, &shutdown).unwrap();
     let completes = server.join().unwrap();
     assert_eq!(completes, vec!["stale-job-1", "good-job-2"]);
     assert!(cfg.heartbeat_file.is_file());
@@ -988,9 +990,9 @@ fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
+    let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
     assert_eq!(
-        tick(&client, &cfg, &stop, false),
+        tick(&client, &client, &cfg, &shutdown, false),
         Err(ServiceError::LeaseLost)
     );
     server.join().unwrap();
@@ -1044,7 +1046,7 @@ fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
     });
     cfg.base = reqwest::Url::parse(&format!("http://{addr2}/")).unwrap();
     assert_eq!(
-        tick(&client, &cfg, &stop, false),
+        tick(&client, &client, &cfg, &shutdown, false),
         Ok(TickOutcome::Processed)
     );
     let (saw_payload, outcome) = server2.join().unwrap();
@@ -1140,14 +1142,14 @@ fn long_poll_claim_stops_promptly_when_stop_requested() {
         .timeout(Duration::from_secs(35))
         .build()
         .unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_trigger = stop.clone();
+    let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
+    let stop_trigger = shutdown.clone();
     let stopper = thread::spawn(move || {
         thread::sleep(Duration::from_millis(120));
-        stop_trigger.store(true, Ordering::Release);
+        stop_trigger.request_force_stop();
     });
     let started = Instant::now();
-    assert_eq!(run_loop(&client, &cfg, &stop), Ok(()));
+    assert_eq!(run_loop(&client, &client, &cfg, &shutdown), Ok(()));
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "run_loop should exit promptly on stop during long-poll, took {:?}",
@@ -1337,6 +1339,102 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         (Outcome::InfraFault, Some(FailureClass::Timeout)),
         "{detail:?}"
     );
+}
+
+#[test]
+fn drain_timeout_config_validation() {
+    assert_eq!(
+        parse_drain_timeout_secs(None, None),
+        Ok(Duration::from_secs(750))
+    );
+    assert_eq!(parse_drain_timeout_secs(Some(0), None), Ok(Duration::ZERO));
+    assert_eq!(
+        parse_drain_timeout_secs(Some(3600), None),
+        Ok(Duration::from_secs(3600))
+    );
+    assert_eq!(
+        parse_drain_timeout_secs(None, Some("120".into())),
+        Ok(Duration::from_secs(120))
+    );
+    assert_eq!(
+        parse_drain_timeout_secs(Some(5), Some("999".into())),
+        Ok(Duration::from_secs(5))
+    );
+    assert!(matches!(
+        parse_drain_timeout_secs(Some(3601), None),
+        Err(ServiceError::Config(_))
+    ));
+    assert!(matches!(
+        parse_drain_timeout_secs(None, Some("3601".into())),
+        Err(ServiceError::Config(_))
+    ));
+    assert!(matches!(
+        parse_drain_timeout_secs(None, Some("-1".into())),
+        Err(ServiceError::Config(_))
+    ));
+    assert!(matches!(
+        parse_drain_timeout_secs(None, Some("abc".into())),
+        Err(ServiceError::Config(_))
+    ));
+
+    let opts = Options::parse(
+        ["--drain-timeout-secs", "42"]
+            .into_iter()
+            .map(str::to_owned),
+    )
+    .unwrap();
+    assert_eq!(opts.drain_timeout_secs, Some(42));
+    assert!(Options::parse(
+        ["--drain-timeout-secs", "-5"]
+            .into_iter()
+            .map(str::to_owned)
+    )
+    .is_err());
+    assert!(Options::parse(
+        ["--drain-timeout-secs", "10", "--drain-timeout-secs", "20"]
+            .into_iter()
+            .map(str::to_owned)
+    )
+    .is_err());
+}
+
+#[test]
+fn worker_token_file_trims_whitespace_and_rejects_non_regular() {
+    let dir = tempfile::tempdir().unwrap();
+    let tok_file = dir.path().join("draft_pat");
+    let raw = "pmt_0123456789abcdef0123456789abcdef";
+    fs::write(&tok_file, format!("  {raw}\r\n")).unwrap();
+    assert_eq!(
+        load_worker_token_from(None, Some(tok_file.to_string_lossy().into_owned())),
+        Ok(raw.to_owned())
+    );
+    assert!(load_worker_token_from(None, Some(dir.path().to_string_lossy().into_owned())).is_err());
+    assert!(load_worker_token_from(None, Some("relative/token".into())).is_err());
+    assert!(load_worker_token_from(None, None).is_err());
+}
+
+#[test]
+fn drain_state_machine_transitions_and_timeout_escalation() {
+    let sc = ShutdownControl::new(Duration::from_millis(80), false);
+    assert_eq!(sc.phase(), ShutdownPhase::Running);
+    sc.request_drain();
+    let first = sc.phase();
+    assert!(
+        matches!(first, ShutdownPhase::Draining { .. }),
+        "got {first:?}"
+    );
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(sc.phase(), ShutdownPhase::ForceStop);
+
+    let immediate = ShutdownControl::new(Duration::ZERO, false);
+    immediate.request_drain();
+    assert_eq!(immediate.phase(), ShutdownPhase::ForceStop);
+
+    let manual = ShutdownControl::new(Duration::from_secs(60), false);
+    manual.request_drain();
+    assert!(matches!(manual.phase(), ShutdownPhase::Draining { .. }));
+    manual.request_force_stop();
+    assert_eq!(manual.phase(), ShutdownPhase::ForceStop);
 }
 
 #[path = "resource_http_tests.rs"]

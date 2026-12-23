@@ -82,6 +82,7 @@ fn static_test_app(dir: &Path, key: &str, kid: Option<&str>) -> App {
         quarantine: QuarantineStore::load(dir).unwrap(),
         notify_trusted: Notify::new(),
         notify_draft: Notify::new(),
+        notify_capacity: Notify::new(),
         shutdown: Arc::new(Notify::new()),
         shutting_down: AtomicBool::new(false),
     })
@@ -184,6 +185,7 @@ fn unified_test_app(
         quarantine: QuarantineStore::load(dir).unwrap(),
         notify_trusted: Notify::new(),
         notify_draft: Notify::new(),
+        notify_capacity: Notify::new(),
         shutdown: Arc::new(Notify::new()),
         shutting_down: AtomicBool::new(false),
     })
@@ -1897,4 +1899,108 @@ async fn another_capacity_report_cannot_double_dispatch_or_restart_a_lease() {
     let binding = json!({"request_id":"only-slot-a","lease_id":first["lease"]["lease_id"]});
     assert_eq!(post("/v1/start", Some(binding.clone())).await.0, Code::OK);
     assert_eq!(post("/v1/start", Some(binding)).await.0, Code::CONFLICT);
+}
+
+#[tokio::test]
+async fn resource_claim_long_poll_wakes_on_capacity_zero_with_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(dir.path(), KEY_V1, Some("k1")));
+    let ready = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"config-1","mathlib":true});
+    let draining = json!({"protocol":1,"available_slots":0,"reason":"draining","config_id":"config-1","mathlib":true});
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(ready),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let claim_router = router.clone();
+    let started = std::time::Instant::now();
+    let claim_task = tokio::spawn(async move {
+        send_req(
+            &claim_router,
+            Method::POST,
+            "/v1/resource-claim",
+            Some(WORKER_TOKEN),
+            &[("x-pm-wait-secs", "20")],
+            None,
+        )
+        .await
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(draining),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, body) = tokio::time::timeout(std::time::Duration::from_secs(2), claim_task)
+        .await
+        .expect("long-poll should wake immediately on capacity(0)")
+        .unwrap();
+    assert_eq!(code, Code::OK);
+    assert!(
+        body.is_null(),
+        "expected 200 null for fenced long-poll, got {body}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn resource_claim_long_poll_wakes_on_capacity_generation_change_with_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(dir.path(), KEY_V1, Some("k1")));
+    let ready1 = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"config-1","mathlib":true});
+    let ready2 = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"config-2","mathlib":true});
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(ready1),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let claim_router = router.clone();
+    let claim_task = tokio::spawn(async move {
+        send_req(
+            &claim_router,
+            Method::POST,
+            "/v1/resource-claim",
+            Some(WORKER_TOKEN),
+            &[("x-pm-wait-secs", "20")],
+            None,
+        )
+        .await
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(ready2),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, body) = tokio::time::timeout(std::time::Duration::from_secs(2), claim_task)
+        .await
+        .expect("long-poll should wake immediately on newer capacity generation")
+        .unwrap();
+    assert_eq!(code, Code::OK);
+    assert!(
+        body.is_null(),
+        "expected 200 null for fenced long-poll, got {body}"
+    );
 }

@@ -78,3 +78,12 @@ For `--service-once`, exit 0 means idle or processed, 75 means temporarily
 unavailable (retry with backoff), and 2 indicates invalid configuration or an
 unsupported Server. Exit 1 covers other errors such as authentication, lease or transport failures.
 Do not schedule a legacy trial claim to test compatibility.
+
+## Bounded Drain & Long-Poll Wakeup
+
+`pm-worker` accepts `--drain-timeout-secs SECS` or `PM_VERIFY_DRAIN_TIMEOUT_SECS` (default `750`, valid range `[0, 3600]`), aligned with `stop_grace_period: 780s` and Watchtower `WATCHTOWER_TIMEOUT=780s`:
+
+- **1st `SIGTERM`**: enters bounded drain, stops claiming new work, keeps renewing any active in-flight lease, and submits its genuine receipt on completion.
+- **Long-poll wakeup**: when drain begins during `POST /v1/resource-claim`, the Worker posts `POST /v1/capacity {available_slots: 0, reason: "draining"}`; the Server bumps `capacity_generation`, notifies `notify_capacity`, and wakes the blocked long-poll immediately with `200 null` (or returns any lease already assigned milliseconds earlier, which the Worker returns via `POST /v1/decline {reason: "temporary"}` before `v1/start`).
+- **2nd `SIGTERM`, `SIGINT`, or drain timeout**: escalates immediately to `ForceStop`, cancels and reaps the active child process group, releases local reservations, and never submits a false `InfraFault` receipt.
+- **Ambiguity safety**: transport errors on `POST /v1/start` never trigger `v1/decline`; transport errors on `POST /v1/complete` during drain log clearly and exit `0` without retry backoff so the lease protocol reconciles safely.

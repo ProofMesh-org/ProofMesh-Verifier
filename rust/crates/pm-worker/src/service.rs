@@ -47,15 +47,121 @@ const MAX_RENEW_SECS: u64 = 60;
 const DEFAULT_RUNNER_MAX_MEM_BYTES: u64 = 4 << 30;
 const MIN_RUNNER_MAX_MEM_BYTES: u64 = 64 << 20;
 const MAX_RUNNER_MAX_MEM_BYTES: u64 = 64 << 30;
+const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 750;
+const MAX_DRAIN_TIMEOUT_SECS: u64 = 3_600;
+const RENEW_HTTP_TIMEOUT_SECS: u64 = 10;
+const RENEW_RETRY_CAP_SECS: u64 = 2;
 
 const RENEW_ACTIVE: u8 = 0;
 const RENEW_LOST: u8 = 1;
 const RENEW_UNAUTHORIZED: u8 = 2;
+const RENEW_CONFLICT_DURING_COMPLETE: u8 = 3;
 
-static STOP: AtomicBool = AtomicBool::new(false);
+static DRAIN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static FORCE_STOP: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn handle_stop(_: libc::c_int) {
-    STOP.store(true, Ordering::Release);
+extern "C" fn handle_sigterm(_: libc::c_int) {
+    // 1st SIGTERM: request bounded drain (stop claiming, finish active job).
+    // 2nd SIGTERM: escalate immediately to force cancellation.
+    if DRAIN_REQUESTED.swap(true, Ordering::AcqRel) {
+        FORCE_STOP.store(true, Ordering::Release);
+    }
+}
+
+extern "C" fn handle_sigint(_: libc::c_int) {
+    // SIGINT: immediate force cancellation.
+    DRAIN_REQUESTED.store(true, Ordering::Release);
+    FORCE_STOP.store(true, Ordering::Release);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShutdownPhase {
+    Running,
+    Draining { deadline: Instant },
+    ForceStop,
+}
+
+#[derive(Clone)]
+struct ShutdownControl {
+    drain_requested: Arc<AtomicBool>,
+    force_stop: Arc<AtomicBool>,
+    drain_deadline: Arc<Mutex<Option<Instant>>>,
+    drain_logged: Arc<AtomicBool>,
+    timeout_logged: Arc<AtomicBool>,
+    draining_announced: Arc<AtomicBool>,
+    drain_timeout: Duration,
+    use_process_signals: bool,
+}
+
+impl ShutdownControl {
+    fn new(drain_timeout: Duration, use_process_signals: bool) -> Self {
+        Self {
+            drain_requested: Arc::new(AtomicBool::new(false)),
+            force_stop: Arc::new(AtomicBool::new(false)),
+            drain_deadline: Arc::new(Mutex::new(None)),
+            drain_logged: Arc::new(AtomicBool::new(false)),
+            timeout_logged: Arc::new(AtomicBool::new(false)),
+            draining_announced: Arc::new(AtomicBool::new(false)),
+            drain_timeout,
+            use_process_signals,
+        }
+    }
+
+    fn is_force_stopped(&self) -> bool {
+        (self.use_process_signals && FORCE_STOP.load(Ordering::Acquire))
+            || self.force_stop.load(Ordering::Acquire)
+    }
+
+    fn is_draining(&self) -> bool {
+        (self.use_process_signals && DRAIN_REQUESTED.load(Ordering::Acquire))
+            || self.drain_requested.load(Ordering::Acquire)
+    }
+
+    fn phase(&self) -> ShutdownPhase {
+        if self.is_force_stopped() {
+            return ShutdownPhase::ForceStop;
+        }
+        if self.is_draining() {
+            let mut slot = self
+                .drain_deadline
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let deadline = *slot.get_or_insert_with(|| Instant::now() + self.drain_timeout);
+            drop(slot);
+            if !self.drain_logged.swap(true, Ordering::AcqRel) {
+                eprintln!(
+                    "verifier service: drain requested; stopping new claims (timeout={}s)",
+                    self.drain_timeout.as_secs()
+                );
+            }
+            if Instant::now() >= deadline {
+                self.force_stop.store(true, Ordering::Release);
+                if !self.timeout_logged.swap(true, Ordering::AcqRel) {
+                    eprintln!(
+                        "verifier service: drain timeout reached; cancelling in-flight execution"
+                    );
+                }
+                return ShutdownPhase::ForceStop;
+            }
+            return ShutdownPhase::Draining { deadline };
+        }
+        ShutdownPhase::Running
+    }
+
+    fn mark_draining_announced(&self) -> bool {
+        !self.draining_announced.swap(true, Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    fn request_drain(&self) {
+        self.drain_requested.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn request_force_stop(&self) {
+        self.drain_requested.store(true, Ordering::Release);
+        self.force_stop.store(true, Ordering::Release);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +213,7 @@ pub struct Options {
     pub environment: Option<String>,
     pub poll_ms: Option<u64>,
     pub renew_secs: Option<u64>,
+    pub drain_timeout_secs: Option<u64>,
 }
 
 impl Options {
@@ -139,6 +246,12 @@ impl Options {
                         .map_err(|_| ServiceError::Config("invalid --renew-secs"))?;
                     options.renew_secs = Some(secs);
                 }
+                "--drain-timeout-secs" => {
+                    let secs = value
+                        .parse::<u64>()
+                        .map_err(|_| ServiceError::Config("invalid --drain-timeout-secs"))?;
+                    options.drain_timeout_secs = Some(secs);
+                }
                 _ => return Err(ServiceError::Config("unknown service CLI flag")),
             }
         }
@@ -158,6 +271,7 @@ struct ServiceConfig {
     poll_interval: Duration,
     wait_secs: u64,
     renew_interval: Option<Duration>,
+    drain_timeout: Duration,
     runner_allowlist: Option<BTreeSet<PathBuf>>,
     runner_max_mem_bytes: u64,
     heartbeat_file: PathBuf,
@@ -288,6 +402,10 @@ impl ServiceConfig {
                 "PM_VERIFY_WAIT_SECS out of allowed range [0, 25]",
             ));
         }
+        let drain_timeout = parse_drain_timeout_secs(
+            options.drain_timeout_secs,
+            optional_env_var("PM_VERIFY_DRAIN_TIMEOUT_SECS")?,
+        )?;
 
         let runner_allowlist = parse_runner_allowlist_env(env::var("PM_VERIFY_RUNNER_ALLOWLIST"))?;
         let runner_max_mem_bytes =
@@ -343,6 +461,7 @@ impl ServiceConfig {
             poll_interval: Duration::from_millis(poll_ms),
             wait_secs,
             renew_interval: renew_secs.map(Duration::from_secs),
+            drain_timeout,
             runner_allowlist,
             runner_max_mem_bytes,
             heartbeat_file,
@@ -388,12 +507,22 @@ fn service_config_id(
 }
 
 fn load_worker_token() -> Result<String, ServiceError> {
-    let raw = match optional_env_var("PM_VERIFY_WORKER_TOKEN")? {
+    load_worker_token_from(
+        optional_env_var("PM_VERIFY_WORKER_TOKEN")?,
+        optional_env_var("PM_VERIFY_WORKER_TOKEN_FILE")?,
+    )
+}
+
+fn load_worker_token_from(
+    token_env: Option<String>,
+    file_env: Option<String>,
+) -> Result<String, ServiceError> {
+    let raw = match token_env {
         Some(val) => val,
         None => {
-            let path_raw = optional_env_var("PM_VERIFY_WORKER_TOKEN_FILE")?.ok_or(
-                ServiceError::Config("missing or invalid PM_VERIFY_WORKER_TOKEN"),
-            )?;
+            let path_raw = file_env.ok_or(ServiceError::Config(
+                "missing or invalid PM_VERIFY_WORKER_TOKEN",
+            ))?;
             let path = PathBuf::from(path_raw);
             if !is_safe_abs_path(&path) {
                 return Err(ServiceError::Config(
@@ -405,6 +534,11 @@ fn load_worker_token() -> Result<String, ServiceError> {
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(&path)
                 .map_err(|_| ServiceError::Config("failed to read PM_VERIFY_WORKER_TOKEN_FILE"))?;
+            if !file.metadata().is_ok_and(|m| m.is_file()) {
+                return Err(ServiceError::Config(
+                    "PM_VERIFY_WORKER_TOKEN_FILE must be a regular file",
+                ));
+            }
             let mut text = String::new();
             file.take(4097)
                 .read_to_string(&mut text)
@@ -419,6 +553,27 @@ fn load_worker_token() -> Result<String, ServiceError> {
             "missing or invalid PM_VERIFY_WORKER_TOKEN",
         ))
     }
+}
+
+fn parse_drain_timeout_secs(
+    cli: Option<u64>,
+    env_val: Option<String>,
+) -> Result<Duration, ServiceError> {
+    let secs = match cli {
+        Some(secs) => secs,
+        None => match env_val {
+            Some(raw) => raw
+                .parse::<u64>()
+                .map_err(|_| ServiceError::Config("invalid PM_VERIFY_DRAIN_TIMEOUT_SECS"))?,
+            None => DEFAULT_DRAIN_TIMEOUT_SECS,
+        },
+    };
+    if secs > MAX_DRAIN_TIMEOUT_SECS {
+        return Err(ServiceError::Config(
+            "drain_timeout_secs out of allowed range [0, 3600]",
+        ));
+    }
+    Ok(Duration::from_secs(secs))
 }
 
 fn optional_env_var(name: &'static str) -> Result<Option<String>, ServiceError> {
@@ -735,15 +890,7 @@ fn scoped_request(
     claim
 }
 
-/// Announces the current local service capacity. This request is also the
-/// protocol negotiation: an old server cannot safely receive a claim because
-/// it may dispatch a probe or honeypot whose timeout changes worker readiness.
-fn announce_capacity(
-    client: &Client,
-    cfg: &ServiceConfig,
-    available_slots: u8,
-    reason: &str,
-) -> Result<(), ServiceError> {
+fn capacity_payload(cfg: &ServiceConfig, available_slots: u8, reason: &str) -> serde_json::Value {
     let budget = cfg.ledger.budget();
     let config_id = hex::encode(Sha256::digest(format!(
         "{}:{}:{}",
@@ -762,15 +909,28 @@ fn announce_capacity(
         .memory_bytes
         .saturating_add(pm_executor::capacity::DEFAULT_SAFETY_MARGIN_BYTES)
             <= budget.memory_bytes;
+    json!({
+        "protocol": 1,
+        "available_slots": available_slots,
+        "reason": reason,
+        "config_id": config_id,
+        "mathlib": mathlib,
+    })
+}
+
+/// Announces the current local service capacity. This request is also the
+/// protocol negotiation: an old server cannot safely receive a claim because
+/// it may dispatch a probe or honeypot whose timeout changes worker readiness.
+fn announce_capacity(
+    client: &Client,
+    cfg: &ServiceConfig,
+    available_slots: u8,
+    reason: &str,
+) -> Result<CapacityReply, ServiceError> {
+    let body = capacity_payload(cfg, available_slots, reason);
     let response = scoped_request(client.post(capacity_url(cfg)?), cfg)
         .bearer_auth(&cfg.token)
-        .json(&json!({
-            "protocol": 1,
-            "available_slots": available_slots,
-            "reason": reason,
-            "config_id": config_id,
-            "mathlib": mathlib,
-        }))
+        .json(&body)
         .send()
         .map_err(|_| ServiceError::Transport)?;
     if matches!(response.status().as_u16(), 404 | 405 | 501) {
@@ -784,15 +944,50 @@ fn announce_capacity(
             "unexpected capacity status; upgrade Server",
         ));
     }
-    let negotiated = response.json::<CapacityReply>().ok().is_some_and(|reply| {
+    let reply = response.json::<CapacityReply>().ok().filter(|reply| {
         reply.protocol == 1 && reply.resource_decline && (1..=90).contains(&reply.ttl_secs)
     });
-    if !negotiated {
-        return Err(ServiceError::Config(
-            "invalid capacity protocol response; upgrade Server before starting Worker",
-        ));
+    reply.ok_or(ServiceError::Config(
+        "invalid capacity protocol response; upgrade Server before starting Worker",
+    ))
+}
+
+fn announce_draining_best_effort(
+    short_client: &Client,
+    cfg: &ServiceConfig,
+    shutdown: &ShutdownControl,
+) {
+    if !shutdown.mark_draining_announced() {
+        return;
     }
-    Ok(())
+    let _ = announce_capacity(short_client, cfg, 0, "draining");
+}
+
+fn spawn_draining_announcement(
+    short_client: &Client,
+    cfg: &ServiceConfig,
+    shutdown: &ShutdownControl,
+) {
+    if !shutdown.mark_draining_announced() {
+        return;
+    }
+    let Ok(url) = capacity_url(cfg) else {
+        return;
+    };
+    let req = scoped_request(short_client.post(url), cfg)
+        .bearer_auth(&cfg.token)
+        .json(&capacity_payload(cfg, 0, "draining"));
+    thread::spawn(move || {
+        let _ = req.send();
+    });
+}
+
+fn build_renew_client() -> Result<Client, ServiceError> {
+    Client::builder()
+        .timeout(Duration::from_secs(RENEW_HTTP_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| ServiceError::Transport)
 }
 
 fn post_lease_action(
@@ -845,24 +1040,22 @@ fn compute_renew_interval(lease: &ExecutionLease, override_interval: Option<Dura
     })
 }
 
-fn should_stop(stop: &AtomicBool) -> bool {
-    STOP.load(Ordering::Acquire) || stop.load(Ordering::Acquire)
-}
-
 struct RenewControl {
     done: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
+    completing: Arc<AtomicBool>,
     state: Arc<AtomicU8>,
-    stop: Arc<AtomicBool>,
+    shutdown: ShutdownControl,
 }
 
 impl RenewControl {
-    fn new(stop: Arc<AtomicBool>) -> Self {
+    fn new(shutdown: ShutdownControl) -> Self {
         Self {
             done: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
+            completing: Arc::new(AtomicBool::new(false)),
             state: Arc::new(AtomicU8::new(RENEW_ACTIVE)),
-            stop,
+            shutdown,
         }
     }
 }
@@ -883,12 +1076,15 @@ fn spawn_lease_renewer(
     let attempt = lease.attempt;
     let done = control.done.clone();
     let cancel = control.cancel.clone();
+    let completing = control.completing.clone();
     let state = control.state.clone();
-    let stop = control.stop.clone();
+    let shutdown = control.shutdown.clone();
     thread::spawn(move || {
         let mut next_renew = Instant::now() + interval;
         while !done.load(Ordering::Acquire) {
-            if should_stop(&stop) {
+            // During bounded drain (Draining { .. }), keep renewing the active lease.
+            // Only ForceStop (2nd SIGTERM, SIGINT, or drain timeout) cancels execution.
+            if shutdown.phase() == ShutdownPhase::ForceStop {
                 cancel.store(true, Ordering::Release);
                 break;
             }
@@ -898,6 +1094,7 @@ fn spawn_lease_renewer(
                     .bearer_auth(&token)
                     .json(&json!({ "request_id": request_id, "lease_id": lease_id }))
                     .send();
+                let mut retry_delay = interval;
                 match res {
                     Ok(resp) if resp.status().is_success() => {
                         let valid = resp.json::<ExecutionLease>().ok().is_some_and(|renewed| {
@@ -909,8 +1106,12 @@ fn spawn_lease_renewer(
                                 && renewed.attempt == attempt
                         });
                         if !valid {
-                            state.store(RENEW_LOST, Ordering::Release);
-                            cancel.store(true, Ordering::Release);
+                            if completing.load(Ordering::Acquire) {
+                                state.store(RENEW_CONFLICT_DURING_COMPLETE, Ordering::Release);
+                            } else {
+                                state.store(RENEW_LOST, Ordering::Release);
+                                cancel.store(true, Ordering::Release);
+                            }
                             break;
                         }
                         touch_heartbeat(&heartbeat_file);
@@ -921,24 +1122,84 @@ fn spawn_lease_renewer(
                         break;
                     }
                     Ok(resp) if matches!(resp.status().as_u16(), 404 | 409) => {
-                        state.store(RENEW_LOST, Ordering::Release);
-                        cancel.store(true, Ordering::Release);
+                        if completing.load(Ordering::Acquire) {
+                            // A concurrent POST /v1/complete may have already consumed the lease.
+                            state.store(RENEW_CONFLICT_DURING_COMPLETE, Ordering::Release);
+                        } else {
+                            state.store(RENEW_LOST, Ordering::Release);
+                            cancel.store(true, Ordering::Release);
+                        }
                         break;
                     }
                     Ok(_) | Err(_) => {
                         eprintln!("verifier service warning: transient lease renewal failure");
+                        retry_delay = interval.min(Duration::from_secs(RENEW_RETRY_CAP_SECS));
                     }
                 }
-                next_renew = Instant::now() + interval;
+                next_renew = Instant::now() + retry_delay;
             }
             thread::sleep(Duration::from_millis(50));
         }
     })
 }
 
-fn stop_lease_renewer(control: &RenewControl, renewer: thread::JoinHandle<()>) {
+fn handle_pre_start_drain(
+    client: &Client,
+    short_client: &Client,
+    cfg: &ServiceConfig,
+    shutdown: &ShutdownControl,
+    lease: &ExecutionLease,
+    negotiated_decline: bool,
+) -> Option<TickOutcome> {
+    let phase = shutdown.phase();
+    if phase == ShutdownPhase::Running {
+        return None;
+    }
+    if !negotiated_decline {
+        return match phase {
+            ShutdownPhase::Draining { .. } => None,
+            ShutdownPhase::ForceStop => Some(TickOutcome::Stopped),
+            ShutdownPhase::Running => None,
+        };
+    }
+    let decline_client = if phase == ShutdownPhase::ForceStop {
+        short_client
+    } else {
+        client
+    };
+    match post_lease_action(
+        decline_client,
+        cfg,
+        "v1/decline",
+        lease,
+        json!({ "reason": "temporary" }),
+    ) {
+        Ok(()) => {
+            eprintln!(
+                "verifier service: returned pre-start lease via temporary decline during drain"
+            );
+        }
+        Err(ServiceError::LeaseLost) => {
+            eprintln!("verifier service: pre-start lease already expired/lost during drain");
+        }
+        Err(err) => {
+            eprintln!(
+                "verifier service warning: temporary decline outcome unknown during drain (request_id={}, lease_id={}): {err}; letting lease protocol reclaim",
+                lease.request_id, lease.lease_id
+            );
+        }
+    }
+    if matches!(phase, ShutdownPhase::Draining { .. }) {
+        announce_draining_best_effort(short_client, cfg, shutdown);
+    }
+    Some(TickOutcome::Stopped)
+}
+
+fn stop_lease_renewer(control: &RenewControl, renewer: &mut Option<thread::JoinHandle<()>>) {
     control.done.store(true, Ordering::Release);
-    let _ = renewer.join();
+    if let Some(handle) = renewer.take() {
+        let _ = handle.join();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1004,11 +1265,12 @@ fn fetch_remote_lean_payload(
 
 fn tick(
     client: &Client,
+    renew_client: &Client,
     cfg: &ServiceConfig,
-    stop: &Arc<AtomicBool>,
+    shutdown: &ShutdownControl,
     long_poll: bool,
 ) -> Result<TickOutcome, ServiceError> {
-    if should_stop(stop) {
+    if shutdown.phase() != ShutdownPhase::Running {
         return Ok(TickOutcome::Stopped);
     }
     let sample = match current_capacity(cfg) {
@@ -1066,8 +1328,12 @@ fn tick(
             return Ok(TickOutcome::Paused);
         }
     };
-    announce_capacity(client, cfg, 1, "ready")?;
-    if should_stop(stop) {
+    let capacity_reply = announce_capacity(client, cfg, 1, "ready")?;
+    let negotiated_decline = capacity_reply.resource_decline;
+    if shutdown.phase() != ShutdownPhase::Running {
+        if matches!(shutdown.phase(), ShutdownPhase::Draining { .. }) {
+            announce_draining_best_effort(renew_client, cfg, shutdown);
+        }
         return Ok(TickOutcome::Stopped);
     }
     let claim_url = cfg
@@ -1094,14 +1360,40 @@ fn tick(
         thread::spawn(move || {
             let _ = tx.send(claim_req.send());
         });
+        let mut draining_announced = false;
+        let mut claim_wait_deadline: Option<Instant> = None;
         loop {
-            if should_stop(stop) {
-                return Ok(TickOutcome::Stopped);
+            match shutdown.phase() {
+                ShutdownPhase::ForceStop => {
+                    eprintln!(
+                        "verifier service: force stop while claim in flight; releasing local reservation and letting lease protocol reclaim if assigned"
+                    );
+                    return Ok(TickOutcome::Stopped);
+                }
+                ShutdownPhase::Draining { deadline } => {
+                    if !draining_announced {
+                        draining_announced = true;
+                        spawn_draining_announcement(renew_client, cfg, shutdown);
+                        claim_wait_deadline = Some(deadline.min(
+                            Instant::now() + Duration::from_secs(cfg.wait_secs.saturating_add(5)),
+                        ));
+                    }
+                    if claim_wait_deadline.is_some_and(|d| Instant::now() >= d) {
+                        eprintln!(
+                            "verifier service: claim long-poll exceeded bounded drain wait; releasing local reservation and letting lease protocol reclaim if assigned"
+                        );
+                        return Ok(TickOutcome::Stopped);
+                    }
+                }
+                ShutdownPhase::Running => {}
             }
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(Ok(resp)) => break resp,
                 Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if should_stop(stop) {
+                    if shutdown.phase() != ShutdownPhase::Running {
+                        eprintln!(
+                            "verifier service: claim HTTP outcome unknown during drain; letting lease protocol reclaim if assigned"
+                        );
                         return Ok(TickOutcome::Stopped);
                     }
                     return Err(ServiceError::Transport);
@@ -1110,7 +1402,16 @@ fn tick(
             }
         }
     } else {
-        claim_req.send().map_err(|_| ServiceError::Transport)?
+        match claim_req.send() {
+            Ok(resp) => resp,
+            Err(_) if shutdown.phase() != ShutdownPhase::Running => {
+                eprintln!(
+                    "verifier service: claim HTTP outcome unknown during drain; letting lease protocol reclaim if assigned"
+                );
+                return Ok(TickOutcome::Stopped);
+            }
+            Err(_) => return Err(ServiceError::Transport),
+        }
     };
     if claim_resp.status().as_u16() == 422 {
         return Err(ServiceError::Config(
@@ -1122,7 +1423,11 @@ fn tick(
         .json::<Option<Claim>>()
         .map_err(|_| ServiceError::Decode("claim"))?
     else {
-        return Ok(TickOutcome::Idle);
+        return if shutdown.phase() != ShutdownPhase::Running {
+            Ok(TickOutcome::Stopped)
+        } else {
+            Ok(TickOutcome::Idle)
+        };
     };
 
     lease.validate().map_err(|_| ServiceError::LeaseBinding)?;
@@ -1141,16 +1446,27 @@ fn tick(
         return Err(ServiceError::LeaseBinding);
     }
 
-    let control = RenewControl::new(stop.clone());
-    let renewer = spawn_lease_renewer(
-        client.clone(),
+    if let Some(outcome) = handle_pre_start_drain(
+        client,
+        renew_client,
+        cfg,
+        shutdown,
+        &lease,
+        negotiated_decline,
+    ) {
+        return Ok(outcome);
+    }
+
+    let control = RenewControl::new(shutdown.clone());
+    let mut renewer = Some(spawn_lease_renewer(
+        renew_client.clone(),
         renew_url,
         cfg.token.clone(),
         &lease,
         compute_renew_interval(&lease, cfg.renew_interval),
         cfg.heartbeat_file.clone(),
         &control,
-    );
+    ));
 
     // Specialized lanes always fetch data only. Even a stale same-host plan
     // may not replace the admitted toolkit, baseline or compiler.
@@ -1187,15 +1503,37 @@ fn tick(
     };
 
     if let Some(err) = fetch_error {
-        stop_lease_renewer(&control, renewer);
+        stop_lease_renewer(&control, &mut renewer);
+        if shutdown.phase() != ShutdownPhase::Running {
+            eprintln!(
+                "verifier service warning: payload fetch aborted or outcome unknown during drain (request_id={}, lease_id={}): {err}; letting lease protocol reclaim",
+                lease.request_id, lease.lease_id
+            );
+            return Ok(TickOutcome::Stopped);
+        }
         return Err(err);
+    }
+    if shutdown.phase() != ShutdownPhase::Running
+        && (negotiated_decline || shutdown.phase() == ShutdownPhase::ForceStop)
+    {
+        stop_lease_renewer(&control, &mut renewer);
+        if let Some(outcome) = handle_pre_start_drain(
+            client,
+            renew_client,
+            cfg,
+            shutdown,
+            &lease,
+            negotiated_decline,
+        ) {
+            return Ok(outcome);
+        }
     }
     // The claim may have waited longer than a sampling interval. Even a
     // missing plan must not produce a health fault while admission is frozen.
     let admission = current_capacity(cfg)
         .map_err(|why| (false, why))
         .and_then(|fresh| {
-            if should_stop(stop) || control.cancel.load(Ordering::Acquire) {
+            if control.cancel.load(Ordering::Acquire) {
                 return Err((false, "cancelled before execution"));
             }
             let need = match plan.as_mut() {
@@ -1222,7 +1560,24 @@ fn tick(
                 })
         });
     if let Err((permanent, why)) = admission {
-        stop_lease_renewer(&control, renewer);
+        stop_lease_renewer(&control, &mut renewer);
+        match control.state.load(Ordering::Acquire) {
+            RENEW_UNAUTHORIZED => return Err(ServiceError::Unauthorized),
+            RENEW_LOST => return Err(ServiceError::LeaseLost),
+            _ => {}
+        }
+        if shutdown.phase() != ShutdownPhase::Running {
+            if let Some(outcome) = handle_pre_start_drain(
+                client,
+                renew_client,
+                cfg,
+                shutdown,
+                &lease,
+                negotiated_decline,
+            ) {
+                return Ok(outcome);
+            }
+        }
         // The lease is bound to the configuration announced before the poll.
         // A later downgrade must never blacklist that original configuration.
         let static_error = permanent && budget == cfg.ledger.budget();
@@ -1248,8 +1603,32 @@ fn tick(
         }
         return Ok(TickOutcome::Paused);
     }
+    if shutdown.phase() != ShutdownPhase::Running
+        && (negotiated_decline || shutdown.phase() == ShutdownPhase::ForceStop)
+    {
+        stop_lease_renewer(&control, &mut renewer);
+        if let Some(outcome) = handle_pre_start_drain(
+            client,
+            renew_client,
+            cfg,
+            shutdown,
+            &lease,
+            negotiated_decline,
+        ) {
+            return Ok(outcome);
+        }
+    }
     if let Err(err) = post_lease_action(client, cfg, "v1/start", &lease, json!({})) {
-        stop_lease_renewer(&control, renewer);
+        // NEVER call v1/decline after attempting v1/start: on transport ambiguity
+        // the server may have already transitioned started = true.
+        stop_lease_renewer(&control, &mut renewer);
+        eprintln!(
+            "verifier service warning: v1/start failed or outcome unknown for request_id={} lease_id={} ({err}); not declining, letting lease protocol reclaim",
+            lease.request_id, lease.lease_id
+        );
+        if shutdown.phase() != ShutdownPhase::Running {
+            return Ok(TickOutcome::Stopped);
+        }
         return Err(err);
     }
     // Dispatch is synchronous through process-group termination and wait.
@@ -1259,14 +1638,23 @@ fn tick(
         None => (Outcome::InfraFault, Some(FailureClass::Environment), None),
     };
     drop(reservation);
-    stop_lease_renewer(&control, renewer);
 
+    // Pre-complete checks run while the renewer stays alive.
     match control.state.load(Ordering::Acquire) {
-        RENEW_UNAUTHORIZED => return Err(ServiceError::Unauthorized),
-        RENEW_LOST => return Err(ServiceError::LeaseLost),
+        RENEW_UNAUTHORIZED => {
+            stop_lease_renewer(&control, &mut renewer);
+            return Err(ServiceError::Unauthorized);
+        }
+        RENEW_LOST => {
+            stop_lease_renewer(&control, &mut renewer);
+            return Err(ServiceError::LeaseLost);
+        }
         _ => {}
     }
-    if should_stop(stop) && control.cancel.load(Ordering::Acquire) {
+    if control.cancel.load(Ordering::Acquire) {
+        // Cancelled by ForceStop (2nd SIGTERM, SIGINT, or drain timeout):
+        // NEVER submit a false InfraFault receipt.
+        stop_lease_renewer(&control, &mut renewer);
         return Ok(TickOutcome::Stopped);
     }
 
@@ -1278,22 +1666,40 @@ fn tick(
         matches!(outcome, Outcome::Passed | Outcome::Failed),
         detail,
     );
-    let complete_resp = client
+    // Keep the renewer alive during POST /v1/complete so short lease TTLs survive
+    // slow completions; mark completing so a racing 404/409 renew cannot cancel us.
+    control.completing.store(true, Ordering::Release);
+    let complete_result = client
         .post(complete_url)
         .bearer_auth(&cfg.token)
         .json(&receipt)
-        .send()
-        .map_err(|_| ServiceError::Transport)?;
-    if complete_resp.status().as_u16() == 409 {
-        return Err(ServiceError::LeaseLost);
+        .send();
+    stop_lease_renewer(&control, &mut renewer);
+
+    match complete_result {
+        Ok(resp) if resp.status().is_success() => Ok(TickOutcome::Processed),
+        Ok(resp) if resp.status().as_u16() == 409 => Err(ServiceError::LeaseLost),
+        Ok(resp) => {
+            let _ = check_status(resp)?;
+            unreachable!("non-success response handled by check_status")
+        }
+        Err(_) => {
+            eprintln!(
+                "verifier service warning: complete HTTP outcome unknown for request_id={} lease_id={}; letting lease protocol reconcile",
+                lease.request_id, lease.lease_id
+            );
+            if shutdown.phase() != ShutdownPhase::Running {
+                Ok(TickOutcome::Stopped)
+            } else {
+                Err(ServiceError::Transport)
+            }
+        }
     }
-    let _ = check_status(complete_resp)?;
-    Ok(TickOutcome::Processed)
 }
 
-fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
+fn sleep_interruptible(duration: Duration, shutdown: &ShutdownControl) {
     let deadline = Instant::now() + duration;
-    while !should_stop(stop) {
+    while shutdown.phase() == ShutdownPhase::Running {
         let now = Instant::now();
         if now >= deadline {
             break;
@@ -1304,11 +1710,28 @@ fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
 }
 
 fn install_signal_handlers() -> Result<(), ServiceError> {
-    STOP.store(false, Ordering::Release);
-    // SAFETY: handle_stop only sets a lock-free atomic flag.
+    DRAIN_REQUESTED.store(false, Ordering::Release);
+    FORCE_STOP.store(false, Ordering::Release);
+    // SAFETY: sigaction installs async-signal-safe handlers without SA_RESETHAND
+    // so repeated SIGTERM reliably escalates from bounded drain to ForceStop.
     unsafe {
-        for sig in [libc::SIGTERM, libc::SIGINT] {
-            if libc::signal(sig, handle_stop as *const () as libc::sighandler_t) == libc::SIG_ERR {
+        for (sig, handler) in [
+            (
+                libc::SIGTERM,
+                handle_sigterm as *const () as libc::sighandler_t,
+            ),
+            (
+                libc::SIGINT,
+                handle_sigint as *const () as libc::sighandler_t,
+            ),
+        ] {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handler;
+            action.sa_flags = 0;
+            if libc::sigemptyset(&mut action.sa_mask) != 0 {
+                return Err(ServiceError::Signal);
+            }
+            if libc::sigaction(sig, &action, std::ptr::null_mut()) != 0 {
                 return Err(ServiceError::Signal);
             }
         }
@@ -1318,39 +1741,49 @@ fn install_signal_handlers() -> Result<(), ServiceError> {
 
 fn run_loop(
     client: &Client,
+    renew_client: &Client,
     cfg: &ServiceConfig,
-    stop: &Arc<AtomicBool>,
+    shutdown: &ShutdownControl,
 ) -> Result<(), ServiceError> {
     touch_heartbeat(&cfg.heartbeat_file);
     let mut backoff = cfg.poll_interval;
-    while !should_stop(stop) {
+    while shutdown.phase() == ShutdownPhase::Running {
         touch_heartbeat(&cfg.heartbeat_file);
-        match tick(client, cfg, stop, true) {
+        match tick(client, renew_client, cfg, shutdown, true) {
             Ok(TickOutcome::Processed) => {
                 backoff = cfg.poll_interval;
             }
             Ok(TickOutcome::Idle) => {
                 backoff = cfg.poll_interval;
                 if cfg.wait_secs == 0 {
-                    sleep_interruptible(cfg.poll_interval, stop);
+                    sleep_interruptible(cfg.poll_interval, shutdown);
                 }
             }
             Ok(TickOutcome::Stopped) => break,
             Ok(TickOutcome::Paused) => {
                 touch_heartbeat(&cfg.heartbeat_file);
-                sleep_interruptible(cfg.poll_interval.max(Duration::from_secs(1)), stop);
+                sleep_interruptible(cfg.poll_interval.max(Duration::from_secs(1)), shutdown);
             }
             Err(ServiceError::LeaseLost) => {
                 eprintln!("verifier service warning: lease lost during execution");
+                if shutdown.phase() != ShutdownPhase::Running {
+                    break;
+                }
                 backoff = cfg.poll_interval;
             }
             Err(err) if err.is_transient() => {
                 eprintln!("{err}");
-                sleep_interruptible(backoff, stop);
+                if shutdown.phase() != ShutdownPhase::Running {
+                    break;
+                }
+                sleep_interruptible(backoff, shutdown);
                 backoff = (backoff * 2).min(Duration::from_secs(MAX_BACKOFF_SECS));
             }
             Err(err) => return Err(err),
         }
+    }
+    if matches!(shutdown.phase(), ShutdownPhase::Draining { .. }) {
+        announce_draining_best_effort(renew_client, cfg, shutdown);
     }
     Ok(())
 }
@@ -1363,17 +1796,18 @@ pub fn run(options: Options, continuous: bool) -> Result<(), ServiceError> {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| ServiceError::Transport)?;
-    let stop = Arc::new(AtomicBool::new(false));
+    let renew_client = build_renew_client()?;
+    let shutdown = ShutdownControl::new(cfg.drain_timeout, true);
 
     if !continuous {
-        return match tick(&client, &cfg, &stop, false)? {
+        return match tick(&client, &renew_client, &cfg, &shutdown, false)? {
             TickOutcome::Idle | TickOutcome::Processed => Ok(()),
             TickOutcome::Paused => Err(ServiceError::Unavailable(
                 "local resources unavailable, retry later",
             )),
-            TickOutcome::Stopped => Err(ServiceError::Unavailable("stopped before claim")),
+            TickOutcome::Stopped => Err(ServiceError::Unavailable("stopped before completion")),
         };
     }
 
-    run_loop(&client, &cfg, &stop)
+    run_loop(&client, &renew_client, &cfg, &shutdown)
 }

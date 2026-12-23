@@ -74,6 +74,7 @@ pub struct Config {
     pub quarantine: QuarantineStore,
     pub notify_trusted: Notify,
     pub notify_draft: Notify,
+    pub notify_capacity: Notify,
     pub shutdown: Arc<Notify>,
     pub shutting_down: AtomicBool,
 }
@@ -812,6 +813,7 @@ async fn capacity(
     w.capacity_reason = Some(report.reason);
     w.capacity_expires_at = t.saturating_add(RESOURCE_CAPACITY_TTL_SECS);
     drop(reg);
+    cfg.notify_capacity.notify_waiters();
     Ok(Json(
         json!({"protocol":1,"resource_decline":true,"ttl_secs":RESOURCE_CAPACITY_TTL_SECS}),
     ))
@@ -897,15 +899,24 @@ async fn claim_inner(
         if cfg.shutting_down.load(Ordering::Acquire) {
             return Ok(Json(Value::Null));
         }
+        // Arm before inspecting generation or checking queues so a concurrent
+        // POST /v1/capacity update can never lose its wakeup.
+        let capacity_notified = cfg.notify_capacity.notified();
+        tokio::pin!(capacity_notified);
+        if generation.is_some() {
+            capacity_notified.as_mut().enable();
+        }
         let resource_config = if let Some(generation) = generation {
             let reg = cfg.registry.lock().unwrap();
             let w = reg
                 .workers
                 .get(&identity.worker_id)
-                .filter(|w| w.capacity_expires_at > now() && w.capacity_available_slots > 0)
                 .ok_or_else(|| ApiError::new(Code::CONFLICT, "capacity_required"))?;
             if generation != w.capacity_generation {
                 return Ok(Json(Value::Null));
+            }
+            if w.capacity_expires_at <= now() || w.capacity_available_slots == 0 {
+                return Err(ApiError::new(Code::CONFLICT, "capacity_required"));
             }
             Some((
                 w.capacity_config_id
@@ -948,6 +959,7 @@ async fn claim_inner(
             }
             _ = trusted_notified, if identity.trusted => {}
             _ = draft_notified, if cfg.supports_draft_queue() => {}
+            _ = &mut capacity_notified, if generation.is_some() => {}
         }
     }
 }
