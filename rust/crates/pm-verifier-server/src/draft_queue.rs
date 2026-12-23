@@ -1,0 +1,411 @@
+//! Transient in-memory queue for `lean4:l1-draft` verification jobs.
+//!
+//! Security & reliability invariants:
+//! - Never writes to `queue.json` (prevents high-volume drafts from exhausting
+//!   the 4096-job durable trusted queue or causing fsync contention).
+//! - Never invokes `ReceiptSigner` and ALWAYS reports `trusted: false`, even
+//!   when executed by a `trusted_verifier` or static operator worker.
+//! - Pending drafts and settled outcomes expire automatically after 30 minutes.
+
+use crate::{http::ApiError, payload::LeanPayload};
+use axum::http::StatusCode as Code;
+use pm_verifier_contract::protocol::{
+    format_lease_id, ExecutionLease, FailureClass, Outcome, Receipt, Request,
+};
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+
+pub const MAX_DRAFT_JOBS: usize = 2_048;
+pub const DRAFT_TTL_SECS: u64 = 1_800;
+pub const DRAFT_MAX_ATTEMPTS: u32 = 3;
+const SAME_WORKER_RETRY_GRACE_SECS: u64 = 10;
+
+pub fn contains_sorry_word(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    source.match_indices("sorry").any(|(pos, _)| {
+        (pos == 0 || !word(bytes[pos - 1])) && bytes.get(pos + 5).is_none_or(|b| !word(*b))
+    })
+}
+
+fn random_lease_seq() -> u64 {
+    let mut b = [0u8; 8];
+    getrandom::getrandom(&mut b).expect("OS randomness unavailable");
+    u64::from_be_bytes(b).max(1)
+}
+
+#[derive(Clone)]
+struct DraftJob {
+    payload: LeanPayload,
+    created_at: u64,
+    attempts: u32,
+    failed_workers: Vec<String>,
+}
+
+#[derive(Clone)]
+struct ActiveDraft {
+    job: DraftJob,
+    lease: ExecutionLease,
+}
+
+#[derive(Clone, Debug)]
+struct SettledDraft {
+    request: Request,
+    payload_digest_match: LeanPayload,
+    attempts: u32,
+    worker_id: String,
+    outcome: Outcome,
+    failure_class: Option<FailureClass>,
+    detail: Option<String>,
+    completed_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftCompleteOutcome {
+    Completed { passed: bool },
+    Requeued,
+}
+
+#[derive(Default)]
+pub struct DraftQueue {
+    pending: VecDeque<DraftJob>,
+    active: HashMap<String, ActiveDraft>,
+    settled: HashMap<String, SettledDraft>,
+}
+
+impl DraftQueue {
+    pub fn reap(&mut self, now: u64) {
+        self.settled
+            .retain(|_, res| now.saturating_sub(res.completed_at) < DRAFT_TTL_SECS);
+        let expired_ids: Vec<String> = self
+            .active
+            .iter()
+            .filter(|(_, a)| a.lease.expires_at <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired_ids {
+            if let Some(a) = self.active.remove(&id) {
+                if a.job.attempts < DRAFT_MAX_ATTEMPTS {
+                    self.pending.push_front(a.job);
+                } else {
+                    let req = a.job.payload.request.clone();
+                    self.settled.insert(
+                        id,
+                        SettledDraft {
+                            request: req,
+                            payload_digest_match: a.job.payload,
+                            attempts: a.job.attempts,
+                            worker_id: a.lease.worker_id,
+                            outcome: Outcome::InfraFault,
+                            failure_class: Some(FailureClass::Timeout),
+                            detail: Some("draft verification lease expired".into()),
+                            completed_at: now,
+                        },
+                    );
+                }
+            }
+        }
+        self.pending
+            .retain(|j| now.saturating_sub(j.created_at) < DRAFT_TTL_SECS);
+    }
+
+    pub fn enqueue(&mut self, payload: LeanPayload, now: u64) -> Result<&'static str, ApiError> {
+        self.reap(now);
+        let rid = &payload.request.request_id;
+        if let Some(existing) = self
+            .pending
+            .iter()
+            .find(|j| j.payload.request.request_id == *rid)
+        {
+            return if existing.payload == payload {
+                Ok("replayed")
+            } else {
+                Err(ApiError::new(Code::CONFLICT, "request_conflict"))
+            };
+        }
+        if let Some(existing) = self.active.get(rid) {
+            return if existing.job.payload == payload {
+                Ok("replayed")
+            } else {
+                Err(ApiError::new(Code::CONFLICT, "request_conflict"))
+            };
+        }
+        if let Some(existing) = self.settled.get(rid) {
+            return if existing.payload_digest_match == payload {
+                Ok("replayed")
+            } else {
+                Err(ApiError::new(Code::CONFLICT, "request_conflict"))
+            };
+        }
+        if self.pending.len() + self.active.len() + self.settled.len() >= MAX_DRAFT_JOBS {
+            return Err(ApiError::new(
+                Code::TOO_MANY_REQUESTS,
+                "draft_queue_capacity_exceeded",
+            ));
+        }
+        self.pending.push_back(DraftJob {
+            payload,
+            created_at: now,
+            attempts: 0,
+            failed_workers: Vec::new(),
+        });
+        Ok("enqueued")
+    }
+
+    pub fn claim(
+        &mut self,
+        worker_id: &str,
+        supports_allow_sorry: bool,
+        now: u64,
+        lease_ttl_secs: u64,
+    ) -> Option<(Request, ExecutionLease, LeanPayload)> {
+        self.reap(now);
+        let sorry_compatible = |j: &DraftJob| {
+            supports_allow_sorry
+                || !(j.payload.allow_sorry && contains_sorry_word(&j.payload.source))
+        };
+        let pos = self
+            .pending
+            .iter()
+            .position(|j| sorry_compatible(j) && !j.failed_workers.iter().any(|w| w == worker_id))
+            .or_else(|| {
+                self.pending.iter().position(|j| {
+                    sorry_compatible(j)
+                        && now.saturating_sub(j.created_at) >= SAME_WORKER_RETRY_GRACE_SECS
+                })
+            })?;
+        let mut job = self.pending.remove(pos)?;
+        job.attempts = job.attempts.saturating_add(1);
+        let lease = ExecutionLease {
+            lease_id: format_lease_id(random_lease_seq()),
+            request_id: job.payload.request.request_id.clone(),
+            worker_id: worker_id.to_owned(),
+            epoch: u64::from(job.attempts),
+            attempt: job.attempts,
+            acquired_at: now,
+            expires_at: now.saturating_add(lease_ttl_secs),
+        };
+        let request = job.payload.request.clone();
+        let worker_payload = job.payload.for_worker();
+        self.active.insert(
+            request.request_id.clone(),
+            ActiveDraft {
+                job,
+                lease: lease.clone(),
+            },
+        );
+        Some((request, lease, worker_payload))
+    }
+
+    pub fn fetch_payload(
+        &self,
+        request_id: &str,
+        lease_id: &str,
+        worker_id: &str,
+        now: u64,
+    ) -> Option<LeanPayload> {
+        let active = self.active.get(request_id)?;
+        if active.lease.lease_id == lease_id
+            && active.lease.worker_id == worker_id
+            && active.lease.expires_at > now
+        {
+            Some(active.job.payload.for_worker())
+        } else {
+            None
+        }
+    }
+
+    pub fn contains_active(&self, request_id: &str) -> bool {
+        self.active.contains_key(request_id)
+    }
+
+    pub fn renew(
+        &mut self,
+        request_id: &str,
+        lease_id: &str,
+        worker_id: &str,
+        now: u64,
+        lease_ttl_secs: u64,
+    ) -> Result<ExecutionLease, ApiError> {
+        self.reap(now);
+        let active = self
+            .active
+            .get_mut(request_id)
+            .ok_or_else(|| ApiError::new(Code::CONFLICT, "stale_lease"))?;
+        if active.lease.lease_id != lease_id
+            || active.lease.worker_id != worker_id
+            || active.lease.expires_at <= now
+        {
+            return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
+        }
+        active.lease.expires_at = now.saturating_add(lease_ttl_secs);
+        Ok(active.lease.clone())
+    }
+
+    pub fn complete(
+        &mut self,
+        worker_id: &str,
+        receipt: &Receipt,
+        now: u64,
+    ) -> Result<DraftCompleteOutcome, ApiError> {
+        self.reap(now);
+        let active = self
+            .active
+            .get(&receipt.request_id)
+            .ok_or_else(|| ApiError::new(Code::CONFLICT, "stale_lease"))?;
+        if active.lease.worker_id != worker_id
+            || active.lease.lease_id != receipt.lease_id
+            || active.lease.epoch != receipt.epoch
+            || active.lease.attempt != receipt.attempt
+            || active.lease.expires_at <= now
+            || !receipt.matches_request(&active.job.payload.request)
+            || receipt.outcome == Outcome::NotRun
+            || receipt.validate().is_err()
+        {
+            return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
+        }
+        let mut job = self.active.remove(&receipt.request_id).unwrap().job;
+        if receipt.outcome == Outcome::InfraFault && job.attempts < DRAFT_MAX_ATTEMPTS {
+            if !job.failed_workers.iter().any(|w| w == worker_id) {
+                job.failed_workers.push(worker_id.to_owned());
+            }
+            self.pending.push_back(job);
+            return Ok(DraftCompleteOutcome::Requeued);
+        }
+        let passed = receipt.outcome == Outcome::Passed;
+        self.settled.insert(
+            receipt.request_id.clone(),
+            SettledDraft {
+                request: job.payload.request.clone(),
+                payload_digest_match: job.payload,
+                attempts: job.attempts,
+                worker_id: worker_id.to_owned(),
+                outcome: receipt.outcome,
+                failure_class: receipt.failure_class,
+                detail: receipt.detail.clone(),
+                completed_at: now,
+            },
+        );
+        Ok(DraftCompleteOutcome::Completed { passed })
+    }
+
+    pub fn status(&mut self, request_id: &str, now: u64) -> Option<Value> {
+        self.reap(now);
+        if let Some(res) = self.settled.get(request_id) {
+            return Some(json!({
+                "state": "completed",
+                "request": res.request,
+                "attempts": res.attempts,
+                "signed": Value::Null,
+                "draft_result": {
+                    "worker_id": res.worker_id,
+                    "outcome": res.outcome,
+                    "failure_class": res.failure_class,
+                    "detail": res.detail,
+                    "trusted": false,
+                },
+            }));
+        }
+        if let Some(active) = self.active.get(request_id) {
+            return Some(json!({
+                "state": "leased",
+                "request": active.job.payload.request,
+                "attempts": active.job.attempts,
+                "signed": Value::Null,
+                "draft_result": Value::Null,
+            }));
+        }
+        if let Some(pending) = self
+            .pending
+            .iter()
+            .find(|j| j.payload.request.request_id == request_id)
+        {
+            return Some(json!({
+                "state": "queued",
+                "request": pending.payload.request,
+                "attempts": pending.attempts,
+                "signed": Value::Null,
+                "draft_result": Value::Null,
+            }));
+        }
+        None
+    }
+
+    pub fn counts(&mut self, now: u64) -> (usize, usize) {
+        self.reap(now);
+        (self.pending.len(), self.active.len())
+    }
+
+    pub fn active_count_for_worker(&self, worker_id: &str, now: u64) -> u64 {
+        self.active
+            .values()
+            .filter(|a| a.lease.worker_id == worker_id && a.lease.expires_at > now)
+            .count() as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeSet;
+
+    fn sample_draft(rid: &str, source: &str, allow_sorry: bool) -> LeanPayload {
+        LeanPayload {
+            request: Request {
+                schema_version: 1,
+                request_id: rid.into(),
+                project_id: "task-1".into(),
+                bench_id: "lean4-proof".into(),
+                manifest_version: "1".into(),
+                work_id: "node-1".into(),
+                work_version: 1,
+                delivery_id: rid.into(),
+                capability: "lean4:l1-draft".into(),
+                environment_id: "lean436".into(),
+                content_sha256: hex::encode(Sha256::digest(source.as_bytes())),
+            },
+            source: source.into(),
+            signatures: vec!["theorem goal : True".into()],
+            allowed_imports: BTreeSet::from(["Mathlib".into()]),
+            target_module: None,
+            allow_sorry,
+            submitter_member_id: Some("alice".into()),
+        }
+    }
+
+    #[test]
+    fn draft_lifecycle_strips_submitter_never_signs_and_respects_sorry_capability() {
+        let mut q = DraftQueue::default();
+        let payload = sample_draft("draft-1", "theorem goal : True := by sorry\n", true);
+        assert_eq!(q.enqueue(payload.clone(), 100).unwrap(), "enqueued");
+        assert_eq!(q.enqueue(payload, 101).unwrap(), "replayed");
+
+        // Worker without allow-sorry skips sorry drafts.
+        assert!(q.claim("w-old", false, 102, 120).is_none());
+
+        let (req, lease, worker_payload) = q.claim("w-new", true, 103, 120).unwrap();
+        assert_eq!(req.request_id, "draft-1");
+        assert_eq!(worker_payload.submitter_member_id, None);
+        assert!(worker_payload.allow_sorry);
+
+        let receipt = Receipt::from_request_and_lease(
+            &req,
+            &lease,
+            Outcome::Passed,
+            None,
+            true,
+            Some("ok".into()),
+        );
+        assert_eq!(
+            q.complete("w-new", &receipt, 110).unwrap(),
+            DraftCompleteOutcome::Completed { passed: true }
+        );
+        let status = q.status("draft-1", 111).unwrap();
+        assert_eq!(status["state"], "completed");
+        assert!(status["signed"].is_null());
+        assert_eq!(status["draft_result"]["trusted"], false);
+        assert_eq!(status["draft_result"]["outcome"], "passed");
+        assert_eq!(status["draft_result"]["worker_id"], "w-new");
+    }
+}

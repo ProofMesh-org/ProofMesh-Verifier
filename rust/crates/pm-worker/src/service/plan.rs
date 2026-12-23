@@ -5,6 +5,7 @@ use pm_executor::{
     verification::{Module, Verifier},
     Limits, TrustedBaseline,
 };
+use pm_verifier_contract::lean::LeanLane;
 use pm_verifier_contract::protocol::{
     is_valid_sha256_hex, FailureClass, Outcome, Request, MAX_DETAIL_LEN, SCHEMA_VERSION,
 };
@@ -192,11 +193,20 @@ struct RunnerResult {
 }
 
 pub(super) fn validate_lean_plan(plan: &LeanPlan, request: &Request, cfg: &ServiceConfig) -> bool {
-    matches!(request.capability.as_str(), "lean4:l1" | "lean4:l1-glue")
+    let Some(lane) = LeanLane::from_scope(&request.capability, &request.environment_id) else {
+        return false;
+    };
+    plan.request == *request
+        && lane.valid_target(plan.target_module.as_deref(), &plan.signatures)
+        && (if lane.is_l1_family() {
+            cfg.specialized.is_none() && (lane.is_draft() || !plan.allow_sorry)
+        } else {
+            !plan.allow_sorry && cfg.specialized.as_ref().is_some_and(|s| s.lane == lane)
+        })
         && cfg
             .capability
             .as_deref()
-            .is_none_or(|c| c == request.capability)
+            .is_none_or(|c| super::capability_matches(c, &request.capability))
         && cfg
             .environment
             .as_deref()
@@ -228,6 +238,7 @@ fn detail_from_diagnostic(diag: &str) -> Option<String> {
 
 fn execute_lean(
     plan: &LeanPlan,
+    cfg: &ServiceConfig,
     cancel: &AtomicBool,
 ) -> (Outcome, Option<FailureClass>, Option<String>) {
     let verifier = Verifier {
@@ -259,6 +270,9 @@ fn execute_lean(
         allowed_imports: &plan.allowed_imports,
         target_module: plan.target_module.as_deref(),
     };
+    if let Some(specialized) = &cfg.specialized {
+        return specialized.execute(verifier, &module, &plan.request, cancel);
+    }
     if plan.allow_sorry {
         let result = verifier.verify_template(&module, cancel);
         let detail = detail_from_diagnostic(&result.diagnostic);
@@ -508,7 +522,11 @@ pub(super) fn execute_runner(
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let mut job = RunnerJob(Some(child));
-    if stdin.is_some_and(|mut pipe| pipe.write_all(&job_bytes).is_err()) {
+    if stdin.is_some_and(|mut pipe| match pipe.write_all(&job_bytes) {
+        Ok(()) => false,
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => false,
+        Err(_) => true,
+    }) {
         let _ = job.finish();
         return (Outcome::InfraFault, Some(FailureClass::Environment));
     }
@@ -607,7 +625,7 @@ pub(super) fn dispatch_plan(
         return (Outcome::InfraFault, Some(FailureClass::Environment), None);
     }
     match plan {
-        Plan::Lean(p) if validate_lean_plan(&p, request, cfg) => execute_lean(&p, cancel),
+        Plan::Lean(p) if validate_lean_plan(&p, request, cfg) => execute_lean(&p, cfg, cancel),
         Plan::Runner(p) => match validate_runner_plan(&p, request, cfg) {
             Some(program) => {
                 let (o, f) = execute_runner(&p, &program, cfg.runner_max_mem_bytes, cancel);

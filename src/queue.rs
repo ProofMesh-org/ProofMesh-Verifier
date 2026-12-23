@@ -523,9 +523,16 @@ impl QueueState {
     }
 
     /// True when a claim at logical time `now` would change state: there is an
-    /// expired lease to reap or a queued job matching `capabilities`. Used by
-    /// transports to skip a durable rewrite on an empty claim.
-    pub fn claim_has_work(&self, capabilities: &[String], now: u64) -> bool {
+    /// expired lease to reap or a queued job matching `capabilities` and `allow`.
+    pub fn claim_has_work_filtered<F>(
+        &self,
+        capabilities: &[String],
+        now: u64,
+        mut allow: F,
+    ) -> bool
+    where
+        F: FnMut(&JobRecord) -> bool,
+    {
         let has_expired = self.jobs.values().any(|job| {
             job.state == JobState::Leased
                 && job
@@ -540,19 +547,31 @@ impl QueueState {
                     || capabilities
                         .iter()
                         .any(|capability| capability == &job.request.capability))
+                && allow(job)
         });
         has_expired || has_queued
     }
 
-    /// Claim the oldest queued job matching `capabilities` (empty slice accepts
-    /// any capability). Expired leases are reaped first.
-    pub fn claim(
+    /// True when a claim at logical time `now` would change state: there is an
+    /// expired lease to reap or a queued job matching `capabilities`. Used by
+    /// transports to skip a durable rewrite on an empty claim.
+    pub fn claim_has_work(&self, capabilities: &[String], now: u64) -> bool {
+        self.claim_has_work_filtered(capabilities, now, |_| true)
+    }
+
+    /// Claim the oldest queued job matching `capabilities` and `allow`.
+    /// Expired leases are reaped first.
+    pub fn claim_filtered<F>(
         &mut self,
         worker_id: &str,
         capabilities: &[String],
         now: u64,
         lease_ttl: u64,
-    ) -> Result<Option<ExecutionLease>, QueueError> {
+        mut allow: F,
+    ) -> Result<Option<ExecutionLease>, QueueError>
+    where
+        F: FnMut(&JobRecord) -> bool,
+    {
         if !is_valid_identifier(worker_id) {
             return Err(QueueError::Protocol(format!(
                 "invalid worker_id '{worker_id}'"
@@ -577,6 +596,7 @@ impl QueueState {
                     && job.attempts < self.max_attempts
                     && (capabilities.is_empty()
                         || capabilities.iter().any(|c| c == &job.request.capability))
+                    && allow(job)
             })
             .min_by_key(|job| job.enqueue_seq)
             .map(|job| job.request.request_id.clone());
@@ -614,6 +634,18 @@ impl QueueState {
         job.state = JobState::Leased;
         job.active_lease = Some(lease.clone());
         Ok(Some(lease))
+    }
+
+    /// Claim the oldest queued job matching `capabilities` (empty slice accepts
+    /// any capability). Expired leases are reaped first.
+    pub fn claim(
+        &mut self,
+        worker_id: &str,
+        capabilities: &[String],
+        now: u64,
+        lease_ttl: u64,
+    ) -> Result<Option<ExecutionLease>, QueueError> {
+        self.claim_filtered(worker_id, capabilities, now, lease_ttl, |_| true)
     }
 
     /// Renew an active lease for the exact `(request_id, lease_id, worker_id)`.
@@ -805,6 +837,41 @@ impl QueueState {
             attempt_history: job.attempt_history.clone(),
             receipt: self.receipts.get(request_id).cloned(),
         })
+    }
+
+    /// Prune settled (`Completed` / `Exhausted`) jobs older than `retention_secs`
+    /// or beyond `max_retained` total jobs (oldest `enqueue_seq` first). Never
+    /// removes active `Queued` or `Leased` entries. Returns pruned `request_id`s
+    /// so callers can clean up sidecar files after persistence commits.
+    pub fn prune_completed(
+        &mut self,
+        now: u64,
+        retention_secs: u64,
+        max_retained: usize,
+    ) -> Vec<String> {
+        let mut settled: Vec<(u64, u64, String)> = self
+            .jobs
+            .values()
+            .filter(|job| matches!(job.state, JobState::Completed | JobState::Exhausted))
+            .map(|job| {
+                let finished_at = job.attempt_history.last().map_or(0, |a| a.recorded_at);
+                (job.enqueue_seq, finished_at, job.request.request_id.clone())
+            })
+            .collect();
+        settled.sort_by_key(|(seq, _, _)| *seq);
+
+        let mut pruned = Vec::new();
+        for (_, finished_at, request_id) in settled {
+            let expired = retention_secs > 0 && now.saturating_sub(finished_at) >= retention_secs;
+            let over_cap = self.jobs.len() > max_retained;
+            if !expired && !over_cap {
+                continue;
+            }
+            self.jobs.remove(&request_id);
+            self.receipts.remove(&request_id);
+            pruned.push(request_id);
+        }
+        pruned
     }
 }
 

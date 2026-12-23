@@ -59,6 +59,7 @@ fn only_return_rechecked_synthetic_artifacts() {
     let marker = dir.join("last-root");
     assert!(!marker.exists());
     for scenario in [
+        "bad-prefix",
         "duplicate",
         "traversal",
         "missing",

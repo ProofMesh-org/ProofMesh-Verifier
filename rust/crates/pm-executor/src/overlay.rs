@@ -247,14 +247,30 @@ impl<'a> Budget<'a> {
         args: &[&OsStr],
         path: Option<&OsStr>,
     ) -> Result<Vec<u8>> {
-        let out = crate::run_with_path(
+        self.invoke_with_env(
+            program,
+            args,
+            crate::LeanEnv {
+                path,
+                sysroot: None,
+            },
+        )
+    }
+
+    pub(crate) fn invoke_with_env(
+        &mut self,
+        program: &Path,
+        args: &[&OsStr],
+        env: crate::LeanEnv<'_>,
+    ) -> Result<Vec<u8>> {
+        let out = crate::run_with_lean_env(
             program,
             args,
             self.v.directory,
             b"",
             self.limits()?,
             self.stop,
-            path,
+            env,
         )
         .map_err(|_| EnvFault)?;
         self.left -= out.diagnostic.len();

@@ -57,7 +57,17 @@ fn published_revision(dir: &Path) -> Result<Option<String>, &'static str> {
 }
 
 impl TrustedBaseline<'_> {
+    /// The trusted service must have a published revision before it advertises
+    /// any specialized capacity. Standalone probes can still omit this marker.
+    pub fn validate_deployed(&self, dir: &Path) -> Result<(), &'static str> {
+        self.check_version(dir, true).map(|_| ())
+    }
+
     pub(crate) fn checked_version(&self, dir: &Path) -> Result<&str, &'static str> {
+        self.check_version(dir, false)
+    }
+
+    fn check_version(&self, dir: &Path, require_revision: bool) -> Result<&str, &'static str> {
         let expected = version(self.lean_toolchain).ok_or("invalid verifier baseline")?;
         if !dir.is_absolute()
             || !lower_hex(self.lake_manifest_sha256, 64)
@@ -78,8 +88,12 @@ impl TrustedBaseline<'_> {
         if format!("{:x}", hash.finalize()) != self.lake_manifest_sha256 {
             return Err("lake-manifest.json does not match the pinned verifier baseline");
         }
-        if published_revision(dir)?.is_some_and(|s| s != self.project_revision) {
-            return Err("project revision does not match the pinned verifier baseline");
+        match published_revision(dir)? {
+            Some(revision) if revision != self.project_revision => {
+                return Err("project revision does not match the pinned verifier baseline");
+            }
+            None if require_revision => return Err("missing deployed project revision"),
+            _ => {}
         }
         Ok(expected)
     }

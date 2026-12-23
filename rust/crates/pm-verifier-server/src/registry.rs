@@ -1,0 +1,524 @@
+//! Unified worker registry tracking static operator workers and live PAT
+//! participants across probing, canary admission, cooldown, and stats.
+
+use crate::{
+    auth::WorkerIdentity,
+    canary::{CanaryEngine, CanaryKind},
+    payload::LeanPayload,
+    quarantine::QuarantineStore,
+};
+use pm_verifier_contract::protocol::{format_lease_id, ExecutionLease, Outcome, Request};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap};
+
+pub const MAX_WORKERS: usize = 2_048;
+pub const WORKER_ONLINE_WINDOW_SECS: u64 = 120;
+const WORKER_RETAIN_SECS: u64 = 86_400;
+const FIRST_FAULT_COOLDOWN_SECS: u64 = 15;
+const STREAK_FAULT_COOLDOWN_SECS: u64 = 300;
+
+fn random_u64() -> u64 {
+    let mut b = [0u8; 8];
+    getrandom::getrandom(&mut b).expect("OS randomness unavailable");
+    u64::from_be_bytes(b)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntheticKind {
+    Probe { for_trusted: bool },
+    Canary { kind: CanaryKind },
+}
+
+#[derive(Clone)]
+pub struct SyntheticJob {
+    pub kind: SyntheticKind,
+    pub request: Request,
+    pub lease: ExecutionLease,
+    pub payload: LeanPayload,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompatTarget {
+    Synthetic,
+    Trusted,
+    Draft,
+}
+
+/// Active pre-claim assignment handed to a legacy `/v1/draft/plan` participant
+/// container whose compose env pins the 64-char PAT hash as `PM_VERIFY_WORKER_ID`
+/// and whose older `pm-worker` binary only recognizes `"lean4:l1"`.
+#[derive(Clone)]
+pub struct CompatBinding {
+    pub target: CompatTarget,
+    pub wire_worker_id: String,
+    pub wire_capability: String,
+    pub real_capability: String,
+    pub request: Request,
+    pub lease: ExecutionLease,
+    pub claimed: bool,
+    pub client_sets_memory_mb: bool,
+}
+
+impl CompatBinding {
+    pub fn wire_request(&self) -> Request {
+        Request {
+            capability: self.wire_capability.clone(),
+            ..self.request.clone()
+        }
+    }
+
+    pub fn wire_lease(&self) -> ExecutionLease {
+        ExecutionLease {
+            worker_id: self.wire_worker_id.clone(),
+            ..self.lease.clone()
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct WorkerState {
+    pub member_id: Option<String>,
+    pub is_static: bool,
+    pub trusted: bool,
+    pub last_seen: u64,
+    pub ready: bool,
+    pub trusted_ready: bool,
+    pub canary_verified: bool,
+    pub jobs_since_canary: u64,
+    pub canary_passed: u64,
+    pub canary_failed: u64,
+    pub next_canary_idx: usize,
+    pub cooldown_until: u64,
+    pub fault_streak: u32,
+    pub jobs_completed: u64,
+    pub jobs_failed: u64,
+    pub verification_checks: u64,
+    pub environment_faults: u64,
+    pub send_memory_mb: bool,
+    pub client_sets_memory_mb: bool,
+    pub synthetic: Option<SyntheticJob>,
+    pub compat: Option<CompatBinding>,
+}
+
+impl WorkerState {
+    pub fn is_cooling(&self, now: u64) -> bool {
+        self.cooldown_until > now
+    }
+
+    pub fn is_online(&self, now: u64) -> bool {
+        self.last_seen > 0 && now.saturating_sub(self.last_seen) < WORKER_ONLINE_WINDOW_SECS
+    }
+
+    pub fn record_fault(&mut self, now: u64) {
+        self.environment_faults = self.environment_faults.saturating_add(1);
+        self.jobs_failed = self.jobs_failed.saturating_add(1);
+        if !self.is_static {
+            self.fault_streak = self.fault_streak.saturating_add(1);
+            let penalty = if self.fault_streak >= 2 {
+                STREAK_FAULT_COOLDOWN_SECS
+            } else {
+                FIRST_FAULT_COOLDOWN_SECS
+            };
+            self.cooldown_until = now.saturating_add(penalty);
+        }
+    }
+
+    pub fn record_check_outcome(&mut self, outcome: Outcome, now: u64) {
+        match outcome {
+            Outcome::Passed => {
+                self.jobs_completed = self.jobs_completed.saturating_add(1);
+                self.verification_checks = self.verification_checks.saturating_add(1);
+                self.fault_streak = 0;
+                self.cooldown_until = 0;
+            }
+            Outcome::Failed => {
+                self.jobs_failed = self.jobs_failed.saturating_add(1);
+                self.verification_checks = self.verification_checks.saturating_add(1);
+                self.fault_streak = 0;
+                self.cooldown_until = 0;
+            }
+            Outcome::InfraFault | Outcome::NotRun => {
+                self.record_fault(now);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct WorkerRegistry {
+    pub workers: HashMap<String, WorkerState>,
+    pub canary: CanaryEngine,
+    /// `request_id -> submitter_member_id` for anti-self-verification.
+    pub submitters: HashMap<String, String>,
+}
+
+impl WorkerRegistry {
+    pub fn reap(&mut self, now: u64) {
+        for w in self.workers.values_mut() {
+            if w.synthetic
+                .as_ref()
+                .is_some_and(|s| s.lease.expires_at <= now)
+            {
+                w.synthetic = None;
+                w.ready = false;
+                w.trusted_ready = false;
+                w.record_fault(now);
+            }
+            if w.compat.as_ref().is_some_and(|c| c.lease.expires_at <= now) {
+                w.compat = None;
+            }
+            if !w.is_static
+                && w.synthetic.is_none()
+                && w.compat.is_none()
+                && w.last_seen > 0
+                && now.saturating_sub(w.last_seen) >= WORKER_ONLINE_WINDOW_SECS
+            {
+                w.ready = false;
+                w.trusted_ready = false;
+            }
+        }
+        self.workers.retain(|_, w| {
+            w.is_static
+                || w.synthetic.is_some()
+                || w.compat.is_some()
+                || now.saturating_sub(w.last_seen) < WORKER_RETAIN_SECS
+        });
+    }
+
+    pub fn touch(&mut self, identity: &WorkerIdentity, now: u64) -> Option<&mut WorkerState> {
+        if self.workers.len() >= MAX_WORKERS && !self.workers.contains_key(&identity.worker_id) {
+            return None;
+        }
+        let w = self
+            .workers
+            .entry(identity.worker_id.clone())
+            .or_insert_with(|| WorkerState {
+                is_static: identity.is_static,
+                ready: identity.is_static,
+                trusted_ready: identity.is_static,
+                canary_verified: identity.is_static,
+                ..Default::default()
+            });
+        w.is_static = identity.is_static;
+        if let Some(member) = &identity.member_id {
+            w.member_id = Some(member.clone());
+        }
+        // Live demotion immediately revokes trusted readiness.
+        if !identity.trusted {
+            w.trusted_ready = false;
+        }
+        w.trusted = identity.trusted;
+        w.last_seen = now;
+        Some(w)
+    }
+
+    pub fn needs_probe(&self, identity: &WorkerIdentity) -> bool {
+        if identity.is_static {
+            return false;
+        }
+        let Some(w) = self.workers.get(&identity.worker_id) else {
+            return true;
+        };
+        !w.ready || (identity.trusted && !w.trusted_ready)
+    }
+
+    pub fn needs_canary(&self, identity: &WorkerIdentity, canary_interval: u64) -> bool {
+        if identity.is_static || canary_interval == 0 {
+            return false;
+        }
+        let Some(w) = self.workers.get(&identity.worker_id) else {
+            return false;
+        };
+        if !w.ready {
+            return false;
+        }
+        !w.canary_verified || w.jobs_since_canary >= canary_interval
+    }
+
+    pub fn start_probe(
+        &mut self,
+        identity: &WorkerIdentity,
+        capability: &str,
+        environment_id: &str,
+        now: u64,
+        lease_ttl_secs: u64,
+    ) -> SyntheticJob {
+        let seq = random_u64().max(1);
+        let id = format!("probe-{seq:016x}");
+        let signature = format!("theorem participant_probe : {} + 1 > 0", seq % 1000);
+        let source = format!("import Mathlib\n{signature} := by decide\n");
+        let request = Request {
+            schema_version: 1,
+            request_id: id.clone(),
+            project_id: "probe".into(),
+            bench_id: "lean4-proof".into(),
+            manifest_version: "1".into(),
+            work_id: id.clone(),
+            work_version: 1,
+            delivery_id: id.clone(),
+            capability: capability.to_owned(),
+            environment_id: environment_id.to_owned(),
+            content_sha256: hex::encode(Sha256::digest(source.as_bytes())),
+        };
+        let lease = ExecutionLease {
+            lease_id: format_lease_id(seq),
+            request_id: id,
+            worker_id: identity.worker_id.clone(),
+            epoch: 1,
+            attempt: 1,
+            acquired_at: now,
+            expires_at: now.saturating_add(lease_ttl_secs),
+        };
+        let payload = LeanPayload {
+            request: request.clone(),
+            source,
+            signatures: vec![signature],
+            allowed_imports: BTreeSet::from(["Mathlib".into()]),
+            target_module: None,
+            allow_sorry: false,
+            submitter_member_id: None,
+        };
+        let job = SyntheticJob {
+            kind: SyntheticKind::Probe {
+                for_trusted: identity.trusted,
+            },
+            request,
+            lease,
+            payload,
+        };
+        if let Some(w) = self.workers.get_mut(&identity.worker_id) {
+            w.synthetic = Some(job.clone());
+        }
+        job
+    }
+
+    pub fn start_canary(
+        &mut self,
+        identity: &WorkerIdentity,
+        capability: &str,
+        environment_id: &str,
+        now: u64,
+        lease_ttl_secs: u64,
+    ) -> SyntheticJob {
+        let idx = self
+            .workers
+            .get_mut(&identity.worker_id)
+            .map(|w| {
+                let current = w.next_canary_idx;
+                w.next_canary_idx = current.wrapping_add(1);
+                current
+            })
+            .unwrap_or(0);
+        let kind = CanaryKind::from_index(idx);
+        let (request, lease, payload) = self.canary.generate(
+            &identity.worker_id,
+            capability,
+            environment_id,
+            now,
+            lease_ttl_secs,
+            kind,
+        );
+        let job = SyntheticJob {
+            kind: SyntheticKind::Canary { kind },
+            request,
+            lease,
+            payload,
+        };
+        if let Some(w) = self.workers.get_mut(&identity.worker_id) {
+            w.synthetic = Some(job.clone());
+        }
+        job
+    }
+
+    pub fn record_submitter(&mut self, request_id: &str, member_id: Option<&str>) {
+        if let Some(m) = member_id {
+            self.submitters.insert(request_id.to_owned(), m.to_owned());
+        }
+    }
+
+    pub fn remove_submitter(&mut self, request_id: &str) {
+        self.submitters.remove(request_id);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_stats_json(
+        &mut self,
+        now: u64,
+        cap: &str,
+        environment: &str,
+        lane_name: Option<&str>,
+        is_l1_pool: bool,
+        canary_interval: u64,
+        trusted_queued: u64,
+        trusted_leased: u64,
+        trusted_active_by_worker: &HashMap<String, u64>,
+        draft_queued: u64,
+        draft_leased: u64,
+        draft_active_by_worker: &HashMap<String, u64>,
+        quarantine: &QuarantineStore,
+    ) -> Value {
+        self.reap(now);
+        let mut workers_json = Vec::new();
+        let mut online_workers = 0u64;
+        let mut trusted_workers = 0u64;
+        let mut draft_workers = 0u64;
+        let mut quarantined_workers = 0u64;
+        let mut busy_slots = 0u64;
+        let mut total_slots = 0u64;
+        let mut seen_ids = BTreeSet::new();
+
+        for (wid, w) in &self.workers {
+            seen_ids.insert(wid.clone());
+            let q_rec = quarantine.get(wid);
+            let quarantined = q_rec.is_some();
+            let online = !quarantined && w.is_online(now);
+            let cooling = !quarantined && w.is_cooling(now);
+            let probing = !quarantined
+                && !w.is_static
+                && (!w.ready
+                    || (w.trusted && !w.trusted_ready)
+                    || (canary_interval > 0 && !w.canary_verified));
+            let ready = !quarantined && !cooling && !probing;
+            let trusted_dispatch = online && ready && w.trusted;
+
+            let active_jobs = trusted_active_by_worker.get(wid).copied().unwrap_or(0)
+                + draft_active_by_worker.get(wid).copied().unwrap_or(0)
+                + u64::from(w.synthetic.is_some());
+
+            if quarantined {
+                quarantined_workers += 1;
+            } else if online {
+                online_workers += 1;
+                if w.trusted {
+                    trusted_workers += 1;
+                } else {
+                    draft_workers += 1;
+                }
+                if ready {
+                    total_slots += 1;
+                    busy_slots += active_jobs.min(1);
+                }
+            }
+
+            let status = if quarantined {
+                "QUARANTINED"
+            } else if !online {
+                "OFFLINE"
+            } else if probing {
+                "PROBING"
+            } else {
+                "ONLINE"
+            };
+            let health_status = if quarantined {
+                "QUARANTINED"
+            } else if !online {
+                "OFFLINE"
+            } else if cooling {
+                "COOLDOWN"
+            } else if probing {
+                "STARTING"
+            } else {
+                "HEALTHY"
+            };
+
+            let effective_kinds: Vec<&str> = if quarantined || !online || !ready {
+                Vec::new()
+            } else if is_l1_pool {
+                if trusted_dispatch {
+                    vec!["L1", "L1_MATHLIB"]
+                } else {
+                    vec!["L1_MATHLIB"]
+                }
+            } else if let Some(name) = lane_name {
+                vec![name]
+            } else {
+                Vec::new()
+            };
+
+            let mut row = json!({
+                "worker_id": wid,
+                "member_id": w.member_id,
+                "auth_kind": if w.is_static { "static" } else { "pat" },
+                "status": status,
+                "health_status": health_status,
+                "ready": ready && online,
+                "probe_pending": probing && online,
+                "trusted": w.trusted && !quarantined,
+                "trusted_dispatch": trusted_dispatch,
+                "participant_shared_drafts": is_l1_pool && !quarantined,
+                "capability": cap,
+                "environment_id": environment,
+                "active_jobs": active_jobs,
+                "max_concurrency": 1,
+                "jobs_completed": w.jobs_completed,
+                "jobs_failed": w.jobs_failed,
+                "verification_checks": w.verification_checks,
+                "environment_faults": w.environment_faults,
+                "canary_passed": w.canary_passed,
+                "canary_failed": w.canary_failed,
+                "cooldown_until": cooling.then_some(w.cooldown_until),
+                "cooldown_reason": cooling.then_some("ENV_FAULT"),
+                "quarantined": quarantined,
+                "quarantine_reason": q_rec.as_ref().map(|r| r.reason.as_str()),
+                "last_seen": w.last_seen,
+            });
+            if !effective_kinds.is_empty() {
+                row["effective_kinds"] = json!(effective_kinds);
+            }
+            workers_json.push(row);
+        }
+
+        // Surface persisted quarantined workers even after a server restart before
+        // they attempt to reconnect.
+        for rec in quarantine.all() {
+            if seen_ids.contains(&rec.worker_id) {
+                continue;
+            }
+            quarantined_workers += 1;
+            workers_json.push(json!({
+                "worker_id": rec.worker_id,
+                "member_id": rec.member_id,
+                "auth_kind": "pat",
+                "status": "QUARANTINED",
+                "health_status": "QUARANTINED",
+                "ready": false,
+                "probe_pending": false,
+                "trusted": false,
+                "trusted_dispatch": false,
+                "participant_shared_drafts": false,
+                "capability": cap,
+                "environment_id": environment,
+                "active_jobs": 0,
+                "max_concurrency": 1,
+                "jobs_completed": 0,
+                "jobs_failed": 0,
+                "verification_checks": 0,
+                "environment_faults": 0,
+                "canary_passed": 0,
+                "canary_failed": 1,
+                "cooldown_until": Value::Null,
+                "cooldown_reason": Value::Null,
+                "quarantined": true,
+                "quarantine_reason": rec.reason,
+                "last_seen": rec.detected_at,
+            }));
+        }
+
+        workers_json.sort_by(|a, b| a["worker_id"].as_str().cmp(&b["worker_id"].as_str()));
+        json!({
+            "online_workers": online_workers,
+            "total_workers": workers_json.len() as u64,
+            "trusted_workers": trusted_workers,
+            "draft_workers": draft_workers,
+            "quarantined_workers": quarantined_workers,
+            "busy_slots": busy_slots,
+            "total_slots": total_slots,
+            "queued_jobs": trusted_queued.saturating_add(draft_queued),
+            "queued_trusted_jobs": trusted_queued,
+            "queued_draft_jobs": draft_queued,
+            "leased_jobs": trusted_leased.saturating_add(draft_leased),
+            "workers": workers_json,
+        })
+    }
+}

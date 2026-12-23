@@ -2,10 +2,6 @@ fn space(c: char) -> bool {
     c.is_whitespace() || matches!(c, '\x1c'..='\x1f')
 }
 
-fn word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
 fn ascii_word(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
@@ -135,11 +131,13 @@ fn forbidden_token(line: &str) -> Option<&str> {
     ];
 
     let trimmed = line.trim_start_matches(space);
-    if trimmed
-        .strip_prefix("add_")
-        .is_some_and(|s| s.starts_with(word))
-    {
-        return Some(take_prefix(trimmed, word));
+    for command in ["add_aesop_rules", "add_decl_doc"] {
+        let Some(rest) = trimmed.strip_prefix(command) else {
+            continue;
+        };
+        if !rest.starts_with(ascii_word) {
+            return Some(command);
+        }
     }
 
     for (i, c) in line.char_indices() {
@@ -199,4 +197,82 @@ fn forbidden_token(line: &str) -> Option<&str> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ISSUE_SAMPLE: &str = concat!(
+        "import Mathlib\n",
+        "\n",
+        "theorem sum_mono_example (a b c d : ℕ) (h₁ : a ≤ b) (h₂ : c ≤ d) :\n",
+        "    a + c ≤ b + d :=\n",
+        "  add_le_add h₁ h₂",
+    );
+
+    fn assert_clean(source: &str) {
+        assert_eq!(
+            strict_lean_tokens(source),
+            Vec::<String>::new(),
+            "{source:?}"
+        );
+    }
+
+    fn token_error(line: usize, token: &str) -> String {
+        format!("line {line}: \"{token}\" is not allowed in a proof file (code or comment)")
+    }
+
+    fn assert_errors(source: &str, expected: &[(usize, &str)]) {
+        let expected: Vec<String> = expected
+            .iter()
+            .map(|&(line, token)| token_error(line, token))
+            .collect();
+        assert_eq!(strict_lean_tokens(source), expected, "{source:?}");
+    }
+
+    #[test]
+    fn allows_add_lemmas_and_similar_identifiers() {
+        assert_clean(ISSUE_SAMPLE);
+        for source in [
+            "add_comm h₁ h₂",
+            "add_α",
+            "theorem comm_example (a b : Nat) : a + b = b + a :=\n  add_comm a b",
+            concat!(
+                "theorem mono (a b c d : Nat)\n",
+                "  (h₁ : a ≤ b) (h₂ : c ≤ d) : a + c ≤ b + d := by\n",
+                "  exact\n",
+                "    add_le_add h₁ h₂",
+            ),
+            "my_add_aesop_rules",
+            "add_aesop_rules_extra",
+            "_add_decl_doc",
+            "add_decl_doc_extra",
+            "-- add_le_add h₁ h₂",
+            // Unchanged behavior: only trimmed line starts are checked.
+            "local add_aesop_rules safe Foo",
+            "scoped add_decl_doc foo",
+            "open X in add_aesop_rules safe Foo",
+            "-- add_aesop_rules safe Foo",
+            "-- add_decl_doc foo",
+        ] {
+            assert_clean(source);
+        }
+    }
+
+    #[test]
+    fn rejects_line_start_add_commands_with_exact_token_and_line() {
+        assert_errors("add_aesop_rules safe Foo", &[(1, "add_aesop_rules")]);
+        assert_errors("  add_decl_doc foo", &[(1, "add_decl_doc")]);
+        assert_errors("add_decl_doc", &[(1, "add_decl_doc")]);
+        assert_errors(
+            "import Mathlib\n\n  add_aesop_rules safe Foo",
+            &[(3, "add_aesop_rules")],
+        );
+        assert_errors("/-- doc -/\nadd_decl_doc foo", &[(2, "add_decl_doc")]);
+        assert_errors(
+            "True\n\tadd_decl_doc\n  add_aesop_rules",
+            &[(2, "add_decl_doc"), (3, "add_aesop_rules")],
+        );
+    }
 }

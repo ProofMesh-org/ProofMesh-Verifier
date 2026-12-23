@@ -511,6 +511,21 @@ impl Verifier<'_> {
     /// Only for modules in an operator-controlled Lake project. Lake owns its
     /// incremental build cache. A zero exit without an object is not a build.
     pub fn build_module(&self, name: &str, stop: &AtomicBool) -> ProbeOutcome {
+        self.build_module_inner(name, None, stop)
+    }
+
+    /// Compare the already deployed module to the request under the same
+    /// exclusive lock as Lake. Never write or evaluate the submitted bytes.
+    pub fn build_bound_module(&self, name: &str, source: &[u8], stop: &AtomicBool) -> ProbeOutcome {
+        self.build_module_inner(name, Some(source), stop)
+    }
+
+    fn build_module_inner(
+        &self,
+        name: &str,
+        source: Option<&[u8]>,
+        stop: &AtomicBool,
+    ) -> ProbeOutcome {
         use crate::Termination;
         use pm_domain::ExecutionClass::*;
         use std::ffi::OsStr;
@@ -539,6 +554,39 @@ impl Verifier<'_> {
             Ok(v) => v,
             Err(e) => return fail(EnvFault, e),
         };
+        let matches_source = || {
+            source.is_none_or(|bytes| {
+                use std::{fs, io::Read, os::unix::fs::OpenOptionsExt};
+                let path = self
+                    .directory
+                    .join(name.replace('.', "/"))
+                    .with_extension("lean");
+                if bytes.is_empty()
+                    || bytes.len() > guard::MAX_PROOF_BYTES
+                    || path.canonicalize().as_ref().ok() != Some(&path)
+                {
+                    return false;
+                }
+                let Ok(file) = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(path)
+                else {
+                    return false;
+                };
+                let mut actual = Vec::new();
+                file.metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+                    && file
+                        .take(bytes.len() as u64 + 1)
+                        .read_to_end(&mut actual)
+                        .is_ok()
+                    && actual == bytes
+            })
+        };
+        if !matches_source() {
+            return fail(EnvFault, "deployed module source mismatch");
+        }
         let target = format!("+{name}:olean");
         let mut remaining = self.limits;
         for args in [vec!["--version"], vec!["build", &target]] {
@@ -581,6 +629,7 @@ impl Verifier<'_> {
             .symlink_metadata()
             .is_ok_and(|m| m.is_file() && m.len() > 0)
             || self.baseline.checked_version(self.directory) != Ok(version)
+            || !matches_source()
         {
             return fail(EnvFault, "missing module object or changed baseline");
         }

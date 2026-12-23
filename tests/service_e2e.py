@@ -12,6 +12,7 @@ import tempfile
 import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from lean_lanes import run_lanes
 
 server, worker, lean = map(lambda p: str(Path(p).resolve()), sys.argv[1:])
 submit, execute, key, key_v2 = [secrets.token_hex(32) for _ in range(4)]
@@ -353,3 +354,5 @@ with tempfile.TemporaryDirectory() as td:
     finally:
         stop(daemon, expect_clean=True)
         stop(proc, expect_clean=True)
+
+run_lanes(lean, worker, free_addr, start, stop, post)

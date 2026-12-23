@@ -83,6 +83,10 @@ impl ReceiptSigner {
         atomic_write_bytes(&self.receipt_path(request_id), &bytes)
     }
 
+    pub fn remove(&self, request_id: &str) {
+        let _ = fs::remove_file(self.receipt_path(request_id));
+    }
+
     pub fn load(
         &self,
         request_id: &str,

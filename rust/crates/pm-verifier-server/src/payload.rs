@@ -2,6 +2,7 @@
 //! `POST /v1/payload`). Only source, frozen declarations, and import allowlists
 //! cross the network; executable and workspace paths stay pinned on the worker.
 use pm_verifier_contract::{
+    lean::{valid_module_name, LeanLane},
     protocol::{is_valid_sha256_hex, Request},
     queue::QueueError,
 };
@@ -21,9 +22,12 @@ const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SIGNATURES: usize = 128;
 const MAX_SIGNATURE_BYTES: usize = 16_384;
 const MAX_ALLOWED_IMPORTS: usize = 256;
-const MAX_MODULE_NAME_BYTES: usize = 256;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,26 +39,29 @@ pub struct LeanPayload {
     pub allowed_imports: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_module: Option<String>,
-}
-
-fn is_valid_module_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_MODULE_NAME_BYTES
-        && name.split('.').all(|part| {
-            let mut bytes = part.bytes();
-            bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
-                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        })
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_sorry: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitter_member_id: Option<String>,
 }
 
 impl LeanPayload {
     pub fn validate(&self) -> Result<(), &'static str> {
         self.request.validate().map_err(|_| "invalid request")?;
-        if !matches!(
-            self.request.capability.as_str(),
-            "lean4:l1" | "lean4:l1-glue"
-        ) {
-            return Err("unsupported capability for lean payload");
+        let lane = LeanLane::from_scope(&self.request.capability, &self.request.environment_id)
+            .ok_or("unsupported capability for lean payload")?;
+        if self.allow_sorry && !lane.is_draft() {
+            return Err("allow_sorry is only permitted for lean4:l1-draft");
+        }
+        if let Some(member) = &self.submitter_member_id {
+            let trimmed = member.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 64
+                || trimmed != member
+                || !member.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return Err("invalid submitter_member_id");
+            }
         }
         if self.source.is_empty()
             || self.source.len() > MAX_SOURCE_BYTES
@@ -66,7 +73,7 @@ impl LeanPayload {
         if !is_valid_sha256_hex(&digest) || digest != self.request.content_sha256 {
             return Err("source sha256 mismatch");
         }
-        if self.signatures.is_empty()
+        if !lane.valid_target(self.target_module.as_deref(), &self.signatures)
             || self.signatures.len() > MAX_SIGNATURES
             || self.signatures.iter().any(|sig| {
                 sig.trim().is_empty()
@@ -77,18 +84,20 @@ impl LeanPayload {
             return Err("invalid signatures");
         }
         if self.allowed_imports.len() > MAX_ALLOWED_IMPORTS
-            || !self.allowed_imports.iter().all(|m| is_valid_module_name(m))
+            || !self.allowed_imports.iter().all(|m| valid_module_name(m))
+            || (lane.is_build() && !self.allowed_imports.is_empty())
         {
             return Err("invalid allowed_imports");
         }
-        if !self
-            .target_module
-            .as_deref()
-            .is_none_or(is_valid_module_name)
-        {
-            return Err("invalid target_module");
-        }
         Ok(())
+    }
+
+    /// Strips host-only scheduling metadata (`submitter_member_id`) before
+    /// sending the data-only payload across the worker boundary.
+    pub fn for_worker(&self) -> Self {
+        let mut out = self.clone();
+        out.submitter_member_id = None;
+        out
     }
 }
 
@@ -273,6 +282,8 @@ mod tests {
             signatures: vec!["theorem goal : True".into()],
             allowed_imports: BTreeSet::from(["Init".into(), "Mathlib".into()]),
             target_module: None,
+            allow_sorry: false,
+            submitter_member_id: None,
         }
     }
 

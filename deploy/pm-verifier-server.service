@@ -1,6 +1,6 @@
 [Unit]
-Description=ProofMesh independent trusted verifier queue server
-After=network.target
+Description=ProofMesh unified independent verifier server (trusted + draft L1 / dedicated lanes)
+After=network.target pm-host.service
 
 [Service]
 User=proofmesh
@@ -18,7 +18,7 @@ ProtectKernelTunables=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 MemoryMax=512M
-TasksMax=64
+TasksMax=128
 UMask=0077
 
 [Install]

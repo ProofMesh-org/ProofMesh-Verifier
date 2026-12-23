@@ -1,39 +1,73 @@
-//! Standalone authenticated v1 verifier queue server.
+//! Standalone unified authenticated v1 verifier queue server.
 //!
-//! The Host cannot acquire leases or publish verdicts; workers cannot enqueue
-//! jobs or inspect arbitrary status. Plaintext binding to non-loopback
-//! addresses is refused unless `PM_VERIFY_ALLOW_NON_LOOPBACK=1` is set.
+//! Supports both:
+//! - Single-listener dedicated lane mode (`PM_VERIFY_BIND` only, e.g. AXIOMS/L2/BUILD/CERTIFICATE)
+//! - Dual-listener unified L1 pool mode (`PM_VERIFY_BIND` loopback internal +
+//!   `PM_VERIFY_WORKER_BIND` worker-only port behind TLS proxy) with live Host
+//!   PAT verification, in-memory `lean4:l1-draft` queue, anti-self-verification,
+//!   negative-canary 0ms quarantine, and transitional `/v1/draft/*` compatibility.
+
+mod auth;
+mod canary;
+mod compat_draft;
+mod draft_queue;
 mod http;
 mod payload;
+mod quarantine;
+mod registry;
 mod signing;
+#[cfg(test)]
+mod tests;
 
 use crate::{
-    http::{build_router, App, Config},
+    auth::{Authenticator, PatHostAuth, StaticWorkerAuth},
+    draft_queue::DraftQueue,
+    http::{
+        build_internal_router, build_router, build_worker_router, prune_settled_queue_entries, App,
+        Config, DEFAULT_MAX_RETAINED_JOBS, DEFAULT_RETENTION_SECS,
+    },
     payload::PayloadStore,
+    quarantine::QuarantineStore,
+    registry::WorkerRegistry,
     signing::ReceiptSigner,
 };
 use axum::Router;
-use pm_verifier_contract::{protocol::is_valid_identifier, queue::QueueStore};
+use pm_verifier_contract::{
+    lean::LeanLane,
+    protocol::is_valid_identifier,
+    queue::{JobState, QueueStore},
+};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     env, fmt,
     future::Future,
     net::SocketAddr,
     path::{Component, PathBuf},
     process::ExitCode,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, Semaphore},
+    time::timeout,
+};
 use tower::ServiceExt;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8791";
 const DEFAULT_LEASE_TTL_SECS: u64 = 120;
 const MIN_LEASE_TTL_SECS: u64 = 5;
 const MAX_LEASE_TTL_SECS: u64 = 3_600;
-const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+const DEFAULT_CANARY_INTERVAL: u64 = 10;
+const MAX_CONCURRENT_CONNECTIONS: usize = 128;
 const MAX_BLOCKING_SLOTS: usize = 8;
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
+// Exceeds max long-poll window (25s) with comfortable margin.
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(40);
+const BACKGROUND_PRUNE_INTERVAL: Duration = Duration::from_secs(600);
 
 #[derive(Debug)]
 enum StartupError {
@@ -51,17 +85,23 @@ impl fmt::Display for StartupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingOrInvalidSecret(name) => {
-                write!(f, "missing or invalid secret {name} (require >=32 ASCII graphic bytes)")
+                write!(
+                    f,
+                    "missing or invalid secret {name} (require >=32 ASCII graphic bytes)"
+                )
             }
             Self::DuplicateCredentials => {
-                write!(f, "submit token, worker token, and receipt key must be distinct")
+                write!(f, "all configured secrets and receipt key must be distinct")
             }
             Self::InvalidStateDir => {
-                write!(f, "PM_VERIFY_STATE must be an existing absolute directory without '..'")
+                write!(
+                    f,
+                    "PM_VERIFY_STATE must be an existing absolute directory without '..'"
+                )
             }
             Self::InvalidIdentifier(name) => write!(f, "missing or invalid identifier {name}"),
             Self::InvalidConfig(msg) => write!(f, "invalid configuration: {msg}"),
-            Self::InvalidBindAddr => write!(f, "invalid PM_VERIFY_BIND socket address"),
+            Self::InvalidBindAddr => write!(f, "invalid bind socket address"),
             Self::NonLoopbackRefused(addr) => write!(
                 f,
                 "refusing plaintext HTTP bind on non-loopback address {addr}; set PM_VERIFY_ALLOW_NON_LOOPBACK=1 behind TLS proxy to opt in"
@@ -76,8 +116,26 @@ impl std::error::Error for StartupError {}
 fn read_secret(name: &'static str) -> Result<String, StartupError> {
     env::var(name)
         .ok()
-        .filter(|s| s.len() >= 32 && s.bytes().all(|b| b.is_ascii_graphic()))
+        .filter(|s| {
+            s.len() >= 32 && s.bytes().all(|b| b.is_ascii_graphic()) && !s.starts_with("pmt_")
+        })
         .ok_or(StartupError::MissingOrInvalidSecret(name))
+}
+
+fn read_optional_secret(name: &'static str) -> Result<Option<String>, StartupError> {
+    match env::var(name) {
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(StartupError::MissingOrInvalidSecret(name)),
+        Ok(s) if s.trim().is_empty() => Ok(None),
+        Ok(s)
+            if s.len() >= 32
+                && s.bytes().all(|b| b.is_ascii_graphic())
+                && !s.starts_with("pmt_") =>
+        {
+            Ok(Some(s))
+        }
+        Ok(_) => Err(StartupError::MissingOrInvalidSecret(name)),
+    }
 }
 
 fn read_identifier(name: &'static str) -> Result<String, StartupError> {
@@ -91,18 +149,33 @@ fn read_optional_identifier(name: &'static str) -> Result<Option<String>, Startu
     match env::var(name) {
         Err(env::VarError::NotPresent) => Ok(None),
         Err(env::VarError::NotUnicode(_)) => Err(StartupError::InvalidIdentifier(name)),
+        Ok(val) if val.trim().is_empty() => Ok(None),
         Ok(val) if is_valid_identifier(&val) => Ok(Some(val)),
         Ok(_) => Err(StartupError::InvalidIdentifier(name)),
     }
 }
 
-fn parse_allow_non_loopback(raw: Option<&str>) -> Result<bool, StartupError> {
+fn read_optional_trimmed(name: &'static str) -> Result<Option<String>, StartupError> {
+    match env::var(name) {
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(StartupError::InvalidConfig(name)),
+        Ok(val) => {
+            let trimmed = val.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        }
+    }
+}
+
+fn parse_bool_flag(
+    raw: Option<&str>,
+    default: bool,
+    name: &'static str,
+) -> Result<bool, StartupError> {
     match raw {
-        None | Some("") | Some("0") => Ok(false),
+        None | Some("") => Ok(default),
+        Some("0") => Ok(false),
         Some("1") => Ok(true),
-        Some(_) => Err(StartupError::InvalidConfig(
-            "PM_VERIFY_ALLOW_NON_LOOPBACK must be '0' or '1'",
-        )),
+        Some(_) => Err(StartupError::InvalidConfig(name)),
     }
 }
 
@@ -111,6 +184,25 @@ fn validate_bind_addr(addr: SocketAddr, allow_non_loopback: bool) -> Result<(), 
         return Err(StartupError::NonLoopbackRefused(addr));
     }
     Ok(())
+}
+
+fn validate_loopback_host_url(raw: &str) -> Result<String, StartupError> {
+    let url = reqwest::Url::parse(raw)
+        .map_err(|_| StartupError::InvalidConfig("invalid PM_VERIFY_HOST_URL"))?;
+    let local = matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
+    if url.scheme() != "http"
+        || !local
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(StartupError::InvalidConfig(
+            "PM_VERIFY_HOST_URL must be a loopback HTTP origin (http://127.0.0.1:PORT)",
+        ));
+    }
+    Ok(url.origin().ascii_serialization())
 }
 
 fn parse_lease_ttl(raw: Option<&str>) -> Result<u64, StartupError> {
@@ -130,12 +222,44 @@ fn parse_lease_ttl(raw: Option<&str>) -> Result<u64, StartupError> {
     }
 }
 
-fn load_config() -> Result<(App, SocketAddr, bool), StartupError> {
-    let host = read_secret("PM_VERIFY_SUBMIT_TOKEN")?;
-    let worker = read_secret("PM_VERIFY_WORKER_TOKEN")?;
+fn parse_u64_env(name: &'static str, default: u64, max: u64) -> Result<u64, StartupError> {
+    match read_optional_trimmed(name)? {
+        None => Ok(default),
+        Some(raw) => {
+            let v = raw
+                .parse::<u64>()
+                .map_err(|_| StartupError::InvalidConfig(name))?;
+            if v > max {
+                return Err(StartupError::InvalidConfig(name));
+            }
+            Ok(v)
+        }
+    }
+}
+
+struct LoadedServer {
+    cfg: App,
+    internal_addr: SocketAddr,
+    worker_addr: Option<SocketAddr>,
+    allow_non_loopback: bool,
+}
+
+fn load_config() -> Result<LoadedServer, StartupError> {
+    let host_token = read_secret("PM_VERIFY_SUBMIT_TOKEN")?;
     let key = read_secret("PM_VERIFY_RECEIPT_KEY")?;
-    if host == worker || host == key || worker == key {
-        return Err(StartupError::DuplicateCredentials);
+    let worker_token = read_optional_secret("PM_VERIFY_WORKER_TOKEN")?;
+    let host_callback_token = read_optional_secret("PM_VERIFY_HOST_CALLBACK_TOKEN")?;
+    let host_url_raw = read_optional_trimmed("PM_VERIFY_HOST_URL")?;
+
+    let mut secrets = BTreeSet::new();
+    for s in [&host_token, &key]
+        .into_iter()
+        .chain(worker_token.as_ref())
+        .chain(host_callback_token.as_ref())
+    {
+        if !secrets.insert(s.as_str()) {
+            return Err(StartupError::DuplicateCredentials);
+        }
     }
 
     let dir = PathBuf::from(env::var_os("PM_VERIFY_STATE").ok_or(StartupError::InvalidStateDir)?);
@@ -146,58 +270,168 @@ fn load_config() -> Result<(App, SocketAddr, bool), StartupError> {
         return Err(StartupError::InvalidStateDir);
     }
 
-    let worker_id = read_identifier("PM_VERIFY_WORKER_ID")?;
     let cap = read_identifier("PM_VERIFY_CAPABILITY")?;
     let environment = read_identifier("PM_VERIFY_ENVIRONMENT")?;
-    let kid = read_optional_identifier("PM_VERIFY_RECEIPT_KEY_ID")?;
-    let lease_ttl_secs = match env::var("PM_VERIFY_LEASE_TTL_SECS") {
-        Err(env::VarError::NotPresent) => DEFAULT_LEASE_TTL_SECS,
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err(StartupError::InvalidConfig(
-                "PM_VERIFY_LEASE_TTL_SECS must be valid UTF-8",
-            ));
+    if cap.starts_with("lean4:") && LeanLane::from_scope(&cap, &environment).is_none() {
+        return Err(StartupError::InvalidConfig(
+            "unsupported Lean capability or unsigned build tier",
+        ));
+    }
+
+    let is_l1_pool = LeanLane::from_scope(&cap, &environment) == Some(LeanLane::L1);
+
+    let pat_host = match host_url_raw {
+        Some(raw) => {
+            if !is_l1_pool {
+                return Err(StartupError::InvalidConfig(
+                    "PM_VERIFY_HOST_URL participant PAT auth is only permitted for lean4:l1 queues",
+                ));
+            }
+            let origin = validate_loopback_host_url(&raw)?;
+            Some(PatHostAuth::new(origin).map_err(StartupError::InvalidConfig)?)
         }
-        Ok(val) => parse_lease_ttl(Some(&val))?,
+        None => None,
     };
 
-    let bind_raw = match env::var("PM_VERIFY_BIND") {
-        Err(env::VarError::NotPresent) => DEFAULT_BIND.to_owned(),
-        Err(env::VarError::NotUnicode(_)) => return Err(StartupError::InvalidBindAddr),
-        Ok(val) => val,
+    let worker_id_opt = read_optional_identifier("PM_VERIFY_WORKER_ID")?;
+    let static_worker = match (worker_token, worker_id_opt) {
+        (Some(tok), Some(wid)) => Some(StaticWorkerAuth {
+            token_sha256: Sha256::digest(tok).into(),
+            worker_id: wid,
+        }),
+        (Some(_), None) => return Err(StartupError::InvalidIdentifier("PM_VERIFY_WORKER_ID")),
+        (None, Some(_)) => {
+            return Err(StartupError::MissingOrInvalidSecret(
+                "PM_VERIFY_WORKER_TOKEN",
+            ))
+        }
+        (None, None) => {
+            if pat_host.is_none() {
+                return Err(StartupError::MissingOrInvalidSecret(
+                    "PM_VERIFY_WORKER_TOKEN",
+                ));
+            }
+            None
+        }
     };
-    let addr: SocketAddr = bind_raw
+
+    let kid = read_optional_identifier("PM_VERIFY_RECEIPT_KEY_ID")?;
+    let lease_ttl_secs =
+        parse_lease_ttl(read_optional_trimmed("PM_VERIFY_LEASE_TTL_SECS")?.as_deref())?;
+    let allow_non_loopback = parse_bool_flag(
+        read_optional_trimmed("PM_VERIFY_ALLOW_NON_LOOPBACK")?.as_deref(),
+        false,
+        "PM_VERIFY_ALLOW_NON_LOOPBACK must be '0' or '1'",
+    )?;
+    let allow_self_verify = parse_bool_flag(
+        read_optional_trimmed("PM_VERIFY_ALLOW_SELF_VERIFY")?.as_deref(),
+        false,
+        "PM_VERIFY_ALLOW_SELF_VERIFY must be '0' or '1'",
+    )?;
+    let enable_draft_compat = parse_bool_flag(
+        read_optional_trimmed("PM_VERIFY_ENABLE_DRAFT_COMPAT")?.as_deref(),
+        pat_host.is_some(),
+        "PM_VERIFY_ENABLE_DRAFT_COMPAT must be '0' or '1'",
+    )?;
+    if enable_draft_compat && !is_l1_pool {
+        return Err(StartupError::InvalidConfig(
+            "PM_VERIFY_ENABLE_DRAFT_COMPAT requires lean4:l1 capability",
+        ));
+    }
+
+    let canary_interval = parse_u64_env(
+        "PM_VERIFY_CANARY_INTERVAL",
+        if pat_host.is_some() {
+            DEFAULT_CANARY_INTERVAL
+        } else {
+            0
+        },
+        10_000,
+    )?;
+    let retention_secs = parse_u64_env(
+        "PM_VERIFY_RETENTION_SECS",
+        DEFAULT_RETENTION_SECS,
+        365 * 86_400,
+    )?;
+
+    let internal_addr: SocketAddr = read_optional_trimmed("PM_VERIFY_BIND")?
+        .unwrap_or_else(|| DEFAULT_BIND.to_owned())
         .parse()
         .map_err(|_| StartupError::InvalidBindAddr)?;
-    let allow_non_loopback = match env::var("PM_VERIFY_ALLOW_NON_LOOPBACK") {
-        Err(env::VarError::NotPresent) => false,
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err(StartupError::InvalidConfig(
-                "PM_VERIFY_ALLOW_NON_LOOPBACK must be '0' or '1'",
-            ));
+    validate_bind_addr(internal_addr, allow_non_loopback)?;
+
+    let worker_addr: Option<SocketAddr> = match read_optional_trimmed("PM_VERIFY_WORKER_BIND")? {
+        Some(raw) => {
+            let addr: SocketAddr = raw.parse().map_err(|_| StartupError::InvalidBindAddr)?;
+            validate_bind_addr(addr, allow_non_loopback)?;
+            if addr == internal_addr {
+                return Err(StartupError::InvalidConfig(
+                    "PM_VERIFY_WORKER_BIND must differ from PM_VERIFY_BIND",
+                ));
+            }
+            Some(addr)
         }
-        Ok(val) => parse_allow_non_loopback(Some(&val))?,
+        None => None,
     };
-    validate_bind_addr(addr, allow_non_loopback)?;
 
     let signer =
         ReceiptSigner::new(&dir, key.into_bytes(), kid).map_err(StartupError::InvalidConfig)?;
+    let quarantine = QuarantineStore::load(&dir)
+        .map_err(|_| StartupError::InvalidConfig("failed to load quarantined.json"))?;
+    let queue = QueueStore::in_state_dir(&dir);
+    let payloads = PayloadStore::new(&dir);
 
+    // Reload submitter_member_id metadata for any queued jobs so anti-self-verify
+    // survives restarts.
+    let mut registry = WorkerRegistry::default();
+    if let Ok(entries) = queue.read(|q| {
+        let mut out = Vec::new();
+        for job in q.jobs.values() {
+            if matches!(job.state, JobState::Queued | JobState::Leased) {
+                if let Ok(Some(p)) = payloads.load(&job.request) {
+                    if let Some(sub) = p.submitter_member_id {
+                        out.push((job.request.request_id.clone(), sub));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }) {
+        for (rid, sub) in entries {
+            registry.record_submitter(&rid, Some(&sub));
+        }
+    }
+
+    let auth = Authenticator::new(Sha256::digest(host_token).into(), static_worker, pat_host);
     let cfg = Arc::new(Config {
-        queue: QueueStore::in_state_dir(&dir),
-        payloads: PayloadStore::new(&dir),
+        queue,
+        payloads,
         signer,
-        host: Sha256::digest(host).into(),
-        worker: Sha256::digest(worker).into(),
-        worker_id,
+        auth,
         cap,
         environment,
         lease_ttl_secs,
+        allow_self_verify,
+        canary_interval,
+        retention_secs,
+        max_retained_jobs: DEFAULT_MAX_RETAINED_JOBS,
+        enable_draft_compat,
+        host_callback_token,
         slots: Arc::new(Semaphore::new(MAX_BLOCKING_SLOTS)),
-        worker_last_seen: std::sync::atomic::AtomicU64::new(0),
-        jobs_completed: std::sync::atomic::AtomicU64::new(0),
-        jobs_failed: std::sync::atomic::AtomicU64::new(0),
+        draft_queue: Mutex::new(DraftQueue::default()),
+        registry: Mutex::new(registry),
+        quarantine,
+        notify_trusted: Notify::new(),
+        notify_draft: Notify::new(),
+        shutdown: Arc::new(Notify::new()),
+        shutting_down: AtomicBool::new(false),
     });
-    Ok((cfg, addr, allow_non_loopback))
+    Ok(LoadedServer {
+        cfg,
+        internal_addr,
+        worker_addr,
+        allow_non_loopback,
+    })
 }
 
 async fn shutdown_signal() {
@@ -223,7 +457,11 @@ async fn shutdown_signal() {
     }
 }
 
-async fn serve(listener: TcpListener, router: Router, shutdown: impl Future<Output = ()>) {
+pub(crate) async fn serve(
+    listener: TcpListener,
+    router: Router,
+    shutdown: impl Future<Output = ()>,
+) {
     let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     tokio::pin!(shutdown);
     loop {
@@ -273,17 +511,69 @@ async fn serve(listener: TcpListener, router: Router, shutdown: impl Future<Outp
 }
 
 async fn run() -> Result<(), StartupError> {
-    let (cfg, addr, allow_non_loopback) = load_config()?;
-    if !addr.ip().is_loopback() && allow_non_loopback {
-        eprintln!(
-            "pm-verifier-server: warning: binding plaintext HTTP on non-loopback address {addr}"
-        );
+    let loaded = load_config()?;
+    if (!loaded.internal_addr.ip().is_loopback()
+        || loaded.worker_addr.is_some_and(|a| !a.ip().is_loopback()))
+        && loaded.allow_non_loopback
+    {
+        eprintln!("pm-verifier-server: warning: binding plaintext HTTP on non-loopback address");
     }
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(StartupError::BindFailed)?;
-    let router = build_router(cfg);
-    serve(listener, router, shutdown_signal()).await;
+
+    let shutdown = loaded.cfg.shutdown.clone();
+    let shutdown_cfg = loaded.cfg.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        shutdown_cfg.shutting_down.store(true, Ordering::Release);
+        shutdown_cfg.shutdown.notify_waiters();
+    });
+
+    // Background periodic pruner to keep queue.json well below 4096 entries.
+    let prune_cfg = loaded.cfg.clone();
+    let prune_stop = shutdown.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = prune_stop.notified() => break,
+                _ = tokio::time::sleep(BACKGROUND_PRUNE_INTERVAL) => {
+                    prune_settled_queue_entries(&prune_cfg).await;
+                }
+            }
+        }
+    });
+
+    match loaded.worker_addr {
+        Some(worker_addr) => {
+            let internal_listener = TcpListener::bind(loaded.internal_addr)
+                .await
+                .map_err(StartupError::BindFailed)?;
+            let worker_listener = TcpListener::bind(worker_addr)
+                .await
+                .map_err(StartupError::BindFailed)?;
+            let internal_router = build_internal_router(loaded.cfg.clone());
+            let worker_router = build_worker_router(loaded.cfg);
+            let s1 = shutdown.clone();
+            let s2 = shutdown.clone();
+            tokio::join!(
+                serve(internal_listener, internal_router, async move {
+                    s1.notified().await;
+                }),
+                serve(worker_listener, worker_router, async move {
+                    s2.notified().await;
+                }),
+            );
+        }
+        None => {
+            let listener = TcpListener::bind(loaded.internal_addr)
+                .await
+                .map_err(StartupError::BindFailed)?;
+            let router = build_router(loaded.cfg);
+            let s1 = shutdown.clone();
+            serve(listener, router, async move {
+                s1.notified().await;
+            })
+            .await;
+        }
+    }
     Ok(())
 }
 
@@ -295,102 +585,5 @@ async fn main() -> ExitCode {
             eprintln!("pm-verifier-server: {err}");
             ExitCode::FAILURE
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{Read, Write};
-
-    #[test]
-    fn bind_guard_allows_loopback_and_rejects_non_loopback_unless_opted_in() {
-        for loopback in ["127.0.0.1:8791", "127.0.0.2:8080", "[::1]:8791"] {
-            let addr: SocketAddr = loopback.parse().unwrap();
-            assert!(validate_bind_addr(addr, false).is_ok(), "{loopback}");
-        }
-        for exposed in [
-            "0.0.0.0:8791",
-            "[::]:8791",
-            "10.0.0.5:8791",
-            "192.168.1.2:80",
-        ] {
-            let addr: SocketAddr = exposed.parse().unwrap();
-            assert!(
-                matches!(
-                    validate_bind_addr(addr, false),
-                    Err(StartupError::NonLoopbackRefused(_))
-                ),
-                "{exposed}"
-            );
-            assert!(validate_bind_addr(addr, true).is_ok(), "{exposed}");
-        }
-    }
-
-    #[test]
-    fn allow_non_loopback_flag_rejects_unexpected_values() {
-        assert!(!parse_allow_non_loopback(None).unwrap());
-        assert!(!parse_allow_non_loopback(Some("")).unwrap());
-        assert!(!parse_allow_non_loopback(Some("0")).unwrap());
-        assert!(parse_allow_non_loopback(Some("1")).unwrap());
-        for bad in ["true", "yes", "2", "1 "] {
-            assert!(parse_allow_non_loopback(Some(bad)).is_err(), "{bad}");
-        }
-    }
-
-    #[tokio::test]
-    async fn serve_handles_healthz_and_exits_cleanly_on_shutdown_signal() {
-        let td = tempfile::tempdir().unwrap();
-        let signer = ReceiptSigner::new(
-            td.path(),
-            b"receipt-key-0123456789abcdef01234567".to_vec(),
-            None,
-        )
-        .unwrap();
-        let cfg = Arc::new(Config {
-            queue: QueueStore::in_state_dir(td.path()),
-            payloads: PayloadStore::new(td.path()),
-            signer,
-            host: Sha256::digest("host-token-0123456789abcdef0123456789").into(),
-            worker: Sha256::digest("worker-token-0123456789abcdef01234567").into(),
-            worker_id: "worker-1".into(),
-            cap: "lean4:l1".into(),
-            environment: "lean436".into(),
-            lease_ttl_secs: 120,
-            slots: Arc::new(Semaphore::new(8)),
-            worker_last_seen: std::sync::atomic::AtomicU64::new(0),
-            jobs_completed: std::sync::atomic::AtomicU64::new(0),
-            jobs_failed: std::sync::atomic::AtomicU64::new(0),
-        });
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(serve(listener, build_router(cfg), async move {
-            let _ = rx.await;
-        }));
-
-        let reply = tokio::task::spawn_blocking(move || {
-            let mut stream = std::net::TcpStream::connect(addr).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            stream
-                .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                .unwrap();
-            let mut text = String::new();
-            stream.read_to_string(&mut text).unwrap();
-            text
-        })
-        .await
-        .unwrap();
-
-        assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
-        assert!(reply.ends_with("{\"ok\":true}"), "{reply}");
-
-        let _ = tx.send(());
-        timeout(Duration::from_secs(5), server)
-            .await
-            .expect("server exited promptly")
-            .unwrap();
     }
 }

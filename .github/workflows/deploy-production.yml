@@ -1,15 +1,15 @@
-name: Deploy Production Draft Server
+name: Deploy Production Unified Verifier Server
 
 on:
   pull_request:
     branches: [dev, main]
     paths:
       - '.github/workflows/deploy-production.yml'
-      - 'deploy/proofmesh-draft-deploy.sh'
+      - 'deploy/proofmesh-verifier-deploy.sh'
   workflow_dispatch:
     inputs:
       skip_tests:
-        description: 'Skip unit tests when commit already passed CI (fast production draft deploy)'
+        description: 'Skip unit tests when commit already passed CI (fast production deploy)'
         type: boolean
         default: false
 
@@ -17,7 +17,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: deploy-production-draft-${{ github.event.pull_request.number || github.ref }}
+  group: deploy-production-verifier-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -40,21 +40,21 @@ jobs:
       - name: Cache cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: pm-draft-server-musl-release
+          key: pm-verifier-server-musl-release
       - name: Validate receiver script syntax
-        run: bash -n deploy/proofmesh-draft-deploy.sh
+        run: bash -n deploy/proofmesh-verifier-deploy.sh
       - name: Run unit tests for pm-verifier-server
         if: "!(github.event_name == 'workflow_dispatch' && inputs.skip_tests)"
         run: cargo test --locked -p pm-verifier-server
-      - name: Build static pm-draft-server release binary
+      - name: Build static pm-verifier-server release binary
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
           cargo build --release --locked \
             --target x86_64-unknown-linux-musl \
-            -p pm-verifier-server --bin pm-draft-server
-          target="target/x86_64-unknown-linux-musl/release/pm-draft-server"
+            -p pm-verifier-server --bin pm-verifier-server
+          target="target/x86_64-unknown-linux-musl/release/pm-verifier-server"
           file "$target"
           if ldd "$target" 2>&1 | grep -q 'libc\.so'; then
             echo "ERROR: $target unexpectedly linked dynamically against glibc" >&2
@@ -63,23 +63,23 @@ jobs:
       - name: Assemble release archive
         run: |
           set -euo pipefail
-          stage="$RUNNER_TEMP/draft-release-stage"
+          stage="$RUNNER_TEMP/verifier-release-stage"
           rm -rf "$stage"
           mkdir -p "$stage/bin"
-          install -m 0755 target/x86_64-unknown-linux-musl/release/pm-draft-server "$stage/bin/pm-draft-server"
-          strip --strip-all "$stage/bin/pm-draft-server"
-          file "$stage/bin/pm-draft-server"
-          if ldd "$stage/bin/pm-draft-server" 2>&1 | grep -q 'libc\.so'; then
-            echo "ERROR: stripped pm-draft-server unexpectedly linked against glibc" >&2
+          install -m 0755 target/x86_64-unknown-linux-musl/release/pm-verifier-server "$stage/bin/pm-verifier-server"
+          strip --strip-all "$stage/bin/pm-verifier-server"
+          file "$stage/bin/pm-verifier-server"
+          if ldd "$stage/bin/pm-verifier-server" 2>&1 | grep -q 'libc\.so'; then
+            echo "ERROR: stripped pm-verifier-server unexpectedly linked against glibc" >&2
             exit 1
           fi
-          (cd "$stage" && sha256sum bin/pm-draft-server > bin/pm-draft-server.sha256)
-          GZIP=-9 tar -czf "$RUNNER_TEMP/pm-draft-release.tar.gz" -C "$stage" .
-          ls -lh "$RUNNER_TEMP/pm-draft-release.tar.gz"
+          (cd "$stage" && sha256sum bin/pm-verifier-server > bin/pm-verifier-server.sha256)
+          GZIP=-9 tar -czf "$RUNNER_TEMP/pm-verifier-release.tar.gz" -C "$stage" .
+          ls -lh "$RUNNER_TEMP/pm-verifier-release.tar.gz"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: pm-draft-production-release
-          path: ${{ runner.temp }}/pm-draft-release.tar.gz
+          name: pm-verifier-production-release
+          path: ${{ runner.temp }}/pm-verifier-release.tar.gz
           retention-days: 1
 
   deploy:
@@ -91,14 +91,14 @@ jobs:
     timeout-minutes: 15
     environment: prod-deploy
     concurrency:
-      group: deploy-production-draft-ssh
+      group: deploy-production-verifier-ssh
       cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: pm-draft-production-release
+          name: pm-verifier-production-release
           path: ${{ runner.temp }}
-      - name: Deploy production pm-draft-server archive over SSH
+      - name: Deploy production pm-verifier-server archive over SSH
         env:
           PRODUCTION_HOST: ${{ secrets.PRODUCTION_HOST }}
           PRODUCTION_PORT: ${{ secrets.PRODUCTION_PORT }}
@@ -110,7 +110,7 @@ jobs:
           host="$(printf '%s' "$PRODUCTION_HOST" | tr -d '\r\n')"
           port="$(printf '%s' "${PRODUCTION_PORT:-22}" | tr -d '\r\n')"
           user="$(printf '%s' "$PRODUCTION_USER" | tr -d '\r\n')"
-          archive="$RUNNER_TEMP/pm-draft-release.tar.gz"
+          archive="$RUNNER_TEMP/pm-verifier-release.tar.gz"
 
           install -d -m 700 "$HOME/.ssh"
           printf '%s\n' "$PRODUCTION_SSH_KEY" | tr -d '\r' > "$HOME/.ssh/deploy_key"
@@ -142,20 +142,20 @@ jobs:
               exit 1
             fi
           done
-      - name: External production draft endpoint smoke check
+      - name: External production worker endpoint smoke check
         env:
           PRODUCTION_HEALTH_BASE: ${{ vars.PRODUCTION_HEALTH_BASE || 'https://proofmesh.goldbach.tech' }}
         run: |
           set -euo pipefail
           base="${PRODUCTION_HEALTH_BASE%/}"
-          enroll_code="$(curl -sS --compressed -o /dev/null -w '%{http_code}' --max-time 15 -X POST "${base}/v1/draft/enroll")"
-          if [ "$enroll_code" != "401" ]; then
-            echo "Expected 401 from anonymous POST /v1/draft/enroll, got ${enroll_code}" >&2
+          claim_code="$(curl -sS --compressed -o /dev/null -w '%{http_code}' --max-time 15 -X POST "${base}/v1/claim")"
+          if [ "$claim_code" != "401" ]; then
+            echo "Expected 401 from anonymous POST /v1/claim, got ${claim_code}" >&2
             exit 1
           fi
-          internal_code="$(curl -sS --compressed -o /dev/null -w '%{http_code}' --max-time 15 "${base}/internal/drafts/smoke")"
-          if [ "$internal_code" != "404" ]; then
-            echo "Expected 404 from public GET /internal/drafts/smoke, got ${internal_code}" >&2
+          stats_code="$(curl -sS --compressed -o /dev/null -w '%{http_code}' --max-time 15 "${base}/v1/stats")"
+          if [ "$stats_code" != "404" ]; then
+            echo "Expected 404 from public GET /v1/stats, got ${stats_code}" >&2
             exit 1
           fi
-          echo "Production draft endpoints verified: /v1/draft/enroll=${enroll_code}, /internal/drafts/smoke=${internal_code}"
+          echo "Production unified verifier verified: /v1/claim=${claim_code}, /v1/stats=${stats_code}"

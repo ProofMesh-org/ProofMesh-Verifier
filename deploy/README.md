@@ -1,11 +1,39 @@
-# Volunteer draft deployment
+# Unified Verifier Deployment (`pm-verifier-server`)
 
-Build with `cargo build --locked --release --bin pm-draft-server`. Install the binary under `/opt/proofmesh-draft/` and the systemd unit under `/etc/systemd/system/`. Provision a random server-only `PM_DRAFT_SUBMIT_TOKEN` of at least 32 characters in the root-only `/etc/proofmesh/pm-draft-server.env`. The same machine must serve ProofMesh Host on loopback port 8788 or the configured `PM_DRAFT_HOST_PORT`.
+`pm-verifier-server` unifies trusted formal L1 verification, transient in-memory `lean4:l1-draft` verification, live Host PAT authentication, anti-self-verification, negative-canary quarantine, long polling, and transitional `/v1/draft/*` compatibility in a single dual-listener binary.
 
-Start the unit and include `pm-draft.nginx` (Nginx) or import `pm-draft.caddy` (Caddy) inside the participant HTTPS server. Reserve these five locations for the volunteer service, deny non-POST methods, and block public `/internal` and `/internal/*` with 404. Keep the trusted verifier on a separate origin. Validate Nginx or Caddy and reload. Check that anonymous enrollment returns 401 and public access to the internal API returns 404. Deploy the participant client after these checks. Roll back the installer first, then restore the previous proxy configuration and stop the draft unit.
+The retired `pm-draft-server` and `pm-legacy-verifier-bridge` binaries have been removed. Dedicated heavy lanes (`AXIOMS`, `L2`, `BUILD_L1`, `BUILD_L2`, `CERTIFICATE`) continue running separate single-listener `pm-verifier-server` instances without `PM_VERIFY_HOST_URL`.
 
-The loopback API on port 8792 accepts a server-only Bearer credential. POST to `/internal/drafts` with a JSON object containing the Lean source string `source` and an array of declaration strings `signatures`. Poll `GET /internal/drafts/{request_id}`. Only send public, shareable drafts. Do not use personal or confidential work. Participants can read the draft source and can report arbitrary outcomes. The adapter never signs a result. All results are untrusted, even if the compiler reports success.
+## Dual-listener L1 pool configuration
 
-The queue is transient. Pending drafts and results expire after 30 minutes. Assignments expire after 120 seconds without renewal. A lost assignment can be retried up to three attempts. Clients must resubmit after a service restart. The original trusted queue, receipt key, and formal submission path are independent.
+Build with `cargo build --locked --release -p pm-verifier-server --bin pm-verifier-server` and install under `/opt/proofmesh-verifier/`. Configure `/etc/proofmesh/pm-verifier-server.env`:
 
-The worker presents its own draft-only PAT to the same HTTPS origin. The adapter checks Host identity on each request and binds leases to the credential. The enrollment probe checks that the client can run Lean. It is not an attestation of the volunteer. Revoke the PAT to disconnect a participant.
+```dotenv
+PM_VERIFY_BIND=127.0.0.1:8791
+PM_VERIFY_WORKER_BIND=127.0.0.1:8792
+PM_VERIFY_STATE=/var/lib/pm-verifier/lean4-l1
+PM_VERIFY_CAPABILITY=lean4:l1
+PM_VERIFY_ENVIRONMENT=lean436
+PM_VERIFY_SUBMIT_TOKEN=<32+ random ASCII>
+PM_VERIFY_RECEIPT_KEY=<32+ random ASCII>
+PM_VERIFY_RECEIPT_KEY_ID=key-2026-12
+PM_VERIFY_HOST_URL=http://127.0.0.1:8788
+PM_VERIFY_HOST_CALLBACK_TOKEN=<32+ random ASCII>
+PM_VERIFY_ALLOW_SELF_VERIFY=0
+PM_VERIFY_CANARY_INTERVAL=10
+PM_VERIFY_ENABLE_DRAFT_COMPAT=1
+# Optional static core operator worker:
+# PM_VERIFY_WORKER_TOKEN=<32+ random ASCII>
+# PM_VERIFY_WORKER_ID=trusted-core-1
+```
+
+## Reverse proxy boundary
+
+Expose **only** the Worker listener (`127.0.0.1:8792`) behind TLS on `POST /v1/claim`, `POST /v1/payload`, `POST /v1/renew`, `POST /v1/complete` (plus transitional `POST /v1/draft/enroll` and `POST /v1/draft/plan` while older containers upgrade). Never proxy `127.0.0.1:8791` or `/internal/*`.
+
+## Security invariants
+
+- Internal routes (`/v1/enqueue`, `/v1/enqueue-lean`, `/v1/status`, `/v1/stats`, `/v1/workers/unquarantine`) exist only on `PM_VERIFY_BIND` (`:8791`).
+- `lean4:l1-draft` jobs live strictly in memory (30 min TTL) and are never written to `queue.json` or signed.
+- Trusted L1 dispatch, lease renewal, and HMAC signing always re-verify the caller's PAT synchronously against `GET /api/health` and enforce `QuarantineStore` (`state_dir/quarantined.json`).
+- Any worker reporting `passed` on a provably-failing negative canary is quarantined immediately in memory and on disk (`0ms` local block) and reported to `pm-host` (`POST /internal/verifiers/quarantine`).

@@ -1,13 +1,26 @@
-//! Authenticated v1 HTTP queue endpoints, unauthenticated `/healthz`, and safe error mapping.
+//! Unified authenticated v1 HTTP verification service.
+//!
+//! Supports two deployment topologies from the same binary:
+//! 1. **Dual-listener unified L1 pool** (`PM_VERIFY_BIND` internal loopback for
+//!    Host submit/status/stats/unquarantine; `PM_VERIFY_WORKER_BIND` worker-only
+//!    listener behind Caddy TLS for static + PAT workers).
+//! 2. **Single-listener dedicated lane** (existing `AXIOMS`/`L2`/`BUILD_*`/
+//!    `CERTIFICATE`/Runner queues when `PM_VERIFY_WORKER_BIND` is unset).
+
 use crate::{
+    auth::{Authenticator, WorkerIdentity},
+    compat_draft,
+    draft_queue::{DraftCompleteOutcome, DraftQueue},
     payload::{LeanPayload, PayloadStore, MAX_LEAN_PAYLOAD_BYTES},
+    quarantine::{spawn_host_quarantine_notify, QuarantineRecord, QuarantineStore},
+    registry::{CompatTarget, SyntheticKind, WorkerRegistry},
     signing::ReceiptSigner,
 };
 use axum::{
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, Request as HttpRequest, State},
     http::{
-        header::{self, HeaderName, HeaderValue},
-        StatusCode as Code,
+        header::{HeaderName, HeaderValue},
+        HeaderMap, StatusCode as Code,
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -15,40 +28,65 @@ use axum::{
     Json, Router,
 };
 use pm_verifier_contract::{
-    protocol::{is_valid_identifier, is_valid_lease_id, Receipt, Request as Job},
+    lean::LeanLane,
+    protocol::{is_valid_identifier, is_valid_lease_id, Outcome, Receipt, Request as Job},
     queue::{CompleteResult, JobState, QueueError, QueueState, QueueStore, TrustPolicy},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use subtle::ConstantTimeEq;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 pub const MAX_BODY_BYTES: usize = 65_536;
 pub const SIGNATURE_KID_HEADER: &str = "x-pm-signature-kid";
-pub const WORKER_ONLINE_WINDOW_SECS: u64 = 120;
+pub const MAX_LONG_POLL_SECS: u64 = 25;
+pub const DEFAULT_MAX_RETAINED_JOBS: usize = 3_072;
+pub const DEFAULT_RETENTION_SECS: u64 = 86_400;
+const FRESH_AUTH_BEFORE_DISPATCH_MAX_AGE: Duration = Duration::from_secs(2);
 
 pub struct Config {
     pub queue: QueueStore,
     pub payloads: PayloadStore,
     pub signer: ReceiptSigner,
-    pub host: [u8; 32],
-    pub worker: [u8; 32],
-    pub worker_id: String,
+    pub auth: Authenticator,
     pub cap: String,
     pub environment: String,
     pub lease_ttl_secs: u64,
+    pub allow_self_verify: bool,
+    pub canary_interval: u64,
+    pub retention_secs: u64,
+    pub max_retained_jobs: usize,
+    pub enable_draft_compat: bool,
+    pub host_callback_token: Option<String>,
     pub slots: Arc<Semaphore>,
-    pub worker_last_seen: AtomicU64,
-    pub jobs_completed: AtomicU64,
-    pub jobs_failed: AtomicU64,
+    pub draft_queue: Mutex<DraftQueue>,
+    pub registry: Mutex<WorkerRegistry>,
+    pub quarantine: QuarantineStore,
+    pub notify_trusted: Notify,
+    pub notify_draft: Notify,
+    pub shutdown: Arc<Notify>,
+    pub shutting_down: AtomicBool,
+}
+
+impl Config {
+    pub fn is_l1_pool(&self) -> bool {
+        LeanLane::from_scope(&self.cap, &self.environment) == Some(LeanLane::L1)
+    }
+
+    pub fn is_specialized_lane(&self) -> bool {
+        LeanLane::from_scope(&self.cap, &self.environment).is_some_and(|lane| !lane.is_l1_family())
+    }
+
+    pub fn supports_draft_queue(&self) -> bool {
+        self.is_l1_pool()
+    }
 }
 
 pub type App = Arc<Config>;
@@ -110,40 +148,73 @@ fn internal_error_category(err: &QueueError) -> &'static str {
     }
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
 }
 
-async fn healthz() -> Json<Value> {
-    Json(json!({ "ok": true }))
+fn verify_host(cfg: &Config, headers: &HeaderMap) -> Result<(), ApiError> {
+    cfg.auth
+        .verify_host(headers)
+        .map_err(|status| ApiError::new(status, "unauthorized"))
 }
 
-async fn auth(State(cfg): State<App>, req: Request, next: Next) -> Response {
-    let (expected, is_worker) = match req.uri().path() {
-        "/v1/enqueue" | "/v1/enqueue-lean" | "/v1/status" | "/v1/stats" => (cfg.host, false),
-        "/v1/claim" | "/v1/renew" | "/v1/complete" | "/v1/payload" => (cfg.worker, true),
-        _ => return Code::NOT_FOUND.into_response(),
-    };
-    let mut headers = req.headers().get_all(header::AUTHORIZATION).iter();
-    let Some(token) = headers
-        .next()
-        .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "))
-    else {
-        return Code::UNAUTHORIZED.into_response();
-    };
-    if headers.next().is_some() || !bool::from(Sha256::digest(token).as_slice().ct_eq(&expected)) {
-        return Code::UNAUTHORIZED.into_response();
+fn check_specialized_scope_headers(
+    cfg: &Config,
+    headers: &HeaderMap,
+    identity: &WorkerIdentity,
+) -> Result<(), ApiError> {
+    let specialized = cfg.is_specialized_lane();
+    let scoped = ["x-pm-capability", "x-pm-environment", "x-pm-worker-id"]
+        .iter()
+        .any(|name| headers.contains_key(*name));
+    if !specialized && !scoped {
+        return Ok(());
     }
-    if is_worker {
-        cfg.worker_last_seen.store(now(), Ordering::Relaxed);
+    for (header, expected) in [
+        ("x-pm-capability", cfg.cap.as_str()),
+        ("x-pm-environment", cfg.environment.as_str()),
+        ("x-pm-worker-id", identity.worker_id.as_str()),
+    ] {
+        let mut values = headers.get_all(header).iter();
+        if values.next().map(HeaderValue::as_bytes) != Some(expected.as_bytes())
+            || values.next().is_some()
+        {
+            return Err(ApiError::new(
+                Code::UNPROCESSABLE_ENTITY,
+                "worker_scope_mismatch",
+            ));
+        }
     }
-    next.run(req).await
+    Ok(())
 }
 
-async fn run_blocking<T, F>(cfg: App, f: F) -> Result<T, ApiError>
+fn parse_wait_secs(headers: &HeaderMap) -> u64 {
+    headers
+        .get("x-pm-wait-secs")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(MAX_LONG_POLL_SECS)
+}
+
+fn worker_supports_allow_sorry(headers: &HeaderMap, identity: &WorkerIdentity) -> bool {
+    if identity.is_static {
+        return true;
+    }
+    for val in headers.get_all("x-pm-capabilities").iter() {
+        if let Ok(s) = val.to_str() {
+            if s.split(',').any(|c| c.trim() == "allow-sorry") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub async fn run_blocking<T, F>(cfg: App, f: F) -> Result<T, ApiError>
 where
     T: Send + 'static,
     F: FnOnce(&Config) -> Result<T, QueueError> + Send + 'static,
@@ -171,37 +242,113 @@ where
     })
 }
 
-async fn enqueue(State(cfg): State<App>, Json(job): Json<Job>) -> Result<Json<Value>, ApiError> {
+pub async fn prune_settled_queue_entries(cfg: &App) {
+    let c = cfg.clone();
+    let _ = run_blocking(c, move |cfg| {
+        let t = now();
+        let pruned = cfg.queue.transact_maybe(|q| {
+            let removed = q.prune_completed(t, cfg.retention_secs, cfg.max_retained_jobs);
+            let changed = !removed.is_empty();
+            Ok((removed, changed))
+        })?;
+        if !pruned.is_empty() {
+            let mut reg = cfg.registry.lock().unwrap();
+            for rid in &pruned {
+                cfg.signer.remove(rid);
+                cfg.payloads.remove(rid);
+                reg.remove_submitter(rid);
+            }
+        }
+        Ok(())
+    })
+    .await;
+}
+
+async fn healthz() -> Json<Value> {
+    Json(json!({ "ok": true }))
+}
+
+async fn enqueue(
+    State(cfg): State<App>,
+    headers: HeaderMap,
+    Json(job): Json<Job>,
+) -> Result<Json<Value>, ApiError> {
+    verify_host(&cfg, &headers)?;
     if job.validate().is_err() {
         return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
     }
     if job.capability != cfg.cap || job.environment_id != cfg.environment {
         return Err(ApiError::new(Code::UNPROCESSABLE_ENTITY, "scope_mismatch"));
     }
-    run_blocking(cfg, move |c| {
-        c.queue.transact(|q| {
-            serde_json::to_value(q.enqueue(job)?)
-                .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))
-        })
+    if cfg.is_specialized_lane() {
+        return Err(ApiError::new(
+            Code::UNPROCESSABLE_ENTITY,
+            "lean_payload_required",
+        ));
+    }
+    let out = run_blocking(cfg.clone(), move |c| {
+        let t = now();
+        let (val, pruned) = c.queue.transact(|q| {
+            let pruned = if q.jobs.len() >= c.max_retained_jobs {
+                q.prune_completed(t, c.retention_secs, c.max_retained_jobs)
+            } else {
+                Vec::new()
+            };
+            let val = serde_json::to_value(q.enqueue(job)?)
+                .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))?;
+            Ok((val, pruned))
+        })?;
+        for rid in pruned {
+            c.signer.remove(&rid);
+            c.payloads.remove(&rid);
+        }
+        Ok(val)
     })
-    .await
-    .map(Json)
+    .await?;
+    cfg.notify_trusted.notify_one();
+    Ok(Json(out))
 }
 
 async fn enqueue_lean(
     State(cfg): State<App>,
+    headers: HeaderMap,
     Json(payload): Json<LeanPayload>,
 ) -> Result<Json<Value>, ApiError> {
+    verify_host(&cfg, &headers)?;
     if payload.validate().is_err() {
         return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
     }
-    if payload.request.capability != cfg.cap || payload.request.environment_id != cfg.environment {
+    if payload.request.environment_id != cfg.environment {
         return Err(ApiError::new(Code::UNPROCESSABLE_ENTITY, "scope_mismatch"));
     }
-    run_blocking(cfg, move |c| {
-        c.queue.transact(|q| {
+    let is_draft = payload.request.capability == "lean4:l1-draft";
+    if is_draft {
+        if !cfg.supports_draft_queue() {
+            return Err(ApiError::new(Code::UNPROCESSABLE_ENTITY, "scope_mismatch"));
+        }
+        let request_id = payload.request.request_id.clone();
+        let status = cfg.draft_queue.lock().unwrap().enqueue(payload, now())?;
+        cfg.notify_draft.notify_one();
+        return Ok(Json(json!({
+            "status": status,
+            "request_id": request_id,
+        })));
+    }
+    if payload.request.capability != cfg.cap {
+        return Err(ApiError::new(Code::UNPROCESSABLE_ENTITY, "scope_mismatch"));
+    }
+    let submitter = payload.submitter_member_id.clone();
+    let request_id_for_map = payload.request.request_id.clone();
+    let out = run_blocking(cfg.clone(), move |c| {
+        let t = now();
+        let (val, pruned) = c.queue.transact(|q| {
+            let pruned = if q.jobs.len() >= c.max_retained_jobs {
+                q.prune_completed(t, c.retention_secs, c.max_retained_jobs)
+            } else {
+                Vec::new()
+            };
             let request_id = payload.request.request_id.clone();
-            match q.status(&request_id) {
+            let val = match q.status(&request_id) {
                 Ok(existing) => {
                     if existing.request != payload.request {
                         return Err(QueueError::RequestConflict(request_id));
@@ -214,53 +361,38 @@ async fn enqueue_lean(
                         c.payloads.store(&payload)?;
                     }
                     serde_json::to_value(q.enqueue(payload.request)?)
-                        .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))
+                        .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))?
                 }
                 Err(QueueError::UnknownJob(_)) => {
                     c.payloads.store(&payload)?;
                     match q.enqueue(payload.request) {
-                        Ok(result) => serde_json::to_value(result)
-                            .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}"))),
+                        Ok(result) => serde_json::to_value(result).map_err(|e| {
+                            QueueError::Io(format!("serialize enqueue result: {e}"))
+                        })?,
                         Err(err) => {
                             c.payloads.remove(&request_id);
-                            Err(err)
+                            return Err(err);
                         }
                     }
                 }
-                Err(err) => Err(err),
+                Err(err) => return Err(err),
+            };
+            Ok((val, pruned))
+        })?;
+        {
+            let mut reg = c.registry.lock().unwrap();
+            reg.record_submitter(&request_id_for_map, submitter.as_deref());
+            for rid in &pruned {
+                c.signer.remove(rid);
+                c.payloads.remove(rid);
+                reg.remove_submitter(rid);
             }
-        })
+        }
+        Ok(val)
     })
-    .await
-    .map(Json)
-}
-
-async fn fetch_payload(
-    State(cfg): State<App>,
-    Json(r): Json<Renew>,
-) -> Result<Json<LeanPayload>, ApiError> {
-    if !is_valid_identifier(&r.request_id) || !is_valid_lease_id(&r.lease_id) {
-        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
-    }
-    run_blocking(cfg, move |c| {
-        c.queue.read(|q| {
-            let view = q.status(&r.request_id)?;
-            let valid_lease = view.state == JobState::Leased
-                && view.active_lease.as_ref().is_some_and(|lease| {
-                    lease.lease_id == r.lease_id
-                        && lease.worker_id == c.worker_id
-                        && lease.expires_at > now()
-                });
-            if !valid_lease {
-                return Err(QueueError::StaleLease(r.request_id));
-            }
-            c.payloads
-                .load(&view.request)?
-                .ok_or(QueueError::UnknownJob(r.request_id))
-        })
-    })
-    .await
-    .map(Json)
+    .await?;
+    cfg.notify_trusted.notify_one();
+    Ok(Json(out))
 }
 
 #[derive(Deserialize)]
@@ -269,12 +401,21 @@ struct Id {
     request_id: String,
 }
 
-async fn status(State(cfg): State<App>, Json(id): Json<Id>) -> Result<Response, ApiError> {
-    let (body, kid) = run_blocking(cfg, move |c| {
+async fn status(
+    State(cfg): State<App>,
+    headers: HeaderMap,
+    Json(id): Json<Id>,
+) -> Result<Response, ApiError> {
+    verify_host(&cfg, &headers)?;
+    if !is_valid_identifier(&id.request_id) {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
+    }
+    let req_id = id.request_id.clone();
+    let trusted_res = run_blocking(cfg.clone(), move |c| {
         c.queue.read(|q| {
-            let view = q.status(&id.request_id)?;
+            let view = q.status(&req_id)?;
             let signed = match view.receipt.as_ref() {
-                Some(receipt) => match c.signer.load(&id.request_id, receipt)? {
+                Some(receipt) => match c.signer.load(&req_id, receipt)? {
                     Some(existing) => Some(existing),
                     None => Some(c.signer.sign(receipt)?),
                 },
@@ -290,33 +431,266 @@ async fn status(State(cfg): State<App>, Json(id): Json<Id>) -> Result<Response, 
             Ok((body, kid))
         })
     })
-    .await?;
-    let mut response = Json(body).into_response();
-    if let Some(value) = kid.as_deref().and_then(|k| HeaderValue::from_str(k).ok()) {
-        response
-            .headers_mut()
-            .insert(HeaderName::from_static(SIGNATURE_KID_HEADER), value);
+    .await;
+
+    match trusted_res {
+        Ok((body, kid)) => {
+            let mut response = Json(body).into_response();
+            if let Some(value) = kid.as_deref().and_then(|k| HeaderValue::from_str(k).ok()) {
+                response
+                    .headers_mut()
+                    .insert(HeaderName::from_static(SIGNATURE_KID_HEADER), value);
+            }
+            Ok(response)
+        }
+        Err(ApiError {
+            status: Code::NOT_FOUND,
+            ..
+        }) if cfg.supports_draft_queue() => {
+            if let Some(body) = cfg
+                .draft_queue
+                .lock()
+                .unwrap()
+                .status(&id.request_id, now())
+            {
+                Ok(Json(body).into_response())
+            } else {
+                Err(ApiError::new(Code::NOT_FOUND, "not_found"))
+            }
+        }
+        Err(err) => Err(err),
     }
-    Ok(response)
 }
 
-async fn claim(State(cfg): State<App>) -> Result<Json<Value>, ApiError> {
-    run_blocking(cfg, move |c| {
-        let t = now();
-        c.queue.transact_maybe(|q: &mut QueueState| {
-            let caps = std::slice::from_ref(&c.cap);
-            if !q.claim_has_work(caps, t) {
-                return Ok((Value::Null, false));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimedKind {
+    Synthetic,
+    Trusted,
+    Draft,
+}
+
+pub struct ClaimedDispatch {
+    pub kind: ClaimedKind,
+    pub request: Job,
+    pub lease: pm_verifier_contract::protocol::ExecutionLease,
+    pub payload: LeanPayload,
+}
+
+/// Core single-shot scheduler shared between native `POST /v1/claim` and
+/// transitional `POST /v1/draft/plan`.
+pub async fn claim_once_for_worker(
+    cfg: &App,
+    identity: &WorkerIdentity,
+    headers: &HeaderMap,
+    supports_allow_sorry: bool,
+) -> Result<Option<ClaimedDispatch>, ApiError> {
+    if cfg.quarantine.is_quarantined(&identity.worker_id) {
+        return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
+    }
+    let t = now();
+
+    // 1. Reap, touch, check cooldown, and issue synthetic Probe or Canary first.
+    let (cooling, synthetic_job, trusted_eligible) = {
+        let mut reg = cfg.registry.lock().unwrap();
+        reg.reap(t);
+        let Some(w) = reg.touch(identity, t) else {
+            return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_workers"));
+        };
+        if w.is_cooling(t) {
+            (true, None, false)
+        } else if let Some(existing) = w.synthetic.clone() {
+            // Do not stack a second synthetic job while one is leased.
+            (false, Some(existing), false)
+        } else if reg.needs_probe(identity) {
+            let job = reg.start_probe(identity, &cfg.cap, &cfg.environment, t, cfg.lease_ttl_secs);
+            (false, Some(job), false)
+        } else if reg.needs_canary(identity, cfg.canary_interval) {
+            let job = reg.start_canary(identity, &cfg.cap, &cfg.environment, t, cfg.lease_ttl_secs);
+            (false, Some(job), false)
+        } else {
+            let w = reg.workers.get(&identity.worker_id).unwrap();
+            let ok = identity.trusted
+                && (identity.is_static
+                    || (w.ready
+                        && w.trusted_ready
+                        && (cfg.canary_interval == 0 || w.canary_verified)));
+            (false, None, ok)
+        }
+    };
+    if cooling {
+        return Ok(None);
+    }
+    if let Some(synth) = synthetic_job {
+        return Ok(Some(ClaimedDispatch {
+            kind: ClaimedKind::Synthetic,
+            request: synth.request,
+            lease: synth.lease,
+            payload: synth.payload,
+        }));
+    }
+
+    // 2. Trusted L1 queue (with fresh PAT verification + anti-self-verification).
+    if trusted_eligible {
+        let fresh_id = if identity.is_static {
+            identity.clone()
+        } else {
+            cfg.auth
+                .authenticate_worker_with_max_age(headers, FRESH_AUTH_BEFORE_DISPATCH_MAX_AGE)
+                .await
+                .map_err(|status| ApiError::new(status, "unauthorized"))?
+        };
+        if !fresh_id.trusted {
+            let mut reg = cfg.registry.lock().unwrap();
+            reg.touch(&fresh_id, t);
+        } else if !cfg.quarantine.is_quarantined(&fresh_id.worker_id) {
+            let wid = fresh_id.worker_id.clone();
+            let member = fresh_id.member_id.clone();
+            let is_static = fresh_id.is_static;
+            let claimed = run_blocking(cfg.clone(), move |c| {
+                let submitters_snapshot = if !is_static && !c.allow_self_verify {
+                    Some(c.registry.lock().unwrap().submitters.clone())
+                } else {
+                    None
+                };
+                let allow_job = |job: &pm_verifier_contract::queue::JobRecord| -> bool {
+                    let Some(ref map) = submitters_snapshot else {
+                        return true;
+                    };
+                    let Some(ref worker_member) = member else {
+                        return true;
+                    };
+                    map.get(&job.request.request_id)
+                        .is_none_or(|sub| !sub.eq_ignore_ascii_case(worker_member))
+                };
+                c.queue.transact_maybe(|q: &mut QueueState| {
+                    let caps = std::slice::from_ref(&c.cap);
+                    if !q.claim_has_work_filtered(caps, t, allow_job) {
+                        return Ok((None, false));
+                    }
+                    let Some(lease) =
+                        q.claim_filtered(&wid, caps, t, c.lease_ttl_secs, allow_job)?
+                    else {
+                        return Ok((None, true));
+                    };
+                    let job = q.status(&lease.request_id)?.request;
+                    if job.capability != c.cap || job.environment_id != c.environment {
+                        return Err(QueueError::BindingMismatch(lease.request_id));
+                    }
+                    let payload = c.payloads.load(&job)?;
+                    Ok((Some((job, lease, payload)), true))
+                })
+            })
+            .await?;
+
+            if let Some((request, lease, payload_opt)) = claimed {
+                let payload = match payload_opt {
+                    Some(p) => p.for_worker(),
+                    None => LeanPayload {
+                        request: request.clone(),
+                        source: String::new(),
+                        signatures: Vec::new(),
+                        allowed_imports: Default::default(),
+                        target_module: None,
+                        allow_sorry: false,
+                        submitter_member_id: None,
+                    },
+                };
+                return Ok(Some(ClaimedDispatch {
+                    kind: ClaimedKind::Trusted,
+                    request,
+                    lease,
+                    payload,
+                }));
             }
-            let Some(lease) = q.claim(&c.worker_id, caps, t, c.lease_ttl_secs)? else {
-                return Ok((Value::Null, true));
-            };
-            let job = q.status(&lease.request_id)?.request;
-            Ok((json!({ "request": job, "lease": lease }), true))
-        })
-    })
-    .await
-    .map(Json)
+        }
+    }
+
+    // 3. Draft L1 memory queue (for draft_verifier and idle trusted workers).
+    if cfg.supports_draft_queue() {
+        let mut dq = cfg.draft_queue.lock().unwrap();
+        if let Some((request, lease, payload)) = dq.claim(
+            &identity.worker_id,
+            supports_allow_sorry,
+            t,
+            cfg.lease_ttl_secs,
+        ) {
+            return Ok(Some(ClaimedDispatch {
+                kind: ClaimedKind::Draft,
+                request,
+                lease,
+                payload,
+            }));
+        }
+    }
+
+    Ok(None)
+}
+
+async fn claim(State(cfg): State<App>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let identity = cfg
+        .auth
+        .authenticate_worker(&headers, false)
+        .await
+        .map_err(|status| ApiError::new(status, "unauthorized"))?;
+    if cfg.quarantine.is_quarantined(&identity.worker_id) {
+        return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
+    }
+    check_specialized_scope_headers(&cfg, &headers, &identity)?;
+
+    // Fast path for transitional `/v1/draft/plan` containers calling `/v1/claim`.
+    {
+        let mut reg = cfg.registry.lock().unwrap();
+        if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+            if let Some(binding) = w.compat.as_mut() {
+                if binding.claimed {
+                    return Err(ApiError::new(Code::CONFLICT, "already_claimed"));
+                }
+                binding.claimed = true;
+                w.last_seen = now();
+                return Ok(Json(json!({
+                    "request": binding.wire_request(),
+                    "lease": binding.wire_lease(),
+                })));
+            }
+        }
+    }
+
+    let wait_secs = parse_wait_secs(&headers);
+    let supports_allow_sorry = worker_supports_allow_sorry(&headers, &identity);
+    let deadline = Instant::now() + Duration::from_secs(wait_secs);
+
+    loop {
+        if cfg.shutting_down.load(Ordering::Acquire) {
+            return Ok(Json(Value::Null));
+        }
+        if let Some(dispatch) =
+            claim_once_for_worker(&cfg, &identity, &headers, supports_allow_sorry).await?
+        {
+            return Ok(Json(json!({
+                "request": dispatch.request,
+                "lease": dispatch.lease,
+            })));
+        }
+        let now_inst = Instant::now();
+        if now_inst >= deadline || cfg.shutting_down.load(Ordering::Acquire) {
+            return Ok(Json(Value::Null));
+        }
+        let remaining = deadline - now_inst;
+        let trusted_notified = cfg.notify_trusted.notified();
+        let draft_notified = cfg.notify_draft.notified();
+        let shutdown_notified = cfg.shutdown.notified();
+        tokio::select! {
+            biased;
+            _ = shutdown_notified => {
+                return Ok(Json(Value::Null));
+            }
+            _ = tokio::time::sleep(remaining) => {
+                return Ok(Json(Value::Null));
+            }
+            _ = trusted_notified, if identity.trusted => {}
+            _ = draft_notified, if cfg.supports_draft_queue() => {}
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -326,32 +700,396 @@ struct Renew {
     lease_id: String,
 }
 
-async fn renew(State(cfg): State<App>, Json(r): Json<Renew>) -> Result<Json<Value>, ApiError> {
-    run_blocking(cfg, move |c| {
-        c.queue.transact(|q| {
-            let ttl = c.lease_ttl_secs;
-            let lease = q.renew(&r.request_id, &r.lease_id, &c.worker_id, now(), ttl)?;
-            serde_json::to_value(lease)
-                .map_err(|e| QueueError::Io(format!("serialize renew result: {e}")))
+async fn fetch_payload(
+    State(cfg): State<App>,
+    headers: HeaderMap,
+    Json(r): Json<Renew>,
+) -> Result<Json<LeanPayload>, ApiError> {
+    let identity = cfg
+        .auth
+        .authenticate_worker(&headers, false)
+        .await
+        .map_err(|status| ApiError::new(status, "unauthorized"))?;
+    if cfg.quarantine.is_quarantined(&identity.worker_id) {
+        return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
+    }
+    if !is_valid_identifier(&r.request_id) || !is_valid_lease_id(&r.lease_id) {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
+    }
+    let t = now();
+
+    // 1. Check active synthetic (probe or canary) job for this worker.
+    {
+        let mut reg = cfg.registry.lock().unwrap();
+        if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+            w.last_seen = t;
+            if let Some(synth) = &w.synthetic {
+                if synth.request.request_id == r.request_id {
+                    if synth.lease.lease_id == r.lease_id && synth.lease.expires_at > t {
+                        return Ok(Json(synth.payload.for_worker()));
+                    }
+                    return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
+                }
+            }
+        }
+    }
+
+    // 2. Check active in-memory draft job.
+    if cfg.supports_draft_queue() {
+        let dq = cfg.draft_queue.lock().unwrap();
+        if dq.contains_active(&r.request_id) {
+            return dq
+                .fetch_payload(&r.request_id, &r.lease_id, &identity.worker_id, t)
+                .map(Json)
+                .ok_or_else(|| ApiError::new(Code::CONFLICT, "stale_lease"));
+        }
+    }
+
+    // 3. Durable trusted L1 / specialized lane payload.
+    let wid = identity.worker_id.clone();
+    let payload = run_blocking(cfg, move |c| {
+        c.queue.read(|q| {
+            let view = q.status(&r.request_id)?;
+            let valid_lease = view.state == JobState::Leased
+                && view.active_lease.as_ref().is_some_and(|lease| {
+                    lease.lease_id == r.lease_id
+                        && lease.worker_id == wid
+                        && lease.expires_at > now()
+                });
+            if !valid_lease {
+                return Err(QueueError::StaleLease(r.request_id));
+            }
+            c.payloads
+                .load(&view.request)?
+                .map(|p| p.for_worker())
+                .ok_or(QueueError::UnknownJob(r.request_id))
         })
     })
-    .await
-    .map(Json)
+    .await?;
+    Ok(Json(payload))
 }
 
-async fn complete(State(cfg): State<App>, Json(r): Json<Receipt>) -> Result<Json<Value>, ApiError> {
+fn clear_compat_binding(cfg: &Config, worker_id: &str, request_id: &str) {
+    let mut reg = cfg.registry.lock().unwrap();
+    if let Some(w) = reg.workers.get_mut(worker_id) {
+        if w.compat
+            .as_ref()
+            .is_some_and(|b| b.request.request_id == request_id)
+        {
+            w.compat = None;
+        }
+    }
+}
+
+async fn renew(
+    State(cfg): State<App>,
+    headers: HeaderMap,
+    Json(r): Json<Renew>,
+) -> Result<Json<Value>, ApiError> {
+    let identity = cfg
+        .auth
+        .authenticate_worker(&headers, false)
+        .await
+        .map_err(|status| ApiError::new(status, "unauthorized"))?;
+    if cfg.quarantine.is_quarantined(&identity.worker_id) {
+        return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
+    }
+    if !is_valid_identifier(&r.request_id) || !is_valid_lease_id(&r.lease_id) {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
+    }
+    let t = now();
+
+    let compat_wire_id = {
+        let reg = cfg.registry.lock().unwrap();
+        reg.workers
+            .get(&identity.worker_id)
+            .and_then(|w| w.compat.as_ref())
+            .filter(|b| b.claimed && b.request.request_id == r.request_id)
+            .map(|b| b.wire_worker_id.clone())
+    };
+
+    // 1. Synthetic probe / canary renewal.
+    {
+        let mut reg = cfg.registry.lock().unwrap();
+        if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+            w.last_seen = t;
+            if let Some(synth) = w.synthetic.as_mut() {
+                if synth.request.request_id == r.request_id {
+                    if synth.lease.lease_id != r.lease_id || synth.lease.expires_at <= t {
+                        return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
+                    }
+                    synth.lease.expires_at = t.saturating_add(cfg.lease_ttl_secs);
+                    let mut lease = synth.lease.clone();
+                    if let Some(binding) = w.compat.as_mut() {
+                        binding.lease = lease.clone();
+                    }
+                    if let Some(wire) = compat_wire_id {
+                        lease.worker_id = wire;
+                    }
+                    return Ok(Json(serde_json::to_value(lease).unwrap()));
+                }
+            }
+        }
+    }
+
+    // 2. Draft queue renewal.
+    if cfg.supports_draft_queue()
+        && cfg
+            .draft_queue
+            .lock()
+            .unwrap()
+            .contains_active(&r.request_id)
+    {
+        let mut lease = cfg.draft_queue.lock().unwrap().renew(
+            &r.request_id,
+            &r.lease_id,
+            &identity.worker_id,
+            t,
+            cfg.lease_ttl_secs,
+        )?;
+        if let Some(binding) = cfg
+            .registry
+            .lock()
+            .unwrap()
+            .workers
+            .get_mut(&identity.worker_id)
+            .and_then(|w| w.compat.as_mut())
+        {
+            binding.lease = lease.clone();
+        }
+        if let Some(wire) = compat_wire_id {
+            lease.worker_id = wire;
+        }
+        return Ok(Json(serde_json::to_value(lease).unwrap()));
+    }
+
+    // 3. Trusted queue renewal: force fresh PAT role verification so live demotion
+    //    or revocation terminates in-flight Lean execution immediately.
+    let fresh_id = if identity.is_static {
+        identity
+    } else {
+        cfg.auth
+            .authenticate_worker(&headers, true)
+            .await
+            .map_err(|status| ApiError::new(status, "unauthorized"))?
+    };
+    if !fresh_id.trusted || cfg.quarantine.is_quarantined(&fresh_id.worker_id) {
+        clear_compat_binding(&cfg, &fresh_id.worker_id, &r.request_id);
+        return Err(ApiError::new(Code::FORBIDDEN, "untrusted_verdict"));
+    }
+    let wid = fresh_id.worker_id.clone();
+    let req_id_for_err = r.request_id.clone();
+    let mut lease = match run_blocking(cfg.clone(), move |c| {
+        c.queue
+            .transact(|q| q.renew(&r.request_id, &r.lease_id, &wid, now(), c.lease_ttl_secs))
+    })
+    .await
+    {
+        Ok(lease) => lease,
+        Err(err) => {
+            if err.status == Code::CONFLICT {
+                clear_compat_binding(&cfg, &fresh_id.worker_id, &req_id_for_err);
+            }
+            return Err(err);
+        }
+    };
+    if let Some(binding) = cfg
+        .registry
+        .lock()
+        .unwrap()
+        .workers
+        .get_mut(&fresh_id.worker_id)
+        .and_then(|w| w.compat.as_mut())
+    {
+        binding.lease = lease.clone();
+    }
+    if let Some(wire) = compat_wire_id {
+        lease.worker_id = wire;
+    }
+    Ok(Json(serde_json::to_value(lease).unwrap()))
+}
+
+async fn complete(
+    State(cfg): State<App>,
+    headers: HeaderMap,
+    Json(mut r): Json<Receipt>,
+) -> Result<Json<Value>, ApiError> {
+    let identity = cfg
+        .auth
+        .authenticate_worker(&headers, false)
+        .await
+        .map_err(|status| ApiError::new(status, "unauthorized"))?;
+    if cfg.quarantine.is_quarantined(&identity.worker_id) {
+        return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
+    }
     if r.validate().is_err() {
         return Err(ApiError::new(Code::BAD_REQUEST, "invalid_receipt"));
     }
-    if r.worker_id != cfg.worker_id
-        || r.capability != cfg.cap
-        || r.environment_id != cfg.environment
+
+    let t = now();
+    let mut was_compat = false;
+    let mut compat_client_sets_memory = false;
+
+    // Translate transitional `/v1/draft/plan` wire worker_id / capability back
+    // to canonical worker_id and real capability before any validation/signing.
     {
+        let reg = cfg.registry.lock().unwrap();
+        if let Some(binding) = reg
+            .workers
+            .get(&identity.worker_id)
+            .and_then(|w| w.compat.as_ref())
+        {
+            if binding.request.request_id == r.request_id {
+                if !binding.claimed
+                    || r.worker_id != binding.wire_worker_id
+                    || r.capability != binding.wire_capability
+                {
+                    return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
+                }
+                r.worker_id = identity.worker_id.clone();
+                r.capability = binding.real_capability.clone();
+                was_compat = true;
+                compat_client_sets_memory = binding.client_sets_memory_mb;
+            }
+        }
+    }
+
+    if r.worker_id != identity.worker_id || r.environment_id != cfg.environment {
         return Err(ApiError::new(Code::FORBIDDEN, "scope_mismatch"));
     }
-    run_blocking(cfg, move |c| {
+
+    // 1. Check synthetic (Probe or Canary) completion first.
+    let matched_synthetic = {
+        let mut reg = cfg.registry.lock().unwrap();
+        let w = reg.workers.get_mut(&identity.worker_id).filter(|w| {
+            w.synthetic
+                .as_ref()
+                .is_some_and(|s| s.request.request_id == r.request_id)
+        });
+        if let Some(w) = w {
+            let synth = w.synthetic.as_ref().unwrap();
+            let valid = synth.lease.lease_id == r.lease_id
+                && synth.lease.worker_id == r.worker_id
+                && synth.lease.epoch == r.epoch
+                && synth.lease.attempt == r.attempt
+                && synth.lease.expires_at > t
+                && r.matches_request(&synth.request)
+                && r.outcome != Outcome::NotRun;
+            if !valid {
+                return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
+            }
+            let synth = w.synthetic.take().unwrap();
+            if w.compat.as_ref().is_some_and(|b| {
+                b.target == CompatTarget::Synthetic && b.request.request_id == r.request_id
+            }) {
+                w.compat = None;
+            }
+            w.last_seen = t;
+            Some(synth)
+        } else {
+            None
+        }
+    };
+
+    if let Some(synth) = matched_synthetic {
+        return handle_synthetic_complete(
+            &cfg,
+            &identity,
+            synth,
+            &r,
+            was_compat,
+            compat_client_sets_memory,
+            t,
+        )
+        .await;
+    }
+
+    // 2. Draft L1 completion (never touches QueueStore or ReceiptSigner).
+    if r.capability == "lean4:l1-draft" {
+        if !cfg.supports_draft_queue() {
+            return Err(ApiError::new(Code::FORBIDDEN, "scope_mismatch"));
+        }
+        let outcome = cfg
+            .draft_queue
+            .lock()
+            .unwrap()
+            .complete(&identity.worker_id, &r, t)?;
+        {
+            let mut reg = cfg.registry.lock().unwrap();
+            if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+                w.last_seen = t;
+                if w.compat
+                    .as_ref()
+                    .is_some_and(|b| b.request.request_id == r.request_id)
+                {
+                    w.compat = None;
+                }
+                w.record_check_outcome(r.outcome, t);
+                if matches!(outcome, DraftCompleteOutcome::Completed { .. }) {
+                    w.jobs_since_canary = w.jobs_since_canary.saturating_add(1);
+                } else {
+                    w.ready = false;
+                    w.trusted_ready = false;
+                }
+            }
+        }
+        eprintln!(
+            "{}",
+            json!({
+                "event": "draft_completed",
+                "worker_id": identity.worker_id,
+                "member_id": identity.member_id,
+                "request_id": r.request_id,
+                "attempt": r.attempt,
+                "epoch": r.epoch,
+                "outcome": r.outcome,
+            })
+        );
+        return Ok(Json(json!({
+            "status": match outcome {
+                DraftCompleteOutcome::Completed { .. } => "completed",
+                DraftCompleteOutcome::Requeued => "requeued",
+            },
+            "trusted": false,
+        })));
+    }
+
+    // 3. Trusted L1 / specialized lane completion.
+    if r.capability != cfg.cap {
+        return Err(ApiError::new(Code::FORBIDDEN, "scope_mismatch"));
+    }
+
+    // Mandatory fresh PAT re-verification right before HMAC signing so a
+    // revoked or demoted PAT can NEVER mint a signed acceptance receipt.
+    let fresh_id = if identity.is_static {
+        identity
+    } else {
+        cfg.auth
+            .authenticate_worker(&headers, true)
+            .await
+            .map_err(|status| ApiError::new(status, "unauthorized"))?
+    };
+    if !fresh_id.trusted || cfg.quarantine.is_quarantined(&fresh_id.worker_id) {
+        clear_compat_binding(&cfg, &fresh_id.worker_id, &r.request_id);
+        return Err(ApiError::new(Code::FORBIDDEN, "untrusted_verdict"));
+    }
+
+    let worker_id_for_sign = fresh_id.worker_id.clone();
+    let req_id_for_cleanup = r.request_id.clone();
+    let outcome_for_stats = r.outcome;
+    let attempt_for_log = r.attempt;
+    let epoch_for_log = r.epoch;
+    let is_static = fresh_id.is_static;
+
+    let (result_json, sample_payload) = match run_blocking(cfg.clone(), move |c| {
+        let mut stored_sample: Option<LeanPayload> = None;
         let result = c.queue.transact(|q| {
-            let policy = TrustPolicy::with_trusted_executor(&c.worker_id)?;
+            let policy = TrustPolicy::with_trusted_executor(&worker_id_for_sign)?;
+            if outcome_for_stats == Outcome::Passed && c.is_l1_pool() {
+                if let Ok(view) = q.status(&r.request_id) {
+                    stored_sample = c.payloads.load(&view.request).ok().flatten();
+                }
+            }
             let result = q.complete(r, &policy, now())?;
             match &result {
                 CompleteResult::Completed { receipt } => {
@@ -369,732 +1107,350 @@ async fn complete(State(cfg): State<App>, Json(r): Json<Receipt>) -> Result<Json
             Ok(result)
         })?;
         match &result {
-            CompleteResult::Completed { receipt } => {
-                c.payloads.remove(&receipt.request_id);
-                if receipt.outcome == pm_verifier_contract::protocol::Outcome::Passed {
-                    c.jobs_completed.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    c.jobs_failed.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            CompleteResult::Replayed { receipt } => {
+            CompleteResult::Completed { receipt } | CompleteResult::Replayed { receipt } => {
                 c.payloads.remove(&receipt.request_id);
             }
             CompleteResult::Requeued { .. } => {
-                c.jobs_failed.fetch_add(1, Ordering::Relaxed);
+                stored_sample = None;
             }
         }
-        serde_json::to_value(&result)
-            .map_err(|e| QueueError::Io(format!("serialize complete result: {e}")))
+        let val = serde_json::to_value(&result)
+            .map_err(|e| QueueError::Io(format!("serialize complete result: {e}")))?;
+        Ok((val, stored_sample))
     })
     .await
-    .map(Json)
+    {
+        Ok(res) => res,
+        Err(err) => {
+            if matches!(err.status, Code::CONFLICT | Code::FORBIDDEN) {
+                clear_compat_binding(&cfg, &fresh_id.worker_id, &req_id_for_cleanup);
+            }
+            return Err(err);
+        }
+    };
+
+    {
+        let mut reg = cfg.registry.lock().unwrap();
+        if let Some(sample) = sample_payload {
+            reg.canary.record_verified_sample(&sample);
+        }
+        if result_json["status"] == "completed" {
+            reg.remove_submitter(&req_id_for_cleanup);
+        }
+        if let Some(w) = reg.touch(&fresh_id, t) {
+            if w.compat
+                .as_ref()
+                .is_some_and(|b| b.request.request_id == req_id_for_cleanup)
+            {
+                w.compat = None;
+            }
+            w.record_check_outcome(outcome_for_stats, t);
+            if outcome_for_stats == Outcome::InfraFault && !is_static {
+                w.trusted_ready = false;
+            } else if result_json["status"] == "completed" {
+                w.jobs_since_canary = w.jobs_since_canary.saturating_add(1);
+            }
+        }
+    }
+    if result_json["status"] == "requeued" {
+        cfg.notify_trusted.notify_one();
+    }
+    eprintln!(
+        "{}",
+        json!({
+            "event": "trusted_completed",
+            "worker_id": fresh_id.worker_id,
+            "member_id": fresh_id.member_id,
+            "request_id": req_id_for_cleanup,
+            "attempt": attempt_for_log,
+            "epoch": epoch_for_log,
+            "outcome": outcome_for_stats,
+        })
+    );
+    Ok(Json(result_json))
 }
 
-async fn stats(State(cfg): State<App>) -> Result<Json<Value>, ApiError> {
+#[allow(clippy::too_many_arguments)]
+async fn handle_synthetic_complete(
+    cfg: &App,
+    identity: &WorkerIdentity,
+    synth: crate::registry::SyntheticJob,
+    receipt: &Receipt,
+    was_compat: bool,
+    compat_client_sets_memory: bool,
+    t: u64,
+) -> Result<Json<Value>, ApiError> {
+    match synth.kind {
+        SyntheticKind::Probe { for_trusted } => {
+            if receipt.outcome == Outcome::Passed {
+                let mut reg = cfg.registry.lock().unwrap();
+                if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+                    w.ready = true;
+                    if for_trusted && identity.trusted {
+                        w.trusted_ready = true;
+                    }
+                    w.fault_streak = 0;
+                    w.cooldown_until = 0;
+                }
+                return Ok(Json(json!({ "status": "completed", "probe": true })));
+            }
+            let mut reg = cfg.registry.lock().unwrap();
+            if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+                w.ready = false;
+                w.trusted_ready = false;
+                if receipt.outcome == Outcome::InfraFault
+                    && was_compat
+                    && !w.send_memory_mb
+                    && !compat_client_sets_memory
+                {
+                    w.send_memory_mb = true;
+                } else {
+                    w.record_fault(t);
+                }
+            }
+            Err(ApiError::new(Code::UNPROCESSABLE_ENTITY, "probe_failed"))
+        }
+        SyntheticKind::Canary { kind } => match receipt.outcome {
+            Outcome::Failed => {
+                let mut reg = cfg.registry.lock().unwrap();
+                if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+                    w.canary_verified = true;
+                    w.canary_passed = w.canary_passed.saturating_add(1);
+                    w.jobs_since_canary = 0;
+                    w.fault_streak = 0;
+                    w.cooldown_until = 0;
+                }
+                eprintln!(
+                    "{}",
+                    json!({
+                        "event": "canary_passed",
+                        "worker_id": identity.worker_id,
+                        "member_id": identity.member_id,
+                        "canary_kind": kind.as_str(),
+                        "request_id": receipt.request_id,
+                    })
+                );
+                Ok(Json(json!({ "status": "completed" })))
+            }
+            Outcome::InfraFault | Outcome::NotRun => {
+                let mut reg = cfg.registry.lock().unwrap();
+                if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+                    w.ready = false;
+                    w.trusted_ready = false;
+                    w.record_fault(t);
+                }
+                Ok(Json(json!({ "status": "requeued" })))
+            }
+            Outcome::Passed => {
+                // Ironclad proof of fabrication or disabled guard: 0ms quarantine + persist.
+                let record = QuarantineRecord {
+                    worker_id: identity.worker_id.clone(),
+                    member_id: identity.member_id.clone(),
+                    reason: "CANARY_FALSE_PASS".into(),
+                    canary_kind: kind.as_str().into(),
+                    sample_request_id: receipt.request_id.clone(),
+                    detected_at: t,
+                };
+                if let Err(err) = cfg.quarantine.quarantine(record.clone()) {
+                    eprintln!("pm-verifier-server: failed to persist quarantine: {err}");
+                }
+                {
+                    let mut reg = cfg.registry.lock().unwrap();
+                    if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+                        w.canary_failed = w.canary_failed.saturating_add(1);
+                        w.ready = false;
+                        w.trusted_ready = false;
+                        w.trusted = false;
+                    }
+                }
+                eprintln!(
+                    "{}",
+                    json!({
+                        "event": "worker_quarantined",
+                        "worker_id": record.worker_id,
+                        "member_id": record.member_id,
+                        "reason": record.reason,
+                        "canary_kind": record.canary_kind,
+                        "sample_request_id": record.sample_request_id,
+                    })
+                );
+                if let (Some(pat_host), Some(cb_token)) =
+                    (cfg.auth.pat_host(), cfg.host_callback_token.as_ref())
+                {
+                    spawn_host_quarantine_notify(
+                        pat_host.http().clone(),
+                        pat_host.host_url().to_owned(),
+                        cb_token.clone(),
+                        record,
+                    );
+                }
+                Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"))
+            }
+        },
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnquarantineInput {
+    worker_id: String,
+}
+
+async fn unquarantine(
+    State(cfg): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<UnquarantineInput>,
+) -> Result<Json<Value>, ApiError> {
+    verify_host(&cfg, &headers)?;
+    if !is_valid_identifier(&input.worker_id) {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
+    }
+    let removed = cfg
+        .quarantine
+        .unquarantine(&input.worker_id)
+        .map_err(|err| map_queue_error(&err))?;
+    if removed {
+        let mut reg = cfg.registry.lock().unwrap();
+        if let Some(w) = reg.workers.get_mut(&input.worker_id) {
+            w.ready = false;
+            w.trusted_ready = false;
+            w.canary_verified = false;
+            w.cooldown_until = 0;
+            w.fault_streak = 0;
+        }
+    }
+    Ok(Json(json!({ "ok": true, "removed": removed })))
+}
+
+async fn stats(State(cfg): State<App>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    verify_host(&cfg, &headers)?;
     run_blocking(cfg, move |c| {
         let t = now();
-        let (queued, leased, active_for_worker) = c.queue.read(|q| {
+        let (trusted_queued, trusted_leased, trusted_active_by_worker) = c.queue.read(|q| {
             let mut queued: u64 = 0;
             let mut leased: u64 = 0;
-            let mut active: u64 = 0;
+            let mut by_worker: HashMap<String, u64> = HashMap::new();
             for job in q.jobs.values() {
                 match job.state {
                     JobState::Queued => queued += 1,
                     JobState::Leased => match &job.active_lease {
                         Some(l) if l.expires_at > t => {
                             leased += 1;
-                            if l.worker_id == c.worker_id {
-                                active += 1;
-                            }
+                            *by_worker.entry(l.worker_id.clone()).or_insert(0) += 1;
                         }
                         _ => queued += 1,
                     },
                     JobState::Completed | JobState::Exhausted => {}
                 }
             }
-            Ok((queued, leased, active))
+            Ok((queued, leased, by_worker))
         })?;
-        let last_seen = c.worker_last_seen.load(Ordering::Relaxed);
-        let online = last_seen > 0 && t.saturating_sub(last_seen) < WORKER_ONLINE_WINDOW_SECS;
-        let online_workers = u64::from(online);
-        let busy_slots = if online { active_for_worker } else { 0 };
-        let jobs_completed = c.jobs_completed.load(Ordering::Relaxed);
-        let jobs_failed = c.jobs_failed.load(Ordering::Relaxed);
-        let mut workers = Vec::new();
-        if last_seen > 0 {
-            workers.push(json!({
-                "worker_id": c.worker_id,
-                "status": if online { "ONLINE" } else { "OFFLINE" },
-                "trusted": true,
-                "capability": c.cap,
-                "environment_id": c.environment,
-                "active_jobs": active_for_worker,
-                "max_concurrency": 1,
-                "jobs_completed": jobs_completed,
-                "jobs_failed": jobs_failed,
-                "last_seen": last_seen,
-            }));
-        }
-        Ok(json!({
-            "online_workers": online_workers,
-            "total_workers": workers.len() as u64,
-            "busy_slots": busy_slots,
-            "total_slots": online_workers,
-            "queued_jobs": queued,
-            "leased_jobs": leased,
-            "workers": workers,
-        }))
+
+        let (draft_queued, draft_leased, draft_active_by_worker) = if c.supports_draft_queue() {
+            let mut dq = c.draft_queue.lock().unwrap();
+            let (q, l) = dq.counts(t);
+            let mut by_worker = HashMap::new();
+            let reg = c.registry.lock().unwrap();
+            for wid in reg.workers.keys() {
+                let count = dq.active_count_for_worker(wid, t);
+                if count > 0 {
+                    by_worker.insert(wid.clone(), count);
+                }
+            }
+            (q as u64, l as u64, by_worker)
+        } else {
+            (0, 0, HashMap::new())
+        };
+
+        let lane_name = LeanLane::from_scope(&c.cap, &c.environment).map(LeanLane::name);
+        let mut reg = c.registry.lock().unwrap();
+        let payload = reg.build_stats_json(
+            t,
+            &c.cap,
+            &c.environment,
+            lane_name,
+            c.is_l1_pool(),
+            c.canary_interval,
+            trusted_queued,
+            trusted_leased,
+            &trusted_active_by_worker,
+            draft_queued,
+            draft_leased,
+            &draft_active_by_worker,
+            &c.quarantine,
+        );
+        Ok(payload)
     })
     .await
     .map(Json)
 }
 
-pub fn build_router(cfg: App) -> Router {
+/// Middleware enforcing Host Bearer auth BEFORE JSON body extraction so
+/// unauthenticated callers receive 401 instead of a 422 schema-validation oracle.
+async fn require_host_auth(State(cfg): State<App>, req: HttpRequest, next: Next) -> Response {
+    if let Err(err) = verify_host(&cfg, req.headers()) {
+        return err.into_response();
+    }
+    next.run(req).await
+}
+
+/// Middleware enforcing Worker Bearer auth BEFORE JSON body extraction so
+/// wrong-role tokens (e.g. submit token hitting `/v1/complete`) receive 401.
+async fn require_worker_auth(State(cfg): State<App>, req: HttpRequest, next: Next) -> Response {
+    if let Err(status) = cfg.auth.authenticate_worker(req.headers(), false).await {
+        return ApiError::new(status, "unauthorized").into_response();
+    }
+    next.run(req).await
+}
+
+/// Internal loopback-only router (Host submit, status, stats, unquarantine).
+/// Physically contains ZERO worker claim/complete endpoints.
+pub fn build_internal_router(cfg: App) -> Router {
     let small_v1 = Router::new()
         .route("/v1/enqueue", post(enqueue))
         .route("/v1/status", post(status))
         .route("/v1/stats", get(stats))
-        .route("/v1/claim", post(claim))
-        .route("/v1/complete", post(complete))
-        .route("/v1/renew", post(renew))
-        .route("/v1/payload", post(fetch_payload))
+        .route("/v1/workers/unquarantine", post(unquarantine))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
     let lean_v1 = Router::new()
         .route("/v1/enqueue-lean", post(enqueue_lean))
         .layer(DefaultBodyLimit::max(MAX_LEAN_PAYLOAD_BYTES));
-    let v1 = small_v1
+    let authed_v1 = small_v1
         .merge(lean_v1)
-        .layer(middleware::from_fn_with_state(cfg.clone(), auth))
-        .with_state(cfg);
-
-    Router::new().route("/healthz", get(healthz)).merge(v1)
+        .route_layer(middleware::from_fn_with_state(
+            cfg.clone(),
+            require_host_auth,
+        ));
+    Router::new()
+        .route("/healthz", get(healthz))
+        .merge(authed_v1)
+        .with_state(cfg)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::signing::SIGNING_DOMAIN;
-    use axum::{
-        body::{to_bytes, Body},
-        http::Method,
-    };
-    use hmac::{Hmac, Mac};
-    use std::path::Path;
-    use tower::ServiceExt;
-
-    const HOST_TOKEN: &str = "host-token-0123456789abcdef0123456789";
-    const WORKER_TOKEN: &str = "worker-token-0123456789abcdef01234567";
-    const KEY_V1: &str = "receipt-key-v1-0123456789abcdef012345";
-    const KEY_V2: &str = "receipt-key-v2-fedcba9876543210fedcba";
-
-    fn test_app(dir: &Path, key: &str, kid: Option<&str>) -> App {
-        let kid = kid.map(ToOwned::to_owned);
-        let signer = ReceiptSigner::new(dir, key.as_bytes().to_vec(), kid).unwrap();
-        Arc::new(Config {
-            queue: QueueStore::in_state_dir(dir),
-            payloads: PayloadStore::new(dir),
-            signer,
-            host: Sha256::digest(HOST_TOKEN).into(),
-            worker: Sha256::digest(WORKER_TOKEN).into(),
-            worker_id: "worker-1".into(),
-            cap: "lean4:l1".into(),
-            environment: "lean436".into(),
-            lease_ttl_secs: 120,
-            slots: Arc::new(Semaphore::new(8)),
-            worker_last_seen: AtomicU64::new(0),
-            jobs_completed: AtomicU64::new(0),
-            jobs_failed: AtomicU64::new(0),
-        })
+/// Worker-only router exposed behind Caddy TLS.
+/// Physically contains ZERO Host enqueue/status/stats/unquarantine endpoints.
+pub fn build_worker_router(cfg: App) -> Router {
+    let mut router = Router::new()
+        .route("/v1/claim", post(claim))
+        .route("/v1/payload", post(fetch_payload))
+        .route("/v1/renew", post(renew))
+        .route("/v1/complete", post(complete));
+    if cfg.enable_draft_compat {
+        router = router
+            .route("/v1/draft/enroll", post(compat_draft::draft_enroll))
+            .route("/v1/draft/plan", post(compat_draft::draft_plan));
     }
+    router
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .route_layer(middleware::from_fn_with_state(
+            cfg.clone(),
+            require_worker_auth,
+        ))
+        .with_state(cfg)
+}
 
-    fn sample_job(request_id: &str, digest_ch: char) -> Value {
-        json!({
-            "schema_version": 1,
-            "request_id": request_id,
-            "project_id": "alpha",
-            "bench_id": "lean4-proof",
-            "manifest_version": "0.1.0",
-            "work_id": "w-1",
-            "work_version": 1,
-            "delivery_id": "d-1",
-            "capability": "lean4:l1",
-            "environment_id": "lean436",
-            "content_sha256": digest_ch.to_string().repeat(64),
-        })
-    }
-
-    fn kid_header(headers: &axum::http::HeaderMap) -> Option<&str> {
-        headers
-            .get(SIGNATURE_KID_HEADER)
-            .and_then(|v| v.to_str().ok())
-    }
-
-    async fn send_json(
-        router: &Router,
-        method: Method,
-        uri: &str,
-        token: Option<&str>,
-        body: Option<Value>,
-    ) -> (Code, axum::http::HeaderMap, Value) {
-        let mut builder = Request::builder().method(method).uri(uri);
-        if let Some(tok) = token {
-            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
-        }
-        let req = match body {
-            Some(val) => builder
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(val.to_string()))
-                .unwrap(),
-            None => builder.body(Body::empty()).unwrap(),
-        };
-        let resp = router.clone().oneshot(req).await.unwrap();
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let bytes = to_bytes(resp.into_body(), 1_048_576).await.unwrap();
-        let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        (status, headers, json)
-    }
-
-    #[tokio::test]
-    async fn healthz_is_unauthenticated_and_ignores_queue_lock() {
-        let td = tempfile::tempdir().unwrap();
-        std::fs::write(td.path().join("queue.json.lock"), "pid=999999\n").unwrap();
-        let router = build_router(test_app(td.path(), KEY_V1, None));
-        let (code, _, body) = send_json(&router, Method::GET, "/healthz", None, None).await;
-        assert_eq!(code, Code::OK);
-        assert_eq!(body, json!({ "ok": true }));
-    }
-
-    #[tokio::test]
-    async fn queue_error_http_status_mapping_distinguishes_400_404_409_500_503() {
-        assert_eq!(
-            map_queue_error(&QueueError::Protocol("bad".into())).status,
-            Code::BAD_REQUEST
-        );
-        assert_eq!(
-            map_queue_error(&QueueError::UnknownJob("x".into())).status,
-            Code::NOT_FOUND
-        );
-        assert_eq!(
-            map_queue_error(&QueueError::RequestConflict("x".into())).status,
-            Code::CONFLICT
-        );
-        assert_eq!(
-            map_queue_error(&QueueError::StaleLease("x".into())).status,
-            Code::CONFLICT
-        );
-        assert_eq!(
-            map_queue_error(&QueueError::ReceiptConflict("x".into())).status,
-            Code::CONFLICT
-        );
-        assert_eq!(
-            map_queue_error(&QueueError::LockTimeout("/secret/path".into())).status,
-            Code::SERVICE_UNAVAILABLE
-        );
-        assert_eq!(
-            map_queue_error(&QueueError::Io("/secret/path".into())).status,
-            Code::INTERNAL_SERVER_ERROR
-        );
-        assert_eq!(
-            map_queue_error(&QueueError::CorruptState("/secret/path".into())).status,
-            Code::INTERNAL_SERVER_ERROR
-        );
-
-        let td = tempfile::tempdir().unwrap();
-        let router = build_router(test_app(td.path(), KEY_V1, None));
-
-        // 400 Bad Request on invalid request_id / invalid request payload / invalid lease_id
-        let (code, _, _) = send_json(
-            &router,
-            Method::POST,
-            "/v1/status",
-            Some(HOST_TOKEN),
-            Some(json!({ "request_id": "../bad" })),
-        )
-        .await;
-        assert_eq!(code, Code::BAD_REQUEST);
-
-        let mut invalid_job = sample_job("job-invalid", 'a');
-        invalid_job["content_sha256"] = json!("NOT-HEX");
-        let (code, _, _) = send_json(
-            &router,
-            Method::POST,
-            "/v1/enqueue",
-            Some(HOST_TOKEN),
-            Some(invalid_job),
-        )
-        .await;
-        assert_eq!(code, Code::BAD_REQUEST);
-
-        let (code, _, _) = send_json(
-            &router,
-            Method::POST,
-            "/v1/renew",
-            Some(WORKER_TOKEN),
-            Some(json!({ "request_id": "job-1", "lease_id": "not-a-lease" })),
-        )
-        .await;
-        assert_eq!(code, Code::BAD_REQUEST);
-
-        // 404 Not Found on unknown request_id
-        let (code, _, _) = send_json(
-            &router,
-            Method::POST,
-            "/v1/status",
-            Some(HOST_TOKEN),
-            Some(json!({ "request_id": "missing-job" })),
-        )
-        .await;
-        assert_eq!(code, Code::NOT_FOUND);
-
-        let (code, _, _) = send_json(
-            &router,
-            Method::POST,
-            "/v1/renew",
-            Some(WORKER_TOKEN),
-            Some(json!({
-                "request_id": "missing-job",
-                "lease_id": "lease-0000000000000001"
-            })),
-        )
-        .await;
-        assert_eq!(code, Code::NOT_FOUND);
-
-        // 409 Conflict on duplicate request_id with different bindings and stale lease
-        let job_a = sample_job("job-1", 'a');
-        let (code, _, _) = send_json(
-            &router,
-            Method::POST,
-            "/v1/enqueue",
-            Some(HOST_TOKEN),
-            Some(job_a),
-        )
-        .await;
-        assert_eq!(code, Code::OK);
-
-        let job_b = sample_job("job-1", 'b');
-        let (code, _, _) = send_json(
-            &router,
-            Method::POST,
-            "/v1/enqueue",
-            Some(HOST_TOKEN),
-            Some(job_b),
-        )
-        .await;
-        assert_eq!(code, Code::CONFLICT);
-
-        let (code, _, _) = send_json(
-            &router,
-            Method::POST,
-            "/v1/renew",
-            Some(WORKER_TOKEN),
-            Some(json!({
-                "request_id": "job-1",
-                "lease_id": "lease-0000000000000001"
-            })),
-        )
-        .await;
-        assert_eq!(code, Code::CONFLICT);
-
-        // 500 Internal Server Error on corrupt queue.json, redacting internal filesystem paths
-        std::fs::write(td.path().join("queue.json"), b"{corrupt").unwrap();
-        let (code, _, body) = send_json(
-            &router,
-            Method::POST,
-            "/v1/status",
-            Some(HOST_TOKEN),
-            Some(json!({ "request_id": "job-1" })),
-        )
-        .await;
-        assert_eq!(code, Code::INTERNAL_SERVER_ERROR);
-        assert_eq!(body, json!({ "error": "internal_error" }));
-        assert!(!body.to_string().contains(&td.path().display().to_string()));
-    }
-
-    #[tokio::test]
-    async fn receipt_signing_persists_kid_and_survives_key_rotation() {
-        let td = tempfile::tempdir().unwrap();
-        let router_v1 = build_router(test_app(td.path(), KEY_V1, Some("key-v1")));
-
-        let job1 = sample_job("rot-job-1", 'a');
-        let (code, _, _) = send_json(
-            &router_v1,
-            Method::POST,
-            "/v1/enqueue",
-            Some(HOST_TOKEN),
-            Some(job1.clone()),
-        )
-        .await;
-        assert_eq!(code, Code::OK);
-
-        let (code, _, claimed) = send_json(
-            &router_v1,
-            Method::POST,
-            "/v1/claim",
-            Some(WORKER_TOKEN),
-            None,
-        )
-        .await;
-        assert_eq!(code, Code::OK);
-        let lease = &claimed["lease"];
-
-        let mut receipt1 = job1.clone();
-        receipt1.as_object_mut().unwrap().extend(
-            json!({
-                "lease_id": lease["lease_id"],
-                "worker_id": "worker-1",
-                "epoch": lease["epoch"],
-                "attempt": lease["attempt"],
-                "outcome": "passed",
-                "trusted": true,
-            })
-            .as_object()
-            .unwrap()
-            .clone(),
-        );
-        let (code, _, _) = send_json(
-            &router_v1,
-            Method::POST,
-            "/v1/complete",
-            Some(WORKER_TOKEN),
-            Some(receipt1),
-        )
-        .await;
-        assert_eq!(code, Code::OK);
-
-        let (code, headers1, view1) = send_json(
-            &router_v1,
-            Method::POST,
-            "/v1/status",
-            Some(HOST_TOKEN),
-            Some(json!({ "request_id": "rot-job-1" })),
-        )
-        .await;
-        assert_eq!(code, Code::OK);
-        assert_eq!(kid_header(&headers1), Some("key-v1"));
-        assert_eq!(view1["signed"]["kid"], "key-v1");
-        let payload1 = view1["signed"]["payload"].as_str().unwrap();
-        let mac1_hex = view1["signed"]["mac"].as_str().unwrap();
-        let mut expected_mac = Hmac::<Sha256>::new_from_slice(KEY_V1.as_bytes()).unwrap();
-        expected_mac.update(SIGNING_DOMAIN);
-        expected_mac.update(payload1.as_bytes());
-        assert_eq!(hex::encode(expected_mac.finalize().into_bytes()), mac1_hex);
-
-        // Rotate receipt signing key + kid; historical receipt must keep original signature/kid.
-        let router_v2 = build_router(test_app(td.path(), KEY_V2, Some("key-v2")));
-        let (code, headers_after, view_after) = send_json(
-            &router_v2,
-            Method::POST,
-            "/v1/status",
-            Some(HOST_TOKEN),
-            Some(json!({ "request_id": "rot-job-1" })),
-        )
-        .await;
-        assert_eq!(code, Code::OK);
-        assert_eq!(view_after, view1);
-        assert_eq!(kid_header(&headers_after), Some("key-v1"));
-
-        // New completions use key-v2.
-        let job2 = sample_job("rot-job-2", 'b');
-        let (code, _, _) = send_json(
-            &router_v2,
-            Method::POST,
-            "/v1/enqueue",
-            Some(HOST_TOKEN),
-            Some(job2.clone()),
-        )
-        .await;
-        assert_eq!(code, Code::OK);
-        let (code, _, claimed2) = send_json(
-            &router_v2,
-            Method::POST,
-            "/v1/claim",
-            Some(WORKER_TOKEN),
-            None,
-        )
-        .await;
-        assert_eq!(code, Code::OK);
-        let lease2 = &claimed2["lease"];
-        let mut receipt2 = job2;
-        receipt2.as_object_mut().unwrap().extend(
-            json!({
-                "lease_id": lease2["lease_id"],
-                "worker_id": "worker-1",
-                "epoch": lease2["epoch"],
-                "attempt": lease2["attempt"],
-                "outcome": "passed",
-                "trusted": true,
-            })
-            .as_object()
-            .unwrap()
-            .clone(),
-        );
-        let (code, _, _) = send_json(
-            &router_v2,
-            Method::POST,
-            "/v1/complete",
-            Some(WORKER_TOKEN),
-            Some(receipt2),
-        )
-        .await;
-        assert_eq!(code, Code::OK);
-        let (code, headers2, view2) = send_json(
-            &router_v2,
-            Method::POST,
-            "/v1/status",
-            Some(HOST_TOKEN),
-            Some(json!({ "request_id": "rot-job-2" })),
-        )
-        .await;
-        assert_eq!(code, Code::OK);
-        assert_eq!(view2["signed"]["kid"], "key-v2");
-        assert_eq!(kid_header(&headers2), Some("key-v2"));
-        let mut expected_mac2 = Hmac::<Sha256>::new_from_slice(KEY_V2.as_bytes()).unwrap();
-        expected_mac2.update(SIGNING_DOMAIN);
-        expected_mac2.update(view2["signed"]["payload"].as_str().unwrap().as_bytes());
-        assert_eq!(
-            hex::encode(expected_mac2.finalize().into_bytes()),
-            view2["signed"]["mac"].as_str().unwrap()
-        );
-
-        // Tampered sidecar fails closed with 500 Internal Server Error.
-        let sidecar = td.path().join("signed_receipts").join(format!(
-            "{}.json",
-            hex::encode(Sha256::digest(b"rot-job-1"))
-        ));
-        std::fs::write(&sidecar, b"{\"payload\":\"{}\",\"mac\":\"00\"}\n").unwrap();
-        let (code, _, body) = send_json(
-            &router_v2,
-            Method::POST,
-            "/v1/status",
-            Some(HOST_TOKEN),
-            Some(json!({ "request_id": "rot-job-1" })),
-        )
-        .await;
-        assert_eq!(code, Code::INTERNAL_SERVER_ERROR);
-        assert_eq!(body, json!({ "error": "internal_error" }));
-    }
-
-    #[tokio::test]
-    async fn enqueue_lean_and_lease_bound_payload_lifecycle() {
-        let td = tempfile::tempdir().unwrap();
-        let router = build_router(test_app(td.path(), KEY_V1, Some("key-v1")));
-        let source = "import Init\ntheorem goal : True := by trivial\n";
-        let digest = hex::encode(Sha256::digest(source.as_bytes()));
-        let mut req = sample_job("lean-payload-1", 'a');
-        req["content_sha256"] = json!(digest);
-        let payload = json!({
-            "request": req,
-            "source": source,
-            "signatures": ["theorem goal : True"],
-            "allowed_imports": ["Init"]
-        });
-
-        // Cross-role auth rejected.
-        let (code, _, _) = send_json(
-            &router,
-            Method::POST,
-            "/v1/enqueue-lean",
-            Some(WORKER_TOKEN),
-            Some(payload.clone()),
-        )
-        .await;
-        assert_eq!(code, Code::UNAUTHORIZED);
-
-        // Executable path injection rejected by deny_unknown_fields.
-        let mut injected = payload.clone();
-        injected["lean"] = json!("/bin/sh");
-        let (code, _, _) = send_json(
-            &router,
-            Method::POST,
-            "/v1/enqueue-lean",
-            Some(HOST_TOKEN),
-            Some(injected),
-        )
-        .await;
-        assert_eq!(code, Code::UNPROCESSABLE_ENTITY);
-
-        // Enqueue and idempotent replay succeed.
-        let (code, _, res) = send_json(
-            &router,
-            Method::POST,
-            "/v1/enqueue-lean",
-            Some(HOST_TOKEN),
-            Some(payload.clone()),
-        )
-        .await;
-        assert_eq!(code, Code::OK);
-        assert_eq!(res["status"], "enqueued");
-
-        let (code, _, res) = send_json(
-            &router,
-            Method::POST,
-            "/v1/enqueue-lean",
-            Some(HOST_TOKEN),
-            Some(payload.clone()),
-        )
-        .await;
-        assert_eq!(code, Code::OK);
-        assert_eq!(res["status"], "replayed");
-
-        // Divergent signatures under same request_id fail closed with 409.
-        let mut divergent = payload.clone();
-        divergent["signatures"] = json!(["theorem other : True"]);
-        let (code, _, _) = send_json(
-            &router,
-            Method::POST,
-            "/v1/enqueue-lean",
-            Some(HOST_TOKEN),
-            Some(divergent),
-        )
-        .await;
-        assert_eq!(code, Code::CONFLICT);
-
-        // Worker cannot read payload before claiming a lease.
-        let (code, _, _) = send_json(
-            &router,
-            Method::POST,
-            "/v1/payload",
-            Some(WORKER_TOKEN),
-            Some(json!({
-                "request_id": "lean-payload-1",
-                "lease_id": "lease-0000000000000001"
-            })),
-        )
-        .await;
-        assert_eq!(code, Code::CONFLICT);
-
-        // Claim and fetch payload with matching active lease.
-        let (code, _, claimed) =
-            send_json(&router, Method::POST, "/v1/claim", Some(WORKER_TOKEN), None).await;
-        assert_eq!(code, Code::OK);
-        let lease = &claimed["lease"];
-
-        let (code, _, fetched) = send_json(
-            &router,
-            Method::POST,
-            "/v1/payload",
-            Some(WORKER_TOKEN),
-            Some(json!({
-                "request_id": "lean-payload-1",
-                "lease_id": lease["lease_id"]
-            })),
-        )
-        .await;
-        assert_eq!(code, Code::OK);
-        assert_eq!(fetched["source"], source);
-        assert_eq!(fetched["signatures"], json!(["theorem goal : True"]));
-        assert_eq!(fetched["allowed_imports"], json!(["Init"]));
-
-        // Host token cannot read /v1/payload; wrong lease_id returns 409.
-        let (code, _, _) = send_json(
-            &router,
-            Method::POST,
-            "/v1/payload",
-            Some(HOST_TOKEN),
-            Some(json!({
-                "request_id": "lean-payload-1",
-                "lease_id": lease["lease_id"]
-            })),
-        )
-        .await;
-        assert_eq!(code, Code::UNAUTHORIZED);
-        let (code, _, _) = send_json(
-            &router,
-            Method::POST,
-            "/v1/payload",
-            Some(WORKER_TOKEN),
-            Some(json!({
-                "request_id": "lean-payload-1",
-                "lease_id": "lease-ffffffffffffffff"
-            })),
-        )
-        .await;
-        assert_eq!(code, Code::CONFLICT);
-
-        // Completing removes payload sidecar and invalidates further reads.
-        let mut receipt = req;
-        receipt.as_object_mut().unwrap().extend(
-            json!({
-                "lease_id": lease["lease_id"],
-                "worker_id": "worker-1",
-                "epoch": lease["epoch"],
-                "attempt": lease["attempt"],
-                "outcome": "passed",
-                "trusted": true
-            })
-            .as_object()
-            .unwrap()
-            .clone(),
-        );
-        let (code, _, _) = send_json(
-            &router,
-            Method::POST,
-            "/v1/complete",
-            Some(WORKER_TOKEN),
-            Some(receipt),
-        )
-        .await;
-        assert_eq!(code, Code::OK);
-
-        let sidecar = td.path().join("lean_payloads").join(format!(
-            "{}.json",
-            hex::encode(Sha256::digest(b"lean-payload-1"))
-        ));
-        assert!(
-            !sidecar.exists(),
-            "completed payload sidecar must be pruned"
-        );
-
-        let (code, _, _) = send_json(
-            &router,
-            Method::POST,
-            "/v1/payload",
-            Some(WORKER_TOKEN),
-            Some(json!({
-                "request_id": "lean-payload-1",
-                "lease_id": lease["lease_id"]
-            })),
-        )
-        .await;
-        assert_eq!(code, Code::CONFLICT);
-    }
-
-    #[tokio::test]
-    async fn stats_reports_worker_liveness_and_requires_host_token() {
-        let td = tempfile::tempdir().unwrap();
-        let router = build_router(test_app(td.path(), KEY_V1, None));
-
-        let (code, _, _) = send_json(&router, Method::GET, "/v1/stats", None, None).await;
-        assert_eq!(code, Code::UNAUTHORIZED);
-        let (code, _, _) =
-            send_json(&router, Method::GET, "/v1/stats", Some(WORKER_TOKEN), None).await;
-        assert_eq!(code, Code::UNAUTHORIZED);
-
-        let (code, _, before) =
-            send_json(&router, Method::GET, "/v1/stats", Some(HOST_TOKEN), None).await;
-        assert_eq!(code, Code::OK);
-        assert_eq!(before["online_workers"], 0);
-        assert_eq!(before["workers"].as_array().unwrap().len(), 0);
-
-        let (code, _, _) = send_json(
-            &router,
-            Method::POST,
-            "/v1/claim",
-            Some(WORKER_TOKEN),
-            Some(json!({})),
-        )
-        .await;
-        assert_eq!(code, Code::OK);
-
-        let (code, _, after) =
-            send_json(&router, Method::GET, "/v1/stats", Some(HOST_TOKEN), None).await;
-        assert_eq!(code, Code::OK);
-        assert_eq!(after["online_workers"], 1);
-        assert_eq!(after["total_workers"], 1);
-        assert_eq!(after["workers"][0]["worker_id"], "worker-1");
-        assert_eq!(after["workers"][0]["status"], "ONLINE");
-        assert_eq!(after["workers"][0]["trusted"], true);
-    }
+/// Combined single-listener router for dedicated single-port deployments
+/// (`AXIOMS`/`L2`/`BUILD_*`/`CERTIFICATE`/Runner and simple single-host L1).
+pub fn build_router(cfg: App) -> Router {
+    build_internal_router(cfg.clone()).merge(build_worker_router(cfg))
 }

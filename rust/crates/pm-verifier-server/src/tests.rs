@@ -1,0 +1,1322 @@
+use crate::{
+    auth::{Authenticator, PatHostAuth, StaticWorkerAuth},
+    draft_queue::DraftQueue,
+    http::{
+        build_internal_router, build_router, build_worker_router, map_queue_error, App, Config,
+        DEFAULT_MAX_RETAINED_JOBS, DEFAULT_RETENTION_SECS, SIGNATURE_KID_HEADER,
+    },
+    parse_bool_flag,
+    payload::{LeanPayload, PayloadStore},
+    quarantine::QuarantineStore,
+    registry::WorkerRegistry,
+    serve,
+    signing::{ReceiptSigner, SIGNING_DOMAIN},
+    validate_bind_addr, StartupError,
+};
+use axum::{
+    body::{to_bytes, Body},
+    extract::State,
+    http::{header, Method, Request, StatusCode as Code},
+    routing::{get, post},
+    Json, Router,
+};
+use hmac::{Hmac, Mac};
+use pm_verifier_contract::{
+    protocol::Request as JobRequest,
+    queue::{QueueError, QueueStore},
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeSet, HashMap},
+    io::{Read, Write},
+    net::SocketAddr,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, Semaphore},
+    time::timeout,
+};
+use tower::ServiceExt;
+
+const HOST_TOKEN: &str = "host-token-0123456789abcdef0123456789";
+const WORKER_TOKEN: &str = "worker-token-0123456789abcdef01234567";
+const KEY_V1: &str = "receipt-key-v1-0123456789abcdef012345";
+const KEY_V2: &str = "receipt-key-v2-fedcba9876543210fedcba";
+const CALLBACK_TOKEN: &str = "callback-token-0123456789abcdef012345";
+
+fn static_test_app(dir: &Path, key: &str, kid: Option<&str>) -> App {
+    let signer =
+        ReceiptSigner::new(dir, key.as_bytes().to_vec(), kid.map(ToOwned::to_owned)).unwrap();
+    let auth = Authenticator::new(
+        Sha256::digest(HOST_TOKEN).into(),
+        Some(StaticWorkerAuth {
+            token_sha256: Sha256::digest(WORKER_TOKEN).into(),
+            worker_id: "worker-1".into(),
+        }),
+        None,
+    );
+    Arc::new(Config {
+        queue: QueueStore::in_state_dir(dir),
+        payloads: PayloadStore::new(dir),
+        signer,
+        auth,
+        cap: "lean4:l1".into(),
+        environment: "lean436".into(),
+        lease_ttl_secs: 120,
+        allow_self_verify: false,
+        canary_interval: 0,
+        retention_secs: DEFAULT_RETENTION_SECS,
+        max_retained_jobs: DEFAULT_MAX_RETAINED_JOBS,
+        enable_draft_compat: false,
+        host_callback_token: None,
+        slots: Arc::new(Semaphore::new(8)),
+        draft_queue: Mutex::new(DraftQueue::default()),
+        registry: Mutex::new(WorkerRegistry::default()),
+        quarantine: QuarantineStore::load(dir).unwrap(),
+        notify_trusted: Notify::new(),
+        notify_draft: Notify::new(),
+        shutdown: Arc::new(Notify::new()),
+        shutting_down: AtomicBool::new(false),
+    })
+}
+
+#[derive(Default)]
+struct MockHostState {
+    /// bearer token -> (member_id, roles)
+    tokens: HashMap<String, (String, Vec<String>)>,
+    quarantines: Vec<Value>,
+}
+
+async fn spawn_mock_host(state: Arc<Mutex<MockHostState>>) -> String {
+    async fn health(
+        State(st): State<Arc<Mutex<MockHostState>>>,
+        headers: axum::http::HeaderMap,
+    ) -> (Code, Json<Value>) {
+        let Some(tok) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+        else {
+            return (Code::UNAUTHORIZED, Json(json!({ "ok": false })));
+        };
+        let guard = st.lock().unwrap();
+        let Some((member_id, roles)) = guard.tokens.get(tok) else {
+            return (Code::UNAUTHORIZED, Json(json!({ "ok": false })));
+        };
+        let primary = roles.first().cloned().unwrap_or_default();
+        (
+            Code::OK,
+            Json(json!({
+                "ok": true,
+                "member_id": member_id,
+                "role": primary,
+                "roles": roles,
+            })),
+        )
+    }
+    async fn quarantine_cb(
+        State(st): State<Arc<Mutex<MockHostState>>>,
+        headers: axum::http::HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Code {
+        let got = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        if got != Some(CALLBACK_TOKEN) {
+            return Code::UNAUTHORIZED;
+        }
+        st.lock().unwrap().quarantines.push(body);
+        Code::OK
+    }
+
+    let app = Router::new()
+        .route("/api/health", get(health))
+        .route("/internal/verifiers/quarantine", post(quarantine_cb))
+        .with_state(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+fn unified_test_app(
+    dir: &Path,
+    host_url: String,
+    canary_interval: u64,
+    allow_self_verify: bool,
+) -> App {
+    let signer = ReceiptSigner::new(dir, KEY_V1.as_bytes().to_vec(), Some("k1".into())).unwrap();
+    let auth = Authenticator::new(
+        Sha256::digest(HOST_TOKEN).into(),
+        Some(StaticWorkerAuth {
+            token_sha256: Sha256::digest(WORKER_TOKEN).into(),
+            worker_id: "static-core".into(),
+        }),
+        Some(PatHostAuth::new(host_url).unwrap()),
+    );
+    Arc::new(Config {
+        queue: QueueStore::in_state_dir(dir),
+        payloads: PayloadStore::new(dir),
+        signer,
+        auth,
+        cap: "lean4:l1".into(),
+        environment: "lean436".into(),
+        lease_ttl_secs: 120,
+        allow_self_verify,
+        canary_interval,
+        retention_secs: DEFAULT_RETENTION_SECS,
+        max_retained_jobs: DEFAULT_MAX_RETAINED_JOBS,
+        enable_draft_compat: true,
+        host_callback_token: Some(CALLBACK_TOKEN.into()),
+        slots: Arc::new(Semaphore::new(8)),
+        draft_queue: Mutex::new(DraftQueue::default()),
+        registry: Mutex::new(WorkerRegistry::default()),
+        quarantine: QuarantineStore::load(dir).unwrap(),
+        notify_trusted: Notify::new(),
+        notify_draft: Notify::new(),
+        shutdown: Arc::new(Notify::new()),
+        shutting_down: AtomicBool::new(false),
+    })
+}
+
+fn sample_job(request_id: &str, digest_ch: char) -> Value {
+    json!({
+        "schema_version": 1,
+        "request_id": request_id,
+        "project_id": "alpha",
+        "bench_id": "lean4-proof",
+        "manifest_version": "0.1.0",
+        "work_id": "w-1",
+        "work_version": 1,
+        "delivery_id": "d-1",
+        "capability": "lean4:l1",
+        "environment_id": "lean436",
+        "content_sha256": digest_ch.to_string().repeat(64),
+    })
+}
+
+fn sample_lean_payload(
+    request_id: &str,
+    capability: &str,
+    source: &str,
+    allow_sorry: bool,
+    submitter: Option<&str>,
+) -> Value {
+    let mut val = json!({
+        "request": {
+            "schema_version": 1,
+            "request_id": request_id,
+            "project_id": "task-1",
+            "bench_id": "lean4-proof",
+            "manifest_version": "1",
+            "work_id": "node-1",
+            "work_version": 1,
+            "delivery_id": request_id,
+            "capability": capability,
+            "environment_id": "lean436",
+            "content_sha256": hex::encode(Sha256::digest(source.as_bytes())),
+        },
+        "source": source,
+        "signatures": ["theorem goal : True"],
+        "allowed_imports": ["Mathlib"],
+        "allow_sorry": allow_sorry,
+    });
+    if let Some(m) = submitter {
+        val["submitter_member_id"] = json!(m);
+    }
+    val
+}
+
+fn make_receipt(claimed: &Value, outcome: &str, failure_class: Option<&str>) -> Value {
+    let mut r = claimed["request"].clone();
+    let lease = &claimed["lease"];
+    let trusted = matches!(outcome, "passed" | "failed");
+    r.as_object_mut().unwrap().extend(
+        json!({
+            "lease_id": lease["lease_id"],
+            "worker_id": lease["worker_id"],
+            "epoch": lease["epoch"],
+            "attempt": lease["attempt"],
+            "outcome": outcome,
+            "failure_class": failure_class,
+            "trusted": trusted,
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    r
+}
+
+fn kid_header(headers: &axum::http::HeaderMap) -> Option<&str> {
+    headers
+        .get(SIGNATURE_KID_HEADER)
+        .and_then(|v| v.to_str().ok())
+}
+
+async fn send_req(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (Code, axum::http::HeaderMap, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, *v);
+    }
+    let req = match body {
+        Some(val) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(val.to_string()))
+            .unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    };
+    let resp = router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = to_bytes(resp.into_body(), 1_048_576).await.unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, json)
+}
+
+async fn send_json(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (Code, axum::http::HeaderMap, Value) {
+    send_req(router, method, uri, token, &[], body).await
+}
+
+#[test]
+fn bind_guard_allows_loopback_and_rejects_non_loopback_unless_opted_in() {
+    for loopback in ["127.0.0.1:8791", "127.0.0.2:8080", "[::1]:8791"] {
+        let addr: SocketAddr = loopback.parse().unwrap();
+        assert!(validate_bind_addr(addr, false).is_ok(), "{loopback}");
+    }
+    for exposed in ["0.0.0.0:8791", "[::]:8791", "10.0.0.5:8791"] {
+        let addr: SocketAddr = exposed.parse().unwrap();
+        assert!(matches!(
+            validate_bind_addr(addr, false),
+            Err(StartupError::NonLoopbackRefused(_))
+        ));
+        assert!(validate_bind_addr(addr, true).is_ok());
+    }
+    assert!(!parse_bool_flag(None, false, "f").unwrap());
+    assert!(parse_bool_flag(Some("1"), false, "f").unwrap());
+    assert!(parse_bool_flag(Some("true"), false, "f").is_err());
+}
+
+#[tokio::test]
+async fn healthz_is_unauthenticated_and_ignores_queue_lock() {
+    let td = tempfile::tempdir().unwrap();
+    std::fs::write(td.path().join("queue.json.lock"), "pid=999999\n").unwrap();
+    let router = build_router(static_test_app(td.path(), KEY_V1, None));
+    let (code, _, body) = send_json(&router, Method::GET, "/healthz", None, None).await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(body, json!({ "ok": true }));
+}
+
+#[tokio::test]
+async fn serve_handles_healthz_and_exits_cleanly_on_shutdown_signal() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = static_test_app(td.path(), KEY_V1, None);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve(listener, build_router(cfg), async move {
+        let _ = rx.await;
+    }));
+    let reply = tokio::task::spawn_blocking(move || {
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        text
+    })
+    .await
+    .unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+    assert!(reply.ends_with("{\"ok\":true}"), "{reply}");
+    let _ = tx.send(());
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn queue_error_http_status_mapping_and_receipt_key_rotation() {
+    assert_eq!(
+        map_queue_error(&QueueError::Protocol("bad".into())).status,
+        Code::BAD_REQUEST
+    );
+    assert_eq!(
+        map_queue_error(&QueueError::UnknownJob("x".into())).status,
+        Code::NOT_FOUND
+    );
+    assert_eq!(
+        map_queue_error(&QueueError::StaleLease("x".into())).status,
+        Code::CONFLICT
+    );
+
+    let td = tempfile::tempdir().unwrap();
+    let router_v1 = build_router(static_test_app(td.path(), KEY_V1, Some("key-v1")));
+    let job1 = sample_job("rot-job-1", 'a');
+    let (code, _, _) = send_json(
+        &router_v1,
+        Method::POST,
+        "/v1/enqueue",
+        Some(HOST_TOKEN),
+        Some(job1.clone()),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, claimed) = send_json(
+        &router_v1,
+        Method::POST,
+        "/v1/claim",
+        Some(WORKER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let receipt1 = make_receipt(&claimed, "passed", None);
+    let (code, _, _) = send_json(
+        &router_v1,
+        Method::POST,
+        "/v1/complete",
+        Some(WORKER_TOKEN),
+        Some(receipt1),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    // Rotate key on restart; original signed receipt retains key-v1 signature.
+    let router_v2 = build_router(static_test_app(td.path(), KEY_V2, Some("key-v2")));
+    let (code, headers, status) = send_json(
+        &router_v2,
+        Method::POST,
+        "/v1/status",
+        Some(HOST_TOKEN),
+        Some(json!({ "request_id": "rot-job-1" })),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(kid_header(&headers), Some("key-v1"));
+    let payload = status["signed"]["payload"].as_str().unwrap();
+    let mac_hex = status["signed"]["mac"].as_str().unwrap();
+    let mut mac = Hmac::<Sha256>::new_from_slice(KEY_V1.as_bytes()).unwrap();
+    mac.update(SIGNING_DOMAIN);
+    mac.update(payload.as_bytes());
+    assert!(mac.verify_slice(&hex::decode(mac_hex).unwrap()).is_ok());
+}
+
+#[tokio::test]
+async fn t1_dual_listener_routers_physically_isolate_internal_and_worker_surfaces() {
+    let td = tempfile::tempdir().unwrap();
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    let host_url = spawn_mock_host(host_state).await;
+    let cfg = unified_test_app(td.path(), host_url, 10, false);
+    let internal = build_internal_router(cfg.clone());
+    let worker = build_worker_router(cfg);
+
+    // Worker router NEVER exposes enqueue/status/stats/unquarantine.
+    for (method, path) in [
+        (Method::POST, "/v1/enqueue"),
+        (Method::POST, "/v1/enqueue-lean"),
+        (Method::POST, "/v1/status"),
+        (Method::GET, "/v1/stats"),
+        (Method::POST, "/v1/workers/unquarantine"),
+    ] {
+        let (code, _, _) = send_json(&worker, method, path, Some(HOST_TOKEN), None).await;
+        assert_eq!(code, Code::NOT_FOUND, "worker router exposed {path}");
+    }
+    // Internal router NEVER exposes claim/payload/renew/complete/draft.
+    for path in [
+        "/v1/claim",
+        "/v1/payload",
+        "/v1/renew",
+        "/v1/complete",
+        "/v1/draft/enroll",
+        "/v1/draft/plan",
+    ] {
+        let (code, _, _) = send_json(&internal, Method::POST, path, Some(WORKER_TOKEN), None).await;
+        assert_eq!(code, Code::NOT_FOUND, "internal router exposed {path}");
+    }
+}
+
+#[tokio::test]
+async fn t2_t3_t4_unified_channel_draft_promotion_demotion_and_anti_self_verify() {
+    let td = tempfile::tempdir().unwrap();
+    let pat_alice = "pmt_alice_0123456789abcdef0123456789";
+    let pat_bob = "pmt_bob___0123456789abcdef0123456789";
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    {
+        let mut st = host_state.lock().unwrap();
+        st.tokens.insert(
+            pat_alice.into(),
+            (
+                "alice".into(),
+                vec!["planner".into(), "draft_verifier".into()],
+            ),
+        );
+        st.tokens.insert(
+            pat_bob.into(),
+            ("bob".into(), vec!["trusted_verifier".into()]),
+        );
+    }
+    let host_url = spawn_mock_host(host_state.clone()).await;
+    let cfg = unified_test_app(td.path(), host_url, 10, false);
+    let internal = build_internal_router(cfg.clone());
+    let worker = build_worker_router(cfg);
+    let caps = &[("x-pm-capabilities", "allow-sorry,probe")];
+
+    // Enqueue one draft (allow_sorry=true) and one trusted L1 submitted by bob.
+    let (code, _, _) = send_json(
+        &internal,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(sample_lean_payload(
+            "draft-job-1",
+            "lean4:l1-draft",
+            "theorem goal : True := by sorry\n",
+            true,
+            Some("alice"),
+        )),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    // Reject allow_sorry=true on trusted lean4:l1.
+    let (code, _, _) = send_json(
+        &internal,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(sample_lean_payload(
+            "bad-trusted-sorry",
+            "lean4:l1",
+            "theorem goal : True := by sorry\n",
+            true,
+            Some("bob"),
+        )),
+    )
+    .await;
+    assert_eq!(code, Code::BAD_REQUEST);
+
+    let (code, _, _) = send_json(
+        &internal,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(sample_lean_payload(
+            "trusted-job-1",
+            "lean4:l1",
+            "theorem goal : True := by trivial\n",
+            false,
+            Some("bob"),
+        )),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    // Alice (draft_verifier): 1) probe -> pass; 2) initial negative canary -> fail (honest);
+    // 3) claims draft-job-1 (NEVER trusted-job-1!).
+    let (code, _, probe) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_alice),
+        caps,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(probe["request"]["request_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("probe-"));
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(pat_alice),
+        caps,
+        Some(make_receipt(&probe, "passed", None)),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, canary) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_alice),
+        caps,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, canary_payload) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/payload",
+        Some(pat_alice),
+        caps,
+        Some(json!({
+            "request_id": canary["request"]["request_id"],
+            "lease_id": canary["lease"]["lease_id"],
+        })),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(canary_payload["source"].as_str().unwrap().contains("sorry"));
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(pat_alice),
+        caps,
+        Some(make_receipt(&canary, "failed", Some("proof_rejected"))),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    // Now Alice receives draft-job-1; submitter_member_id must be stripped from payload.
+    let (code, _, draft_claim) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_alice),
+        caps,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(draft_claim["request"]["request_id"], "draft-job-1");
+    let (code, _, draft_payload) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/payload",
+        Some(pat_alice),
+        caps,
+        Some(json!({
+            "request_id": "draft-job-1",
+            "lease_id": draft_claim["lease"]["lease_id"],
+        })),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(draft_payload.get("submitter_member_id").is_none());
+    assert_eq!(draft_payload["allow_sorry"], true);
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(pat_alice),
+        caps,
+        Some(make_receipt(&draft_claim, "passed", None)),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    // Draft status has signed=null and draft_result.trusted=false.
+    let (code, _, draft_status) = send_json(
+        &internal,
+        Method::POST,
+        "/v1/status",
+        Some(HOST_TOKEN),
+        Some(json!({ "request_id": "draft-job-1" })),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(draft_status["signed"].is_null());
+    assert_eq!(draft_status["draft_result"]["trusted"], false);
+    assert_eq!(draft_status["draft_result"]["outcome"], "passed");
+
+    // Alice (still draft_verifier) MUST NOT claim trusted-job-1.
+    let (code, _, empty) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_alice),
+        caps,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(empty.is_null());
+
+    // Bob (trusted_verifier) passes probe + canary, but anti-self-verify blocks him
+    // from claiming his own submission `trusted-job-1`!
+    for (outcome, fc) in [("passed", None), ("failed", Some("proof_rejected"))] {
+        let (_, _, syn) = send_req(
+            &worker,
+            Method::POST,
+            "/v1/claim",
+            Some(pat_bob),
+            caps,
+            None,
+        )
+        .await;
+        let (code, _, _) = send_req(
+            &worker,
+            Method::POST,
+            "/v1/complete",
+            Some(pat_bob),
+            caps,
+            Some(make_receipt(&syn, outcome, fc)),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
+    let (code, _, bob_claim) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_bob),
+        caps,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(bob_claim.is_null(), "bob must not self-verify own proof");
+
+    // Promote Alice live to trusted_verifier -> requires trusted re-probe -> claims bob's trusted-job-1.
+    host_state.lock().unwrap().tokens.insert(
+        pat_alice.into(),
+        ("alice".into(), vec!["trusted_verifier".into()]),
+    );
+    // Force cache refresh by passing through /v1/draft/enroll (or waiting TTL); enroll does fresh auth.
+    let (code, _, enroll) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/draft/enroll",
+        Some(pat_alice),
+        caps,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(enroll["trusted"], true);
+    assert_eq!(enroll["ready"], false);
+
+    // Re-probe for trusted authority.
+    let (_, _, re_probe) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_alice),
+        caps,
+        None,
+    )
+    .await;
+    assert!(re_probe["request"]["request_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("probe-"));
+    send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(pat_alice),
+        caps,
+        Some(make_receipt(&re_probe, "passed", None)),
+    )
+    .await;
+
+    // Now Alice claims trusted-job-1!
+    let (code, _, trusted_claim) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_alice),
+        caps,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(trusted_claim["request"]["request_id"], "trusted-job-1");
+    let alice_wid = trusted_claim["lease"]["worker_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(alice_wid.starts_with("draft-"));
+
+    // Live demotion mid-flight MUST block renew and complete (zero escape window).
+    host_state.lock().unwrap().tokens.insert(
+        pat_alice.into(),
+        ("alice".into(), vec!["draft_verifier".into()]),
+    );
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/renew",
+        Some(pat_alice),
+        caps,
+        Some(json!({
+            "request_id": "trusted-job-1",
+            "lease_id": trusted_claim["lease"]["lease_id"],
+        })),
+    )
+    .await;
+    assert_eq!(code, Code::FORBIDDEN);
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(pat_alice),
+        caps,
+        Some(make_receipt(&trusted_claim, "passed", None)),
+    )
+    .await;
+    assert_eq!(code, Code::FORBIDDEN);
+
+    // Restore Alice's trust and finish signing -> signed receipt carries Alice's real worker_id!
+    host_state.lock().unwrap().tokens.insert(
+        pat_alice.into(),
+        ("alice".into(), vec!["trusted_verifier".into()]),
+    );
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(pat_alice),
+        caps,
+        Some(make_receipt(&trusted_claim, "passed", None)),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, trusted_status) = send_json(
+        &internal,
+        Method::POST,
+        "/v1/status",
+        Some(HOST_TOKEN),
+        Some(json!({ "request_id": "trusted-job-1" })),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(trusted_status["state"], "completed");
+    let receipt: Value =
+        serde_json::from_str(trusted_status["signed"]["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt["worker_id"], alice_wid);
+    assert_eq!(receipt["trusted"], true);
+    assert_eq!(receipt["outcome"], "passed");
+
+    // Idle trusted worker (Bob) falls back to draft queue when trusted queue is empty.
+    send_json(
+        &internal,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(sample_lean_payload(
+            "draft-job-2",
+            "lean4:l1-draft",
+            "theorem goal : True := by sorry\n",
+            true,
+            Some("alice"),
+        )),
+    )
+    .await;
+    let (code, _, bob_draft) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_bob),
+        caps,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(bob_draft["request"]["request_id"], "draft-job-2");
+}
+
+#[tokio::test]
+async fn t5_negative_canary_false_pass_quarantines_in_0ms_persists_and_notifies_host() {
+    let td = tempfile::tempdir().unwrap();
+    let pat_mallory = "pmt_mallory_0123456789abcdef01234567";
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    host_state.lock().unwrap().tokens.insert(
+        pat_mallory.into(),
+        ("mallory".into(), vec!["trusted_verifier".into()]),
+    );
+    let host_url = spawn_mock_host(host_state.clone()).await;
+    let cfg = unified_test_app(td.path(), host_url.clone(), 5, true);
+    let _internal = build_internal_router(cfg.clone());
+    let worker = build_worker_router(cfg);
+    let caps = &[("x-pm-capabilities", "allow-sorry,probe")];
+
+    // Pass initial probe.
+    let (_, _, probe) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_mallory),
+        caps,
+        None,
+    )
+    .await;
+    send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(pat_mallory),
+        caps,
+        Some(make_receipt(&probe, "passed", None)),
+    )
+    .await;
+
+    // Receive negative canary and falsely report `passed` -> 0ms quarantine!
+    let (_, _, canary) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_mallory),
+        caps,
+        None,
+    )
+    .await;
+    let mallory_wid = canary["lease"]["worker_id"].as_str().unwrap().to_owned();
+    let (code, _, body) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(pat_mallory),
+        caps,
+        Some(make_receipt(&canary, "passed", None)),
+    )
+    .await;
+    assert_eq!(code, Code::FORBIDDEN);
+    assert_eq!(body["error"], "worker_quarantined");
+
+    // Subsequent claim immediately returns 403.
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_mallory),
+        caps,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::FORBIDDEN);
+
+    // Wait briefly for async loopback Host quarantine notification.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(host_state.lock().unwrap().quarantines.len(), 1);
+    assert_eq!(
+        host_state.lock().unwrap().quarantines[0]["worker_id"],
+        mallory_wid
+    );
+
+    // Restart server from same state_dir -> quarantine persists and surfaces in /v1/stats!
+    let restarted = unified_test_app(td.path(), host_url, 5, true);
+    let restarted_internal = build_internal_router(restarted.clone());
+    let restarted_worker = build_worker_router(restarted);
+    let (code, _, _) = send_req(
+        &restarted_worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_mallory),
+        caps,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::FORBIDDEN);
+
+    let (code, _, stats) = send_json(
+        &restarted_internal,
+        Method::GET,
+        "/v1/stats",
+        Some(HOST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(stats["quarantined_workers"], 1);
+    assert_eq!(stats["workers"][0]["status"], "QUARANTINED");
+
+    // Admin unquarantine re-admits for fresh probing.
+    let (code, _, _) = send_json(
+        &restarted_internal,
+        Method::POST,
+        "/v1/workers/unquarantine",
+        Some(HOST_TOKEN),
+        Some(json!({ "worker_id": mallory_wid })),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, probe2) = send_req(
+        &restarted_worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_mallory),
+        caps,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(probe2["request"]["request_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("probe-"));
+}
+
+#[tokio::test]
+async fn t6_long_poll_claim_wakes_immediately_on_enqueue() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = static_test_app(td.path(), KEY_V1, None);
+    let internal = build_internal_router(cfg.clone());
+    let worker = build_worker_router(cfg);
+
+    let waiter = tokio::spawn({
+        let worker = worker.clone();
+        async move {
+            send_req(
+                &worker,
+                Method::POST,
+                "/v1/claim",
+                Some(WORKER_TOKEN),
+                &[("x-pm-wait-secs", "10")],
+                None,
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let started = std::time::Instant::now();
+    let (code, _, _) = send_json(
+        &internal,
+        Method::POST,
+        "/v1/enqueue",
+        Some(HOST_TOKEN),
+        Some(sample_job("lp-job-1", 'c')),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (claim_code, _, claimed) = timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("long poll woke up promptly")
+        .unwrap();
+    assert_eq!(claim_code, Code::OK);
+    assert_eq!(claimed["request"]["request_id"], "lp-job-1");
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn t7_t8_compat_draft_plan_and_queue_prune_completed() {
+    let td = tempfile::tempdir().unwrap();
+    let pat_legacy = "pmt_legacy_0123456789abcdef012345678";
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    host_state.lock().unwrap().tokens.insert(
+        pat_legacy.into(),
+        ("dave".into(), vec!["draft_verifier".into()]),
+    );
+    let host_url = spawn_mock_host(host_state).await;
+    let cfg = unified_test_app(td.path(), host_url, 0, true);
+    let internal = build_internal_router(cfg.clone());
+    let worker = build_worker_router(cfg);
+
+    // 1. Legacy v3.1 container without client-memory-mb fails probe with InfraFault -> flips send_memory_mb.
+    let (code, hdrs, plan1) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/draft/plan",
+        Some(pat_legacy),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(hdrs.contains_key("x-plan-file"));
+    assert!(plan1.get("memory_mb").is_none());
+    let (_, _, claimed1) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_legacy),
+        &[],
+        None,
+    )
+    .await;
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(pat_legacy),
+        &[],
+        Some(make_receipt(&claimed1, "infra_fault", Some("environment"))),
+    )
+    .await;
+    assert_eq!(code, Code::UNPROCESSABLE_ENTITY);
+
+    // Next probe includes memory_mb: 8192 and unlocks ready.
+    let (code, _, plan2) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/draft/plan",
+        Some(pat_legacy),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(plan2["memory_mb"], 8192);
+    let (_, _, claimed2) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_legacy),
+        &[],
+        None,
+    )
+    .await;
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(pat_legacy),
+        &[],
+        Some(make_receipt(&claimed2, "passed", None)),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    // Enqueue lean4:l1-draft; legacy container receives wire capability "lean4:l1" and completes cleanly.
+    send_json(
+        &internal,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(sample_lean_payload(
+            "compat-draft-1",
+            "lean4:l1-draft",
+            "theorem goal : True := by trivial\n",
+            false,
+            None,
+        )),
+    )
+    .await;
+    let (code, _, dplan) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/draft/plan",
+        Some(pat_legacy),
+        &[("x-pm-draft-capabilities", "client-memory-mb,allow-sorry")],
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(dplan["request"]["capability"], "lean4:l1");
+    assert!(dplan.get("memory_mb").is_none());
+    let (_, _, dclaim) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_legacy),
+        &[],
+        None,
+    )
+    .await;
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(pat_legacy),
+        &[],
+        Some(make_receipt(&dclaim, "passed", None)),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, dstatus) = send_json(
+        &internal,
+        Method::POST,
+        "/v1/status",
+        Some(HOST_TOKEN),
+        Some(json!({ "request_id": "compat-draft-1" })),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(dstatus["state"], "completed");
+    assert_eq!(dstatus["draft_result"]["outcome"], "passed");
+    assert_eq!(dstatus["draft_result"]["trusted"], false);
+    assert!(dstatus["draft_result"]["worker_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("draft-"));
+
+    // Verify QueueState::prune_completed removes old settled jobs while keeping active jobs.
+    let mut q = pm_verifier_contract::queue::QueueState::default();
+    let policy = pm_verifier_contract::queue::TrustPolicy::with_trusted_executor("w1").unwrap();
+    for i in 1..=5 {
+        let req = JobRequest {
+            schema_version: 1,
+            request_id: format!("prune-{i}"),
+            project_id: "p".into(),
+            bench_id: "lean4-proof".into(),
+            manifest_version: "1".into(),
+            work_id: format!("w-{i}"),
+            work_version: 1,
+            delivery_id: format!("d-{i}"),
+            capability: "lean4:l1".into(),
+            environment_id: "lean436".into(),
+            content_sha256: "a".repeat(64),
+        };
+        q.enqueue(req.clone()).unwrap();
+        if i <= 3 {
+            let lease = q
+                .claim("w1", &["lean4:l1".into()], 100 + i, 60)
+                .unwrap()
+                .unwrap();
+            let rec = pm_verifier_contract::protocol::Receipt::from_request_and_lease(
+                &req,
+                &lease,
+                pm_verifier_contract::protocol::Outcome::Passed,
+                None,
+                true,
+                None,
+            );
+            q.complete(rec, &policy, 100 + i).unwrap();
+        }
+    }
+    let pruned = q.prune_completed(200, 1000, 3);
+    assert_eq!(pruned, vec!["prune-1".to_owned(), "prune-2".to_owned()]);
+    assert_eq!(q.jobs.len(), 3);
+    assert_eq!(q.receipts.len(), 1);
+    assert!(q.jobs.contains_key("prune-4"));
+    assert!(q.jobs.contains_key("prune-5"));
+    q.validate_invariants().unwrap();
+    let _ = BTreeSet::<String>::new();
+    let _ = LeanPayload {
+        request: q.jobs["prune-4"].request.clone(),
+        source: String::new(),
+        signatures: vec![],
+        allowed_imports: BTreeSet::new(),
+        target_module: None,
+        allow_sorry: false,
+        submitter_member_id: None,
+    };
+}
+
+#[tokio::test]
+async fn auth_runs_before_body_extraction_and_static_worker_skips_cooldown() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = static_test_app(td.path(), KEY_V1, Some("k1"));
+    let router = build_router(cfg);
+
+    // Wrong-role tokens with incomplete/malformed JSON must get 401, never 422.
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/complete",
+        Some(HOST_TOKEN),
+        Some(json!({"outcome": "passed", "trusted": true})),
+    )
+    .await;
+    assert_eq!(code, Code::UNAUTHORIZED);
+
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue",
+        Some(WORKER_TOKEN),
+        Some(json!({"incomplete": true})),
+    )
+    .await;
+    assert_eq!(code, Code::UNAUTHORIZED);
+
+    // Static operator worker reporting infra_fault must NOT enter cooldown and
+    // must be able to immediately re-claim attempt 2 (required by dedicated lanes).
+    let job = sample_job("static-retry-1", 'c');
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue",
+        Some(HOST_TOKEN),
+        Some(serde_json::to_value(&job).unwrap()),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, first) =
+        send_json(&router, Method::POST, "/v1/claim", Some(WORKER_TOKEN), None).await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(first["lease"]["attempt"], 1);
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/complete",
+        Some(WORKER_TOKEN),
+        Some(make_receipt(&first, "infra_fault", Some("environment"))),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, second) =
+        send_json(&router, Method::POST, "/v1/claim", Some(WORKER_TOKEN), None).await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(
+        second["lease"]["attempt"], 2,
+        "static worker must immediately claim retry without volunteer cooldown"
+    );
+}
+
+#[tokio::test]
+async fn long_poll_claim_wakes_immediately_on_shutdown() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = static_test_app(td.path(), KEY_V1, Some("k1"));
+    let router = build_router(cfg.clone());
+    let shutdown_cfg = cfg.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        shutdown_cfg.shutting_down.store(true, Ordering::Release);
+        shutdown_cfg.shutdown.notify_waiters();
+    });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/claim")
+        .header(header::AUTHORIZATION, format!("Bearer {WORKER_TOKEN}"))
+        .header("x-pm-wait-secs", "20")
+        .body(Body::empty())
+        .unwrap();
+    let started = std::time::Instant::now();
+    let resp = router.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), Code::OK);
+    let bytes = to_bytes(resp.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        Value::Null
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "long-poll claim should wake promptly on shutdown, took {:?}",
+        started.elapsed()
+    );
+}
