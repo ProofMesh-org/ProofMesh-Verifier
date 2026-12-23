@@ -2,6 +2,8 @@
 import hashlib
 import hmac
 import json
+import os
+import time
 from pathlib import Path
 import secrets
 import shutil
@@ -18,6 +20,7 @@ def run_lanes(lean, worker, free_addr, start, stop, post):
     fixtures = Path(__file__).resolve().parents[1] / "rust/crates/pm-executor/tests/fixtures"
     lake = Path(lean).with_name("lake")
     for lane, cap in [
+        ("CLOSURE_V1", "closure-v1"),
         ("AXIOMS", "axioms"), ("L2", "l2"), ("BUILD_L1", "module-build"),
         ("BUILD_L2", "module-build"), ("CERTIFICATE", "certificate"),
     ]:
@@ -62,6 +65,18 @@ def run_lanes(lean, worker, free_addr, start, stop, post):
                 checker.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(fixtures / "certificate.sh", checker)
                 (root / "scenario").write_text("ok")
+
+            if lane == "CLOSURE_V1":
+                cache_dir = tempfile.TemporaryDirectory()
+                cache = Path(cache_dir.name).resolve()
+                env["PM_CLOSURE_CACHE"] = str(cache)
+                path = os.environ.get("PM_CLOSURE_FIXTURE", Path(__file__).with_name("closure.json"))
+                doc = json.loads(Path(path).read_text())
+                doc.update(toolchain=pin, manifest=manifest, revision="a" * 40)
+                target = None
+                signatures = [doc["signature"]]
+                imports = doc["allowed_imports"]
+                source = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
 
             def payload_for(rid, code):
                 job = dict(schema_version=1, request_id=rid, project_id="alpha", work_id="demo",
@@ -117,8 +132,23 @@ def run_lanes(lean, worker, free_addr, start, stop, post):
                 if lane == "L2":
                     once(dict(env, PM_VERIFY_TOOLKIT_BIN=""), success=False)
                 assert status("ok")["attempts"] == 0
+                started = time.monotonic()
                 once(env)
                 receipt = check("ok", "passed", 1)
+                if lane == "CLOSURE_V1":
+                    cold = time.monotonic() - started
+                    def objects():
+                        return {p: p.stat().st_mtime_ns for p in cache.rglob("*.olean")}
+                    before = objects()
+                    assert len(before) == len(doc["modules"])
+                    post(addr, "enqueue-lean", payload_for("warm", source), submit)
+                    started = time.monotonic()
+                    once(env)
+                    warm = check("warm", "passed", 1)
+                    assert receipt["detail"].startswith("sha256:") and len(receipt["detail"]) == 71
+                    assert warm["detail"] == receipt["detail"]
+                    assert objects() == before
+                    print(f"closure cold {cold:.3f}s warm {time.monotonic()-started:.3f}s", flush=True)
                 if lane == "L2":
                     assert (root / "guard-called").exists()
                 if lane.startswith("BUILD_"):
@@ -135,6 +165,8 @@ def run_lanes(lean, worker, free_addr, start, stop, post):
                 if lane == "CERTIFICATE":
                     (root / "scenario").write_text("reject")
                 bad = source.replace("trivial", "sorry") if lane == "AXIOMS" else source + "\n"
+                if lane == "CLOSURE_V1":
+                    bad = json.dumps(dict(doc, revision="b" * 40))
                 post(addr, "enqueue-lean", payload_for("negative", bad), submit)
                 once(env)
                 if lane == "AXIOMS":
@@ -149,3 +181,5 @@ def run_lanes(lean, worker, free_addr, start, stop, post):
                 print(lane, "bound pass, replay, isolation and negative case OK", flush=True)
             finally:
                 stop(proc)
+                if lane == "CLOSURE_V1":
+                    cache_dir.cleanup()

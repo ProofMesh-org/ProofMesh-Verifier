@@ -329,4 +329,23 @@ mod tests {
         });
         assert!(serde_json::from_value::<LeanPayload>(with_lean_path).is_err());
     }
+
+    #[test]
+    fn closure_payload_requires_its_dedicated_shape_and_disallows_drafts() {
+        let source = r#"{"policy":"closure-v1"}"#;
+        let mut payload = sample_payload("closure-job", source);
+        payload.request.capability = "lean4:closure-v1".into();
+        payload.signatures = vec!["theorem exported : True".into()];
+        payload.allowed_imports.clear();
+        payload.validate().unwrap();
+
+        payload.allow_sorry = true;
+        assert!(payload.validate().is_err());
+        payload.allow_sorry = false;
+        payload.target_module = Some("PmClosure.Consumer".into());
+        assert!(payload.validate().is_err());
+        payload.target_module = None;
+        payload.signatures.clear();
+        assert!(payload.validate().is_err());
+    }
 }

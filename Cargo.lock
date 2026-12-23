@@ -775,6 +775,7 @@ version = "4.1.0"
 dependencies = [
  "libc",
  "pm-domain",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",

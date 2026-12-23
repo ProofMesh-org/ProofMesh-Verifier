@@ -486,6 +486,38 @@ fn lean_plan_deserializes_allowed_imports_and_enforces_scope() {
 }
 
 #[test]
+fn closure_plan_requires_explicit_dedicated_worker_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = r#"{"policy":"closure-v1"}"#;
+    let req = sample_req("lean4:closure-v1", src.as_bytes());
+    let doc = json!({
+        "request": req,
+        "source": src,
+        "signatures": ["theorem exported : True"],
+        "allowed_imports": [],
+        "lean": dir.path().join("lean"),
+        "directory": dir.path(),
+        "revision": "a".repeat(40),
+        "toolchain": "leanprover/lean4:v4.36.0",
+        "manifest_sha256": "b".repeat(64)
+    });
+    let Plan::Lean(plan) = serde_json::from_value::<Plan>(doc).unwrap() else {
+        panic!("expected LeanPlan");
+    };
+    let generic = test_cfg(dir.path().to_path_buf(), None, Some("runner-v1"), None);
+    assert!(!validate_lean_plan(&plan, &req, &generic));
+    let capability_only = test_cfg(
+        dir.path().to_path_buf(),
+        Some("lean4:closure-v1"),
+        Some("runner-v1"),
+        None,
+    );
+    // This test config has no loaded specialized lane; matching the string
+    // alone must not let a generic worker execute closure requests.
+    assert!(!validate_lean_plan(&plan, &req, &capability_only));
+}
+
+#[test]
 fn runner_result_validation_enforces_hashes_and_binding() {
     let req = sample_req("lab725:holdout-check", b"payload");
     let digest = "a".repeat(64);
