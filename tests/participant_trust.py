@@ -129,7 +129,7 @@ if __name__ == "__main__":
                          attempt=first["attempt"], outcome="infra_fault", trusted=False,
                          failure_class="environment")
             post(worker_url, "/v1/complete", pat, fault, 200)
-            post(worker_url, "/v1/draft/plan", pat, expected=204)
+            post(worker_url, "/v1/draft/plan", pat, expected=429)
             pat, peer = peer, pat
             worker_id = post(worker_url, "/v1/draft/enroll", pat)[0]["worker_id"]
             run_plan()
