@@ -181,7 +181,7 @@ pub fn run(options: Options, shared: bool) -> Result<(), Error> {
         memory_mb,
         limits: Limits {
             timeout: Duration::from_secs(180),
-            address_space_bytes: 16 << 30,
+            address_space_bytes: pm_executor::UNLIMITED_ADDRESS_SPACE,
             output_bytes: 1024 * 1024,
         },
     };

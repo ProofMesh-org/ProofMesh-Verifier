@@ -1,14 +1,19 @@
-use super::plan::DEFAULT_LEAN_MEMORY_MB;
+use super::plan::{
+    effective_lean_threads, failure_class_for_non_diag, DEFAULT_LEAN_MEMORY_MB,
+    DEFAULT_LEAN_TIMEOUT_SECS,
+};
 use super::{
     compute_renew_interval, parse_local_lean_config, parse_runner_allowlist_env,
     parse_runner_max_mem_bytes,
     plan::{
-        execute_runner, parse_runner_result, validate_lean_plan, validate_runner_plan,
-        LocalLeanConfig, Plan, RemoteLeanPayload, RunnerPlan, MATHLIB_LEAN_MEMORY_MB,
+        dispatch_plan, execute_runner, parse_runner_result, validate_lean_plan,
+        validate_runner_plan, LeanPlan, LocalLeanConfig, Plan, RemoteLeanPayload, RunnerPlan,
+        MATHLIB_LEAN_MEMORY_MB,
     },
     run_loop, tick, Options, ServiceConfig, ServiceError, TickOutcome,
     DEFAULT_RUNNER_MAX_MEM_BYTES,
 };
+use pm_domain::ExecutionClass;
 use pm_verifier_contract::protocol::{ExecutionLease, FailureClass, Outcome, Receipt, Request};
 use reqwest::blocking::Client;
 use serde_json::json;
@@ -795,13 +800,32 @@ fn local_lean_config_rejects_partial_or_invalid_and_accepts_full_baseline() {
         "PM_VERIFY_PROJECT_REVISION" => Ok(Some(rev.clone())),
         _ => Ok(None),
     };
+    let default_cfg = parse_local_lean_config(default_memory).unwrap().unwrap();
+    assert_eq!(default_cfg.memory_mb, DEFAULT_LEAN_MEMORY_MB);
+    assert_eq!(default_cfg.timeout_secs, DEFAULT_LEAN_TIMEOUT_SECS);
+    assert_eq!(default_cfg.timeout_secs, 180);
+    assert!(default_cfg.threads >= 1);
+
+    let custom_threads = |name: &'static str| match name {
+        "PM_VERIFY_LEAN_THREADS" => Ok(Some("4".to_owned())),
+        _ => default_memory(name),
+    };
     assert_eq!(
-        parse_local_lean_config(default_memory)
+        parse_local_lean_config(custom_threads)
             .unwrap()
             .unwrap()
-            .memory_mb,
-        DEFAULT_LEAN_MEMORY_MB
+            .threads,
+        4
     );
+
+    let zero_threads = |name: &'static str| match name {
+        "PM_VERIFY_LEAN_THREADS" => Ok(Some("0".to_owned())),
+        _ => default_memory(name),
+    };
+    assert!(matches!(
+        parse_local_lean_config(zero_threads),
+        Err(ServiceError::Config(_))
+    ));
 
     let mathlib_payload = RemoteLeanPayload {
         request: sample_req("lean4:l1", b"mathlib"),
@@ -818,13 +842,14 @@ fn local_lean_config_rejects_partial_or_invalid_and_accepts_full_baseline() {
         revision: "b".repeat(40),
         toolchain: "leanprover/lean4:v4.36.0".into(),
         manifest_sha256: "a".repeat(64),
-        timeout_secs: 60,
+        timeout_secs: DEFAULT_LEAN_TIMEOUT_SECS,
         memory_mb: DEFAULT_LEAN_MEMORY_MB,
+        threads: 4,
     };
-    assert_eq!(
-        local.build_plan(mathlib_payload).memory_mb,
-        MATHLIB_LEAN_MEMORY_MB
-    );
+    let built = local.build_plan(mathlib_payload);
+    assert_eq!(built.memory_mb, MATHLIB_LEAN_MEMORY_MB);
+    assert_eq!(built.timeout_secs, 180);
+    assert_eq!(built.threads, 4);
 }
 
 #[test]
@@ -897,8 +922,9 @@ fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
         revision: "b".repeat(40),
         toolchain: "leanprover/lean4:v4.36.0".into(),
         manifest_sha256: "a".repeat(64),
-        timeout_secs: 60,
+        timeout_secs: DEFAULT_LEAN_TIMEOUT_SECS,
         memory_mb: 1024,
+        threads: 2,
     });
     cfg.base = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
     let client = Client::builder()
@@ -1056,4 +1082,177 @@ fn long_poll_claim_stops_promptly_when_stop_requested() {
     );
     stopper.join().unwrap();
     drop(server);
+}
+
+#[test]
+fn effective_lean_threads_respects_cgroup_quota_and_bounds() {
+    assert_eq!(effective_lean_threads(0, None), 1);
+    assert_eq!(effective_lean_threads(12, None), 12);
+    assert_eq!(effective_lean_threads(64, None), 16);
+    assert_eq!(effective_lean_threads(24, Some("max 100000")), 16);
+    assert_eq!(effective_lean_threads(24, Some("400000 100000")), 4);
+    assert_eq!(effective_lean_threads(24, Some("550000 100000")), 6);
+    assert_eq!(effective_lean_threads(2, Some("800000 100000")), 2);
+}
+
+#[test]
+fn non_diag_lean_failures_preserve_timeout_and_resource_limit_classes() {
+    assert_eq!(
+        failure_class_for_non_diag(
+            Some(ExecutionClass::ResourceLimit),
+            "probe exceeded its time budget"
+        ),
+        FailureClass::Timeout
+    );
+    assert_eq!(
+        failure_class_for_non_diag(
+            Some(ExecutionClass::ResourceLimit),
+            "verification deadline exceeded"
+        ),
+        FailureClass::Timeout
+    );
+    assert_eq!(
+        failure_class_for_non_diag(
+            Some(ExecutionClass::ResourceLimit),
+            "INTERNAL PANIC: out of memory"
+        ),
+        FailureClass::ResourceLimit
+    );
+    assert_eq!(
+        failure_class_for_non_diag(Some(ExecutionClass::Transport), "probe cancelled"),
+        FailureClass::Timeout
+    );
+    assert_eq!(
+        failure_class_for_non_diag(Some(ExecutionClass::EnvFault), "missing lean binary"),
+        FailureClass::Environment
+    );
+    assert_eq!(
+        failure_class_for_non_diag(None, "unknown"),
+        FailureClass::Environment
+    );
+}
+
+#[test]
+fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = b"{\"packages\":[]}";
+    let manifest_sha = hex::encode(Sha256::digest(manifest));
+    let rev = "c".repeat(40);
+    let toolchain = "leanprover/lean4:v4.36.0";
+    fs::write(dir.path().join("lean-toolchain"), toolchain).unwrap();
+    fs::write(dir.path().join("lake-manifest.json"), manifest).unwrap();
+    fs::write(dir.path().join(".proofmesh-revision"), &rev).unwrap();
+
+    // Stub 1: asserts -j 3 is passed and ulimit -v is NOT lowered to 16 GiB, then passes.
+    let ok_stub = dir.path().join("lean-ok.sh");
+    fs::write(
+        &ok_stub,
+        concat!(
+            "#!/bin/sh\n",
+            "case \"$*\" in\n",
+            "  *\"-j 3\"*) ;;\n",
+            "  *) echo \"missing -j 3 in $*\" >&2; exit 2 ;;\n",
+            "esac\n",
+            "ulim=$(ulimit -v)\n",
+            "if [ \"$ulim\" = \"16777216\" ]; then echo \"unexpected 16GiB RLIMIT_AS\" >&2; exit 3; fi\n",
+            "echo \"'goal' does not depend on any axioms\"\n",
+            "echo \"ProofMeshSelfcheckLean:4.36.0\"\n",
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ok_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let src = "theorem goal : True := by trivial\n";
+    let req = Request {
+        capability: "lean4:l1".into(),
+        environment_id: "lean436".into(),
+        content_sha256: hex::encode(Sha256::digest(src.as_bytes())),
+        ..sample_req("lean4:l1", src.as_bytes())
+    };
+    let cfg = test_cfg(
+        dir.path().to_path_buf(),
+        Some("lean4:l1"),
+        Some("lean436"),
+        None,
+    );
+    let plan = LeanPlan {
+        request: req.clone(),
+        source: src.into(),
+        signatures: vec!["theorem goal : True".into()],
+        allowed_imports: BTreeSet::new(),
+        lake: None,
+        target_module: None,
+        lean: ok_stub,
+        directory: dir.path().to_path_buf(),
+        revision: rev.clone(),
+        toolchain: toolchain.into(),
+        manifest_sha256: manifest_sha.clone(),
+        timeout_secs: 5,
+        memory_mb: 1024,
+        threads: 3,
+        allow_sorry: false,
+    };
+    let stop = AtomicBool::new(false);
+    let (outcome, class, detail) = dispatch_plan(Plan::Lean(plan), &req, &cfg, &stop);
+    assert_eq!((outcome, class), (Outcome::Passed, None), "{detail:?}");
+
+    // Stub 2: OOM abort -> FailureClass::ResourceLimit (NOT Environment).
+    let oom_stub = dir.path().join("lean-oom.sh");
+    fs::write(
+        &oom_stub,
+        "#!/bin/sh\necho 'INTERNAL PANIC: out of memory' >&2\nexit 134\n",
+    )
+    .unwrap();
+    fs::set_permissions(&oom_stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let oom_plan = LeanPlan {
+        request: req.clone(),
+        source: src.into(),
+        signatures: vec!["theorem goal : True".into()],
+        allowed_imports: BTreeSet::new(),
+        lake: None,
+        target_module: None,
+        lean: oom_stub,
+        directory: dir.path().to_path_buf(),
+        revision: rev.clone(),
+        toolchain: toolchain.into(),
+        manifest_sha256: manifest_sha.clone(),
+        timeout_secs: 5,
+        memory_mb: 1024,
+        threads: 2,
+        allow_sorry: false,
+    };
+    let (outcome, class, detail) = dispatch_plan(Plan::Lean(oom_plan), &req, &cfg, &stop);
+    assert_eq!(
+        (outcome, class),
+        (Outcome::InfraFault, Some(FailureClass::ResourceLimit)),
+        "{detail:?}"
+    );
+
+    // Stub 3: Timeout -> FailureClass::Timeout (NOT Environment).
+    let slow_stub = dir.path().join("lean-slow.sh");
+    fs::write(&slow_stub, "#!/bin/sh\n/bin/sleep 10\n").unwrap();
+    fs::set_permissions(&slow_stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let slow_plan = LeanPlan {
+        request: req.clone(),
+        source: src.into(),
+        signatures: vec!["theorem goal : True".into()],
+        allowed_imports: BTreeSet::new(),
+        lake: None,
+        target_module: None,
+        lean: slow_stub,
+        directory: dir.path().to_path_buf(),
+        revision: rev,
+        toolchain: toolchain.into(),
+        manifest_sha256: manifest_sha,
+        timeout_secs: 1,
+        memory_mb: 1024,
+        threads: 2,
+        allow_sorry: false,
+    };
+    let (outcome, class, detail) = dispatch_plan(Plan::Lean(slow_plan), &req, &cfg, &stop);
+    assert_eq!(
+        (outcome, class),
+        (Outcome::InfraFault, Some(FailureClass::Timeout)),
+        "{detail:?}"
+    );
 }
