@@ -3,8 +3,8 @@ use super::plan::{
     DEFAULT_LEAN_TIMEOUT_SECS,
 };
 use super::{
-    compute_renew_interval, parse_local_lean_config, parse_runner_allowlist_env,
-    parse_runner_max_mem_bytes,
+    compute_renew_interval, encode_display_name_header, parse_local_lean_config,
+    parse_runner_allowlist_env, parse_runner_max_mem_bytes,
     plan::{
         dispatch_plan, execute_runner, parse_runner_result, validate_lean_plan,
         validate_runner_plan, LeanPlan, LocalLeanConfig, Plan, RemoteLeanPayload, RunnerPlan,
@@ -19,7 +19,7 @@ use reqwest::blocking::Client;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
@@ -60,6 +60,7 @@ fn test_cfg(
         base: reqwest::Url::parse("http://127.0.0.1:8791/").unwrap(),
         token: "worker-token-0123456789abcdef01234567".into(),
         worker_id: "worker-1".into(),
+        display_name_header: None,
         capability: capability.map(ToOwned::to_owned),
         environment: environment.map(ToOwned::to_owned),
         plans: Some(plans),
@@ -74,17 +75,28 @@ fn test_cfg(
     }
 }
 
-fn read_http_req(stream: std::net::TcpStream) -> (String, Vec<u8>, std::net::TcpStream) {
+fn read_http_req(
+    stream: std::net::TcpStream,
+) -> (
+    String,
+    Vec<u8>,
+    BTreeMap<String, String>,
+    std::net::TcpStream,
+) {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
     let path = line.split_whitespace().nth(1).unwrap().to_owned();
     let mut len = 0usize;
+    let mut headers = BTreeMap::new();
     loop {
         line.clear();
         reader.read_line(&mut line).unwrap();
         if line == "\r\n" {
             break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
         }
         if let Some((_, v)) = line
             .split_once(':')
@@ -97,7 +109,7 @@ fn read_http_req(stream: std::net::TcpStream) -> (String, Vec<u8>, std::net::Tcp
     if len > 0 {
         reader.read_exact(&mut body).unwrap();
     }
-    (path, body, reader.into_inner())
+    (path, body, headers, reader.into_inner())
 }
 
 fn write_http_json(stream: &mut std::net::TcpStream, status: &str, payload: &serde_json::Value) {
@@ -112,12 +124,17 @@ fn write_http_json(stream: &mut std::net::TcpStream, status: &str, payload: &ser
 
 #[test]
 fn options_parse_accepts_service_flags_and_rejects_secrets_or_duplicates() {
+    let empty_name =
+        Options::parse(["--display-name", ""].into_iter().map(ToOwned::to_owned)).unwrap();
+    assert_eq!(empty_name.display_name.as_deref(), Some(""));
     let opts = Options::parse(
         [
             "--url",
             "http://127.0.0.1:8791",
             "--worker-id",
             "w-1",
+            "--display-name",
+            "Ada Lovelace",
             "--capability",
             "lean4:l1",
             "--environment",
@@ -132,6 +149,7 @@ fn options_parse_accepts_service_flags_and_rejects_secrets_or_duplicates() {
     )
     .unwrap();
     assert_eq!(opts.worker_id.as_deref(), Some("w-1"));
+    assert_eq!(opts.display_name.as_deref(), Some("Ada Lovelace"));
     assert_eq!(opts.capability.as_deref(), Some("lean4:l1"));
     assert_eq!(opts.environment.as_deref(), Some("lean436"));
     assert_eq!(opts.poll_ms, Some(250));
@@ -145,6 +163,52 @@ fn options_parse_accepts_service_flags_and_rejects_secrets_or_duplicates() {
             .map(ToOwned::to_owned),
     );
     assert!(dup.is_err());
+}
+
+#[test]
+fn display_name_is_sent_on_first_successful_pat_claim_only() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let mut values = Vec::new();
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            let (_, _, headers, mut stream) = read_http_req(stream);
+            values.push(headers.get("x-pm-display-name-hex").cloned());
+            write_http_json(&mut stream, "200 OK", &json!(null));
+        }
+        values
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_cfg(dir.path().to_path_buf(), None, None, None);
+    cfg.base = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
+    cfg.token = "pmt_test-personal-token".into();
+    cfg.display_name_header = Some(encode_display_name_header("  Ada\nLovelace  "));
+    let client = Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    assert_eq!(tick(&client, &mut cfg, &stop, false), Ok(TickOutcome::Idle));
+    assert_eq!(tick(&client, &mut cfg, &stop, false), Ok(TickOutcome::Idle));
+    assert_eq!(
+        server.join().unwrap(),
+        vec![Some("4164614c6f76656c616365".into()), None]
+    );
+}
+
+#[test]
+fn display_name_normalization_truncates_after_trim_and_marks_empty() {
+    assert_eq!(encode_display_name_header(" \u{0007}\tAda \n"), "416461");
+    assert_eq!(encode_display_name_header("\u{0007}\u{0008}"), "-");
+    assert_eq!(
+        encode_display_name_header(&format!("{}x", " ".repeat(80))),
+        "78"
+    );
+    assert_eq!(
+        encode_display_name_header(&"é".repeat(65)),
+        hex::encode("é".repeat(64))
+    );
 }
 
 #[test]
@@ -617,7 +681,7 @@ fn lease_renewer_renews_during_slow_runner_job() {
         let mut completed_outcome = None;
         for _ in 0..10 {
             let (stream, _) = listener.accept().unwrap();
-            let (path, body, mut stream) = read_http_req(stream);
+            let (path, body, _, mut stream) = read_http_req(stream);
             let reply = match path.as_str() {
                 "/v1/claim" => json!({ "request": req_clone, "lease": lease_clone }),
                 "/v1/renew" => {
@@ -655,7 +719,7 @@ fn lease_renewer_renews_during_slow_runner_job() {
         .build()
         .unwrap();
     let stop = Arc::new(AtomicBool::new(false));
-    let outcome = tick(&client, &cfg, &stop, false).unwrap();
+    let outcome = tick(&client, &mut cfg, &stop, false).unwrap();
     assert_eq!(outcome, TickOutcome::Processed);
     let (renew_count, completed_outcome) = server.join().unwrap();
     assert!(renew_count >= 1, "expected at least one /v1/renew call");
@@ -702,7 +766,7 @@ fn daemon_survives_409_conflict_on_complete_and_continues_polling() {
         let mut completes = Vec::new();
         for _ in 0..6 {
             let (stream, _) = listener.accept().unwrap();
-            let (path, body, mut stream) = read_http_req(stream);
+            let (path, body, _, mut stream) = read_http_req(stream);
             match path.as_str() {
                 "/v1/claim" => {
                     claims += 1;
@@ -749,7 +813,7 @@ fn daemon_survives_409_conflict_on_complete_and_continues_polling() {
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
-    run_loop(&client, &cfg, &stop).unwrap();
+    run_loop(&client, &mut cfg, &stop).unwrap();
     let completes = server.join().unwrap();
     assert_eq!(completes, vec!["stale-job-1", "good-job-2"]);
     assert!(cfg.heartbeat_file.is_file());
@@ -890,7 +954,7 @@ fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
     let server = thread::spawn(move || {
         for expected in ["/v1/claim", "/v1/payload"] {
             let (stream, _) = listener.accept().unwrap();
-            let (path, _, mut stream) = read_http_req(stream);
+            let (path, _, _, mut stream) = read_http_req(stream);
             assert_eq!(path, expected);
             if path == "/v1/claim" {
                 write_http_json(
@@ -933,7 +997,7 @@ fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
         .unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     assert_eq!(
-        tick(&client, &cfg, &stop, false),
+        tick(&client, &mut cfg, &stop, false),
         Err(ServiceError::LeaseLost)
     );
     server.join().unwrap();
@@ -949,7 +1013,7 @@ fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
         let mut completed_outcome = None;
         for _ in 0..3 {
             let (stream, _) = listener2.accept().unwrap();
-            let (path, body, mut stream) = read_http_req(stream);
+            let (path, body, _, mut stream) = read_http_req(stream);
             match path.as_str() {
                 "/v1/claim" => write_http_json(
                     &mut stream,
@@ -988,7 +1052,7 @@ fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
     });
     cfg.base = reqwest::Url::parse(&format!("http://{addr2}/")).unwrap();
     assert_eq!(
-        tick(&client, &cfg, &stop, false),
+        tick(&client, &mut cfg, &stop, false),
         Ok(TickOutcome::Processed)
     );
     let (saw_payload, outcome) = server2.join().unwrap();
@@ -1055,7 +1119,7 @@ fn long_poll_claim_stops_promptly_when_stop_requested() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         if let Ok((stream, _)) = listener.accept() {
-            let (_path, _body, _stream) = read_http_req(stream);
+            let (_path, _body, _, _stream) = read_http_req(stream);
             // Hold the connection open without responding, simulating a 20s long poll.
             thread::sleep(Duration::from_secs(3));
         }
@@ -1074,7 +1138,7 @@ fn long_poll_claim_stops_promptly_when_stop_requested() {
         stop_trigger.store(true, Ordering::Release);
     });
     let started = Instant::now();
-    assert_eq!(run_loop(&client, &cfg, &stop), Ok(()));
+    assert_eq!(run_loop(&client, &mut cfg, &stop), Ok(()));
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "run_loop should exit promptly on stop during long-poll, took {:?}",

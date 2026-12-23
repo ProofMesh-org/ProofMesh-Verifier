@@ -100,6 +100,7 @@ pub struct Options {
     pub url: Option<String>,
     pub plans: Option<PathBuf>,
     pub worker_id: Option<String>,
+    pub display_name: Option<String>,
     pub capability: Option<String>,
     pub environment: Option<String>,
     pub poll_ms: Option<u64>,
@@ -116,12 +117,13 @@ impl Options {
             }
             let value = args
                 .next()
-                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                .filter(|s| !s.starts_with('-') && (!s.is_empty() || flag == "--display-name"))
                 .ok_or(ServiceError::Config("missing or invalid flag value"))?;
             match flag.as_str() {
                 "--url" => options.url = Some(value),
                 "--plans" => options.plans = Some(PathBuf::from(value)),
                 "--worker-id" => options.worker_id = Some(value),
+                "--display-name" => options.display_name = Some(value),
                 "--capability" => options.capability = Some(value),
                 "--environment" => options.environment = Some(value),
                 "--poll-ms" => {
@@ -147,6 +149,7 @@ struct ServiceConfig {
     base: reqwest::Url,
     token: String,
     worker_id: String,
+    display_name_header: Option<String>,
     capability: Option<String>,
     environment: Option<String>,
     plans: Option<PathBuf>,
@@ -181,6 +184,21 @@ impl ServiceConfig {
         }
 
         let token = load_worker_token()?;
+        let display_name = match options.display_name {
+            Some(v) => Some(v),
+            None => match env::var("PM_VERIFY_DISPLAY_NAME") {
+                Ok(v) => Some(v),
+                Err(env::VarError::NotPresent) => None,
+                Err(env::VarError::NotUnicode(_)) => {
+                    return Err(ServiceError::Config("non-UTF-8 env var"))
+                }
+            },
+        };
+        let display_name_header = if token.starts_with("pmt_") {
+            display_name.map(|v| encode_display_name_header(&v))
+        } else {
+            None
+        };
 
         let worker_id = match options.worker_id {
             Some(v) => v,
@@ -292,6 +310,7 @@ impl ServiceConfig {
             base,
             token,
             worker_id,
+            display_name_header,
             capability,
             environment,
             plans,
@@ -304,6 +323,16 @@ impl ServiceConfig {
             runner_max_mem_bytes,
             heartbeat_file,
         })
+    }
+}
+
+fn encode_display_name_header(value: &str) -> String {
+    let filtered: String = value.chars().filter(|c| !c.is_control()).collect();
+    let cleaned: String = filtered.trim().chars().take(64).collect();
+    if cleaned.is_empty() {
+        "-".to_owned()
+    } else {
+        hex::encode(cleaned.as_bytes())
     }
 }
 
@@ -715,7 +744,7 @@ fn fetch_remote_lean_payload(
 
 fn tick(
     client: &Client,
-    cfg: &ServiceConfig,
+    cfg: &mut ServiceConfig,
     stop: &Arc<AtomicBool>,
     long_poll: bool,
 ) -> Result<TickOutcome, ServiceError> {
@@ -736,6 +765,9 @@ fn tick(
         .map_err(|_| ServiceError::Config("invalid complete endpoint"))?;
 
     let mut claim = client.post(claim_url);
+    if let Some(name) = &cfg.display_name_header {
+        claim = claim.header("x-pm-display-name-hex", name);
+    }
     if cfg.specialized.is_some() {
         claim = claim
             .header(
@@ -779,10 +811,12 @@ fn tick(
         claim_req.send().map_err(|_| ServiceError::Transport)?
     };
     let claim_resp = check_status(claim_resp)?;
-    let Some(Claim { lease, request }) = claim_resp
+    let parsed = claim_resp
         .json::<Option<Claim>>()
-        .map_err(|_| ServiceError::Decode("claim"))?
-    else {
+        .map_err(|_| ServiceError::Decode("claim"))?;
+    // A shared PAT must not reassert its name on every poll, even when idle.
+    cfg.display_name_header = None;
+    let Some(Claim { lease, request }) = parsed else {
         return Ok(TickOutcome::Idle);
     };
 
@@ -916,7 +950,7 @@ fn install_signal_handlers() -> Result<(), ServiceError> {
 
 fn run_loop(
     client: &Client,
-    cfg: &ServiceConfig,
+    cfg: &mut ServiceConfig,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), ServiceError> {
     touch_heartbeat(&cfg.heartbeat_file);
@@ -950,7 +984,7 @@ fn run_loop(
 }
 
 pub fn run(options: Options, continuous: bool) -> Result<(), ServiceError> {
-    let cfg = ServiceConfig::load(options)?;
+    let mut cfg = ServiceConfig::load(options)?;
     install_signal_handlers()?;
     let client = Client::builder()
         .timeout(Duration::from_secs(35))
@@ -960,9 +994,9 @@ pub fn run(options: Options, continuous: bool) -> Result<(), ServiceError> {
     let stop = Arc::new(AtomicBool::new(false));
 
     if !continuous {
-        let _ = tick(&client, &cfg, &stop, false)?;
+        let _ = tick(&client, &mut cfg, &stop, false)?;
         return Ok(());
     }
 
-    run_loop(&client, &cfg, &stop)
+    run_loop(&client, &mut cfg, &stop)
 }

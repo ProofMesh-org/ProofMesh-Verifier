@@ -120,7 +120,7 @@ pub async fn draft_plan(State(cfg): State<App>, headers: HeaderMap) -> Result<Re
     }
 
     let Some(dispatch) =
-        claim_once_for_worker(&cfg, &identity, &headers, supports_allow_sorry).await?
+        claim_once_for_worker(&cfg, &identity, &headers, supports_allow_sorry, None).await?
     else {
         return Ok(Code::NO_CONTENT.into_response());
     };

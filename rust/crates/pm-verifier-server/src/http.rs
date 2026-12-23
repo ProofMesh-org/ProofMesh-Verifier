@@ -216,6 +216,38 @@ fn worker_supports_allow_sorry(headers: &HeaderMap, identity: &WorkerIdentity) -
     false
 }
 
+/// Decode the optional UTF-8 hex display-name wire value. A missing header
+/// leaves the current value alone; `-` explicitly clears it.
+fn claim_display_name(
+    headers: &HeaderMap,
+    identity: &WorkerIdentity,
+) -> Result<Option<Option<String>>, ApiError> {
+    let mut values = headers.get_all("x-pm-display-name-hex").iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if identity.is_static || values.next().is_some() {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_display_name"));
+    }
+    let wire = value.as_bytes();
+    if wire.len() > 512 {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_display_name"));
+    }
+    if wire == b"-" {
+        return Ok(Some(None));
+    }
+    let decoded =
+        hex::decode(wire).map_err(|_| ApiError::new(Code::BAD_REQUEST, "invalid_display_name"))?;
+    let decoded = String::from_utf8(decoded)
+        .map_err(|_| ApiError::new(Code::BAD_REQUEST, "invalid_display_name"))?;
+    let cleaned: String = decoded.chars().filter(|c| !c.is_control()).collect();
+    let cleaned = cleaned.trim();
+    if cleaned.chars().count() > 64 {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_display_name"));
+    }
+    Ok(Some((!cleaned.is_empty()).then(|| cleaned.to_owned())))
+}
+
 pub async fn run_blocking<T, F>(cfg: App, f: F) -> Result<T, ApiError>
 where
     T: Send + 'static,
@@ -485,6 +517,7 @@ pub async fn claim_once_for_worker(
     identity: &WorkerIdentity,
     headers: &HeaderMap,
     supports_allow_sorry: bool,
+    display_name: Option<Option<String>>,
 ) -> Result<Option<ClaimedDispatch>, ApiError> {
     if cfg.quarantine.is_quarantined(&identity.worker_id) {
         return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
@@ -498,6 +531,9 @@ pub async fn claim_once_for_worker(
         let Some(w) = reg.touch(identity, t) else {
             return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_workers"));
         };
+        if let Some(name) = display_name {
+            w.display_name = name;
+        }
         if w.is_cooling(t) {
             (true, None, false)
         } else if let Some(existing) = w.synthetic.clone() {
@@ -638,6 +674,7 @@ async fn claim(State(cfg): State<App>, headers: HeaderMap) -> Result<Json<Value>
         return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
     }
     check_specialized_scope_headers(&cfg, &headers, &identity)?;
+    let mut display_name = claim_display_name(&headers, &identity)?;
 
     // Fast path for transitional `/v1/draft/plan` containers calling `/v1/claim`.
     {
@@ -649,6 +686,9 @@ async fn claim(State(cfg): State<App>, headers: HeaderMap) -> Result<Json<Value>
                 }
                 binding.claimed = true;
                 w.last_seen = now();
+                if let Some(name) = display_name.take() {
+                    w.display_name = name;
+                }
                 return Ok(Json(json!({
                     "request": binding.wire_request(),
                     "lease": binding.wire_lease(),
@@ -665,8 +705,14 @@ async fn claim(State(cfg): State<App>, headers: HeaderMap) -> Result<Json<Value>
         if cfg.shutting_down.load(Ordering::Acquire) {
             return Ok(Json(Value::Null));
         }
-        if let Some(dispatch) =
-            claim_once_for_worker(&cfg, &identity, &headers, supports_allow_sorry).await?
+        if let Some(dispatch) = claim_once_for_worker(
+            &cfg,
+            &identity,
+            &headers,
+            supports_allow_sorry,
+            display_name.take(),
+        )
+        .await?
         {
             return Ok(Json(json!({
                 "request": dispatch.request,
