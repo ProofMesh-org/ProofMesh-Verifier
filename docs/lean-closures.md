@@ -1,7 +1,7 @@
 # Local Lean closure lane
 
 This experimental Linux lane requires an explicitly provisioned trusted server and
-worker with matching `PM_VERIFY_CAPABILITY=lean4:closure-v1` and environment.
+static worker with matching `PM_VERIFY_CAPABILITY=lean4:closure-v1` and environment.
 Use the existing specialized worker isolation, role tokens, deployed Lean/Lake
 baseline and receipt key. Provision `PM_CLOSURE_CACHE` as an absolute canonical
 0700 directory owned by the worker, outside the project. Do not share this
