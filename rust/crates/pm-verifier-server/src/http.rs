@@ -29,7 +29,9 @@ use axum::{
 };
 use pm_verifier_contract::{
     lean::LeanLane,
-    protocol::{is_valid_identifier, is_valid_lease_id, Outcome, Receipt, Request as Job},
+    protocol::{
+        is_valid_identifier, is_valid_lease_id, FailureClass, Outcome, Receipt, Request as Job,
+    },
     queue::{CompleteResult, JobState, QueueError, QueueState, QueueStore, TrustPolicy},
 };
 use serde::Deserialize;
@@ -1024,10 +1026,14 @@ async fn complete(
                 {
                     w.compat = None;
                 }
-                w.record_check_outcome(r.outcome, t);
+                let is_job_budget_fault = matches!(
+                    r.failure_class,
+                    Some(FailureClass::ResourceLimit | FailureClass::Timeout)
+                );
+                w.record_check_outcome(r.outcome, r.failure_class, t);
                 if matches!(outcome, DraftCompleteOutcome::Completed { .. }) {
                     w.jobs_since_canary = w.jobs_since_canary.saturating_add(1);
-                } else {
+                } else if !is_job_budget_fault {
                     w.ready = false;
                     w.trusted_ready = false;
                 }
@@ -1043,6 +1049,7 @@ async fn complete(
                 "attempt": r.attempt,
                 "epoch": r.epoch,
                 "outcome": r.outcome,
+                "failure_class": r.failure_class,
             })
         );
         return Ok(Json(json!({
@@ -1077,6 +1084,7 @@ async fn complete(
     let worker_id_for_sign = fresh_id.worker_id.clone();
     let req_id_for_cleanup = r.request_id.clone();
     let outcome_for_stats = r.outcome;
+    let failure_class_for_stats = r.failure_class;
     let attempt_for_log = r.attempt;
     let epoch_for_log = r.epoch;
     let is_static = fresh_id.is_static;
@@ -1144,8 +1152,12 @@ async fn complete(
             {
                 w.compat = None;
             }
-            w.record_check_outcome(outcome_for_stats, t);
-            if outcome_for_stats == Outcome::InfraFault && !is_static {
+            let is_job_budget_fault = matches!(
+                failure_class_for_stats,
+                Some(FailureClass::ResourceLimit | FailureClass::Timeout)
+            );
+            w.record_check_outcome(outcome_for_stats, failure_class_for_stats, t);
+            if outcome_for_stats == Outcome::InfraFault && !is_static && !is_job_budget_fault {
                 w.trusted_ready = false;
             } else if result_json["status"] == "completed" {
                 w.jobs_since_canary = w.jobs_since_canary.saturating_add(1);
@@ -1165,6 +1177,7 @@ async fn complete(
             "attempt": attempt_for_log,
             "epoch": epoch_for_log,
             "outcome": outcome_for_stats,
+            "failure_class": failure_class_for_stats,
         })
     );
     Ok(Json(result_json))

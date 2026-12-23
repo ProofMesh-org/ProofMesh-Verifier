@@ -7,7 +7,9 @@ use crate::{
     payload::LeanPayload,
     quarantine::QuarantineStore,
 };
-use pm_verifier_contract::protocol::{format_lease_id, ExecutionLease, Outcome, Request};
+use pm_verifier_contract::protocol::{
+    format_lease_id, ExecutionLease, FailureClass, Outcome, Request,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
@@ -124,7 +126,12 @@ impl WorkerState {
         }
     }
 
-    pub fn record_check_outcome(&mut self, outcome: Outcome, now: u64) {
+    pub fn record_check_outcome(
+        &mut self,
+        outcome: Outcome,
+        failure_class: Option<FailureClass>,
+        now: u64,
+    ) {
         match outcome {
             Outcome::Passed => {
                 self.jobs_completed = self.jobs_completed.saturating_add(1);
@@ -137,6 +144,16 @@ impl WorkerState {
                 self.verification_checks = self.verification_checks.saturating_add(1);
                 self.fault_streak = 0;
                 self.cooldown_until = 0;
+            }
+            Outcome::InfraFault
+                if matches!(
+                    failure_class,
+                    Some(FailureClass::ResourceLimit | FailureClass::Timeout)
+                ) =>
+            {
+                // Job exceeded Lean memory/time/output limits rather than failing the worker
+                // environment; track the failed job without tripping ENV_FAULT cooldown.
+                self.jobs_failed = self.jobs_failed.saturating_add(1);
             }
             Outcome::InfraFault | Outcome::NotRun => {
                 self.record_fault(now);

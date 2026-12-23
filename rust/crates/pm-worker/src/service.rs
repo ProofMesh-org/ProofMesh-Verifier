@@ -9,8 +9,9 @@ mod plan;
 mod tests;
 
 use self::plan::{
-    dispatch_plan, is_safe_abs_path, load_plan, LocalLeanConfig, Plan, RemoteLeanPayload,
-    DEFAULT_LEAN_MEMORY_MB, MAX_LEAN_MEMORY_MB, MAX_REMOTE_PAYLOAD_BYTES, MIN_LEAN_MEMORY_MB,
+    default_lean_threads, dispatch_plan, is_safe_abs_path, load_plan, LocalLeanConfig, Plan,
+    RemoteLeanPayload, DEFAULT_LEAN_MEMORY_MB, DEFAULT_LEAN_TIMEOUT_SECS, MAX_LEAN_MEMORY_MB,
+    MAX_LEAN_THREADS, MAX_REMOTE_PAYLOAD_BYTES, MIN_LEAN_MEMORY_MB, MIN_LEAN_THREADS,
 };
 use pm_verifier_contract::protocol::{
     is_valid_identifier, is_valid_sha256_hex, ExecutionLease, FailureClass, Outcome, Receipt,
@@ -367,6 +368,7 @@ fn parse_local_lean_config(
     let revision = get("PM_VERIFY_PROJECT_REVISION")?;
     let timeout_raw = get("PM_VERIFY_LEAN_TIMEOUT_SECS")?;
     let memory_raw = get("PM_VERIFY_LEAN_MEMORY_MB")?;
+    let threads_raw = get("PM_VERIFY_LEAN_THREADS")?;
 
     let any = [
         &lean,
@@ -377,6 +379,7 @@ fn parse_local_lean_config(
         &revision,
         &timeout_raw,
         &memory_raw,
+        &threads_raw,
     ]
     .iter()
     .any(|v| v.is_some());
@@ -408,7 +411,7 @@ fn parse_local_lean_config(
         Some(raw) => raw
             .parse::<u64>()
             .map_err(|_| ServiceError::Config("invalid PM_VERIFY_LEAN_TIMEOUT_SECS"))?,
-        None => 60,
+        None => DEFAULT_LEAN_TIMEOUT_SECS,
     };
     if !(1..=600).contains(&timeout_secs) {
         return Err(ServiceError::Config(
@@ -426,6 +429,17 @@ fn parse_local_lean_config(
             "PM_VERIFY_LEAN_MEMORY_MB out of allowed range",
         ));
     }
+    let threads = match threads_raw {
+        Some(raw) => raw
+            .parse::<u16>()
+            .map_err(|_| ServiceError::Config("invalid PM_VERIFY_LEAN_THREADS"))?,
+        None => default_lean_threads(),
+    };
+    if !(MIN_LEAN_THREADS..=MAX_LEAN_THREADS).contains(&threads) {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_LEAN_THREADS out of allowed range",
+        ));
+    }
 
     Ok(Some(LocalLeanConfig {
         lean,
@@ -436,6 +450,7 @@ fn parse_local_lean_config(
         manifest_sha256,
         timeout_secs,
         memory_mb,
+        threads,
     }))
 }
 

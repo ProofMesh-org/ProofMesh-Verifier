@@ -30,7 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DEFAULT_LEAN_TIMEOUT_SECS: u64 = 60;
+pub(super) const DEFAULT_LEAN_TIMEOUT_SECS: u64 = 180;
 const MAX_LEAN_TIMEOUT_SECS: u64 = 600;
 // Ordinary Lean tasks retain a small default. Mathlib imports are promoted to
 // the larger budget in build_plan and rejected below if an explicit plan
@@ -39,6 +39,9 @@ pub(super) const DEFAULT_LEAN_MEMORY_MB: u32 = 1024;
 pub(super) const MATHLIB_LEAN_MEMORY_MB: u32 = 8192;
 pub(super) const MIN_LEAN_MEMORY_MB: u32 = 256;
 pub(super) const MAX_LEAN_MEMORY_MB: u32 = 32_768;
+pub(super) const MIN_LEAN_THREADS: u16 = 1;
+pub(super) const MAX_LEAN_THREADS: u16 = 64;
+const AUTO_MAX_LEAN_THREADS: u16 = 16;
 pub(super) const MAX_REMOTE_PAYLOAD_BYTES: u64 = 2_621_440;
 const DEFAULT_RUNNER_TIMEOUT_SECS: u64 = 60;
 const MAX_RUNNER_TIMEOUT_SECS: u64 = 120;
@@ -90,6 +93,8 @@ pub(super) struct LeanPlan {
     pub(super) timeout_secs: u64,
     #[serde(default = "default_lean_memory_mb")]
     pub(super) memory_mb: u32,
+    #[serde(default = "default_lean_threads")]
+    pub(super) threads: u16,
     #[serde(default)]
     pub(super) allow_sorry: bool,
 }
@@ -100,6 +105,54 @@ fn default_lean_timeout() -> u64 {
 
 fn default_lean_memory_mb() -> u32 {
     DEFAULT_LEAN_MEMORY_MB
+}
+
+pub(super) fn effective_lean_threads(logical_cores: usize, cpu_max: Option<&str>) -> u16 {
+    let mut cores = logical_cores.max(1) as u64;
+    if let Some(raw) = cpu_max {
+        let mut parts = raw.split_whitespace();
+        if let (Some(quota), Some(period_raw), None) = (parts.next(), parts.next(), parts.next()) {
+            if quota != "max" {
+                if let (Ok(q), Ok(p)) = (quota.parse::<u64>(), period_raw.parse::<u64>()) {
+                    if q > 0 && p > 0 {
+                        cores = cores.min(q.div_ceil(p));
+                    }
+                }
+            }
+        }
+    }
+    cores.clamp(
+        u64::from(MIN_LEAN_THREADS),
+        u64::from(AUTO_MAX_LEAN_THREADS),
+    ) as u16
+}
+
+fn read_cgroup_cpu_max() -> Option<String> {
+    let groups = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let rel = groups
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))?
+        .trim_start_matches('/');
+    let mut group = PathBuf::from("/sys/fs/cgroup");
+    if Path::new(rel)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        for component in Path::new(rel).components() {
+            let next = group.join(component);
+            if !next.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                break;
+            }
+            group = next;
+        }
+    }
+    fs::read_to_string(group.join("cpu.max")).ok()
+}
+
+pub(super) fn default_lean_threads() -> u16 {
+    let logical = thread::available_parallelism().map_or(1, usize::from);
+    let cpu_max = read_cgroup_cpu_max();
+    effective_lean_threads(logical, cpu_max.as_deref())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -126,6 +179,7 @@ pub(super) struct LocalLeanConfig {
     pub(super) manifest_sha256: String,
     pub(super) timeout_secs: u64,
     pub(super) memory_mb: u32,
+    pub(super) threads: u16,
 }
 
 impl LocalLeanConfig {
@@ -149,6 +203,7 @@ impl LocalLeanConfig {
             manifest_sha256: self.manifest_sha256.clone(),
             timeout_secs: self.timeout_secs,
             memory_mb,
+            threads: self.threads,
             allow_sorry: payload.allow_sorry,
         }
     }
@@ -216,9 +271,27 @@ pub(super) fn validate_lean_plan(plan: &LeanPlan, request: &Request, cfg: &Servi
         && plan.lake.as_deref().is_none_or(is_safe_abs_path)
         && (1..=MAX_LEAN_TIMEOUT_SECS).contains(&plan.timeout_secs)
         && (MIN_LEAN_MEMORY_MB..=MAX_LEAN_MEMORY_MB).contains(&plan.memory_mb)
+        && (MIN_LEAN_THREADS..=MAX_LEAN_THREADS).contains(&plan.threads)
         && (!requires_mathlib_memory(&plan.allowed_imports)
             || plan.memory_mb >= MATHLIB_LEAN_MEMORY_MB)
         && hex::encode(Sha256::digest(plan.source.as_bytes())) == request.content_sha256
+}
+
+pub(super) fn failure_class_for_non_diag(
+    class: Option<ExecutionClass>,
+    diagnostic: &str,
+) -> FailureClass {
+    match class {
+        Some(ExecutionClass::ResourceLimit) => {
+            if diagnostic.contains("time budget") || diagnostic.contains("deadline exceeded") {
+                FailureClass::Timeout
+            } else {
+                FailureClass::ResourceLimit
+            }
+        }
+        Some(ExecutionClass::Transport) => FailureClass::Timeout,
+        _ => FailureClass::Environment,
+    }
 }
 
 fn detail_from_diagnostic(diag: &str) -> Option<String> {
@@ -252,11 +325,11 @@ fn execute_lean(
             project_revision: &plan.revision,
         },
         memory_mb: plan.memory_mb,
-        threads: 1,
+        threads: plan.threads,
         limits: Limits {
             timeout: Duration::from_secs(plan.timeout_secs),
             output_bytes: 65_536,
-            address_space_bytes: 16 << 30,
+            address_space_bytes: pm_executor::UNLIMITED_ADDRESS_SPACE,
         },
     };
     let signatures = plan
@@ -281,7 +354,8 @@ fn execute_lean(
         } else if result.execution_class == Some(ExecutionClass::LeanDiag) {
             (Outcome::Failed, Some(FailureClass::ProofRejected), detail)
         } else {
-            (Outcome::InfraFault, Some(FailureClass::Environment), detail)
+            let class = failure_class_for_non_diag(result.execution_class, &result.diagnostic);
+            (Outcome::InfraFault, Some(class), detail)
         }
     } else {
         let result = verifier.verify(&module, cancel);
@@ -291,7 +365,8 @@ fn execute_lean(
         } else if result.counts_toward_job_outcome() {
             (Outcome::Failed, Some(FailureClass::ProofRejected), detail)
         } else {
-            (Outcome::InfraFault, Some(FailureClass::Environment), detail)
+            let class = failure_class_for_non_diag(result.execution_class, &result.diagnostic);
+            (Outcome::InfraFault, Some(class), detail)
         }
     }
 }
