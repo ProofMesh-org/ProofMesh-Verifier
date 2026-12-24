@@ -426,7 +426,7 @@ async fn enqueue_lean(
         }
         let request_id = payload.request.request_id.clone();
         let status = cfg.draft_queue.lock().unwrap().enqueue(payload, now())?;
-        cfg.notify_draft.notify_one();
+        cfg.notify_draft.notify_waiters();
         return Ok(Json(json!({
             "status": status,
             "request_id": request_id,
@@ -1097,9 +1097,18 @@ async fn claim_inner(
         } else {
             None
         };
-        // Register before scanning so a module-specific broadcast cannot be
+        // Register before scanning so queue/requeue broadcasts cannot be
         // lost between the scan and the long-poll wait.
         let trusted_notified = cfg.notify_trusted.notified();
+        tokio::pin!(trusted_notified);
+        if identity.trusted {
+            trusted_notified.as_mut().enable();
+        }
+        let draft_notified = cfg.notify_draft.notified();
+        tokio::pin!(draft_notified);
+        if cfg.supports_draft_queue() {
+            draft_notified.as_mut().enable();
+        }
         if let Some(dispatch) = claim_once_for_worker(
             &cfg,
             &identity,
@@ -1122,7 +1131,6 @@ async fn claim_inner(
             return Ok(Json(Value::Null));
         }
         let remaining = deadline - now_inst;
-        let draft_notified = cfg.notify_draft.notified();
         let shutdown_notified = cfg.shutdown.notified();
         tokio::select! {
             biased;
@@ -1132,8 +1140,8 @@ async fn claim_inner(
             _ = tokio::time::sleep(remaining) => {
                 return Ok(Json(Value::Null));
             }
-            _ = trusted_notified, if identity.trusted => {}
-            _ = draft_notified, if cfg.supports_draft_queue() => {}
+            _ = &mut trusted_notified, if identity.trusted => {}
+            _ = &mut draft_notified, if cfg.supports_draft_queue() => {}
             _ = &mut capacity_notified, if capacity_poll.is_some() => {}
         }
     }
@@ -1292,7 +1300,7 @@ async fn decline_resources(
                 t,
                 permanent,
             )?;
-            cfg.notify_draft.notify_one();
+            cfg.notify_draft.notify_waiters();
             return Ok(Json(json!({"status":"declined"})));
         }
     }
@@ -1656,6 +1664,9 @@ async fn complete(
                     w.trusted_ready = false;
                 }
             }
+        }
+        if matches!(outcome, DraftCompleteOutcome::Requeued) {
+            cfg.notify_draft.notify_waiters();
         }
         eprintln!(
             "{}",

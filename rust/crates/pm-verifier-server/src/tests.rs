@@ -3042,3 +3042,133 @@ async fn worker_version_and_backend_surface_in_stats_with_validation() {
     assert_eq!(crate::registry::capability_backend(""), None);
     assert_eq!(crate::registry::capability_backend("界"), Some("界"));
 }
+
+#[tokio::test]
+async fn draft_infra_fault_requeue_wakes_healthy_long_poll_worker_and_backs_off_failed_worker() {
+    let td = tempfile::tempdir().unwrap();
+    let host = Arc::new(Mutex::new(MockHostState::default()));
+    let tok_a = "pmt_draft-worker-a";
+    let tok_b = "pmt_draft-worker-b";
+    host.lock().unwrap().tokens.insert(
+        tok_a.into(),
+        ("member-a".into(), vec!["draft_verifier".into()]),
+    );
+    host.lock().unwrap().tokens.insert(
+        tok_b.into(),
+        ("member-b".into(), vec!["draft_verifier".into()]),
+    );
+    let host_url = spawn_mock_host(host).await;
+    let cfg = unified_test_app(td.path(), host_url, 0, false);
+    let internal = build_internal_router(cfg.clone());
+    let worker = build_worker_router(cfg.clone());
+    let caps = &[("x-pm-capabilities", "allow-sorry,probe")];
+
+    // Complete initial probe for both workers so both are ready.
+    for tok in [tok_a, tok_b] {
+        let (code, _, probe) =
+            send_req(&worker, Method::POST, "/v1/claim", Some(tok), caps, None).await;
+        assert_eq!(code, Code::OK);
+        let (code, _, _) = send_req(
+            &worker,
+            Method::POST,
+            "/v1/complete",
+            Some(tok),
+            caps,
+            Some(make_receipt(&probe, "passed", None)),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
+
+    // Enqueue draft job and let worker A claim attempt 1.
+    let (code, _, _) = send_json(
+        &internal,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(sample_lean_payload(
+            "draft-requeue-wake-1",
+            "lean4:l1-draft",
+            "theorem goal : True := by trivial\n",
+            false,
+            Some("submitter"),
+        )),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, claimed1) =
+        send_req(&worker, Method::POST, "/v1/claim", Some(tok_a), caps, None).await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(claimed1["request"]["request_id"], "draft-requeue-wake-1");
+    assert_eq!(claimed1["lease"]["attempt"], 1);
+
+    // Worker B enters a 15s long-poll waiting for draft work.
+    let worker_b = worker.clone();
+    let poll_b = tokio::spawn(async move {
+        send_req(
+            &worker_b,
+            Method::POST,
+            "/v1/claim",
+            Some(tok_b),
+            &[
+                ("x-pm-capabilities", "allow-sorry,probe"),
+                ("x-pm-wait-secs", "15"),
+            ],
+            None,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Worker A reports Timeout infra_fault -> requeued and immediately wakes worker B.
+    let (code, _, comp) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(tok_a),
+        caps,
+        Some(make_receipt(&claimed1, "infra_fault", Some("timeout"))),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(comp["status"], "requeued");
+
+    // Worker B wakes promptly and claims attempt 2 (rather than waiting out the 15s poll).
+    let (code_b, _, claimed2) = timeout(Duration::from_secs(2), poll_b)
+        .await
+        .expect("worker B long-poll must wake promptly on draft requeue")
+        .unwrap();
+    assert_eq!(code_b, Code::OK);
+    assert_eq!(claimed2["request"]["request_id"], "draft-requeue-wake-1");
+    assert_eq!(claimed2["lease"]["attempt"], 2);
+
+    // Worker A immediately polling again gets null (job is already leased to B and A is backed off).
+    let (code_a, _, idle_a) =
+        send_req(&worker, Method::POST, "/v1/claim", Some(tok_a), caps, None).await;
+    assert_eq!(code_a, Code::OK);
+    assert!(idle_a.is_null());
+
+    // If worker B also hits resource_limit, both A and B are within their failure-time
+    // backoff window, so neither immediately burns attempt 3.
+    let (code_b2, _, comp_b) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(tok_b),
+        caps,
+        Some(make_receipt(
+            &claimed2,
+            "infra_fault",
+            Some("resource_limit"),
+        )),
+    )
+    .await;
+    assert_eq!(code_b2, Code::OK);
+    assert_eq!(comp_b["status"], "requeued");
+    for tok in [tok_a, tok_b] {
+        let (code, _, idle) =
+            send_req(&worker, Method::POST, "/v1/claim", Some(tok), caps, None).await;
+        assert_eq!(code, Code::OK);
+        assert!(idle.is_null());
+    }
+}

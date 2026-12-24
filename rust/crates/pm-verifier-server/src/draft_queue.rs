@@ -19,6 +19,7 @@ pub const MAX_DRAFT_JOBS: usize = 2_048;
 pub const DRAFT_TTL_SECS: u64 = 1_800;
 pub const DRAFT_MAX_ATTEMPTS: u32 = 3;
 const SAME_WORKER_RETRY_GRACE_SECS: u64 = 10;
+pub const FAILED_WORKER_BACKOFF_SECS: u64 = 30;
 
 pub fn contains_sorry_word(source: &str) -> bool {
     let bytes = source.as_bytes();
@@ -39,7 +40,7 @@ struct DraftJob {
     payload: LeanPayload,
     created_at: u64,
     attempts: u32,
-    failed_workers: Vec<String>,
+    failed_workers: HashMap<String, u64>,
     permanent_workers: HashMap<String, String>,
     retry_after: HashMap<String, u64>,
 }
@@ -92,7 +93,9 @@ impl DraftQueue {
         for id in expired_ids {
             if let Some(a) = self.active.remove(&id) {
                 if a.job.attempts < DRAFT_MAX_ATTEMPTS {
-                    self.pending.push_front(a.job);
+                    let mut job = a.job;
+                    job.failed_workers.insert(a.lease.worker_id, now);
+                    self.pending.push_front(job);
                 } else {
                     let req = a.job.payload.request.clone();
                     self.settled.insert(
@@ -153,7 +156,7 @@ impl DraftQueue {
             payload,
             created_at: now,
             attempts: 0,
-            failed_workers: Vec::new(),
+            failed_workers: HashMap::new(),
             permanent_workers: HashMap::new(),
             retry_after: HashMap::new(),
         });
@@ -200,14 +203,18 @@ impl DraftQueue {
                     .is_none_or(|old| config_id.is_some_and(|id| id != old))
                 && j.retry_after.get(worker_id).copied().unwrap_or(0) <= now
         };
-        // The fallback relaxes only the previous execution-failure rule.
+        // Prefer any worker that has never failed this draft; only allow a
+        // previously-failed worker to reclaim after its failure-time backoff.
         let pos = self
             .pending
             .iter()
-            .position(|j| eligible(j) && !j.failed_workers.iter().any(|w| w == worker_id))
+            .position(|j| eligible(j) && !j.failed_workers.contains_key(worker_id))
             .or_else(|| {
                 self.pending.iter().position(|j| {
-                    eligible(j) && now.saturating_sub(j.created_at) >= SAME_WORKER_RETRY_GRACE_SECS
+                    eligible(j)
+                        && j.failed_workers.get(worker_id).is_some_and(|&failed_at| {
+                            now.saturating_sub(failed_at) >= FAILED_WORKER_BACKOFF_SECS
+                        })
                 })
             })?;
         let mut job = self.pending.remove(pos)?;
@@ -385,9 +392,7 @@ impl DraftQueue {
         }
         let mut job = self.active.remove(&receipt.request_id).unwrap().job;
         if receipt.outcome == Outcome::InfraFault && job.attempts < DRAFT_MAX_ATTEMPTS {
-            if !job.failed_workers.iter().any(|w| w == worker_id) {
-                job.failed_workers.push(worker_id.to_owned());
-            }
+            job.failed_workers.insert(worker_id.to_owned(), now);
             self.pending.push_back(job);
             return Ok(DraftCompleteOutcome::Requeued);
         }
@@ -592,5 +597,90 @@ mod tests {
             q.complete("w1", &receipt, 106).unwrap(),
             DraftCompleteOutcome::Completed { passed: true }
         );
+    }
+
+    #[test]
+    fn infra_fault_backoff_uses_failure_time_not_created_at_and_routes_to_healthy_worker() {
+        let mut q = DraftQueue::default();
+        q.enqueue(
+            sample_draft(
+                "draft-timeout",
+                "theorem goal : True := by trivial\n",
+                false,
+            ),
+            100,
+        )
+        .unwrap();
+
+        let (req1, lease1, _) = q.claim("w1", true, 101, 240).unwrap();
+        assert_eq!(lease1.attempt, 1);
+
+        // Fails 180s after enqueue (well past created_at + 10s).
+        let fail1 = Receipt::from_request_and_lease(
+            &req1,
+            &lease1,
+            Outcome::InfraFault,
+            Some(FailureClass::Timeout),
+            false,
+            Some("timed out".into()),
+        );
+        assert_eq!(
+            q.complete("w1", &fail1, 281).unwrap(),
+            DraftCompleteOutcome::Requeued
+        );
+
+        // Failing worker w1 cannot reclaim during the failure-time backoff window.
+        assert!(q.claim("w1", true, 281, 120).is_none());
+        assert!(q.claim("w1", true, 291, 120).is_none());
+        assert!(q
+            .claim("w1", true, 281 + FAILED_WORKER_BACKOFF_SECS - 1, 120)
+            .is_none());
+
+        // A healthy worker claims immediately without waiting.
+        let (req2, lease2, _) = q.claim("w2", true, 282, 120).unwrap();
+        assert_eq!(req2.request_id, "draft-timeout");
+        assert_eq!(lease2.attempt, 2);
+
+        // If w2 also fails at t=300, w1 becomes eligible once w1's own backoff expires (311),
+        // while w2 is backed off until 300 + FAILED_WORKER_BACKOFF_SECS.
+        let fail2 = Receipt::from_request_and_lease(
+            &req2,
+            &lease2,
+            Outcome::InfraFault,
+            Some(FailureClass::ResourceLimit),
+            false,
+            Some("oom".into()),
+        );
+        assert_eq!(
+            q.complete("w2", &fail2, 300).unwrap(),
+            DraftCompleteOutcome::Requeued
+        );
+        assert!(q.claim("w2", true, 315, 120).is_none());
+        let (req3, lease3, _) = q
+            .claim("w1", true, 281 + FAILED_WORKER_BACKOFF_SECS, 120)
+            .unwrap();
+        assert_eq!(req3.request_id, "draft-timeout");
+        assert_eq!(lease3.attempt, 3);
+    }
+
+    #[test]
+    fn expired_draft_lease_records_failed_worker_backoff() {
+        let mut q = DraftQueue::default();
+        q.enqueue(
+            sample_draft("draft-expire", "theorem goal : True := by trivial\n", false),
+            100,
+        )
+        .unwrap();
+        let (_, lease1, _) = q.claim("w1", true, 101, 120).unwrap();
+        assert_eq!(lease1.expires_at, 221);
+
+        // At lease expiration (t=221), w1 is backed off; healthy w2 can claim immediately.
+        assert!(q.claim("w1", true, 221, 120).is_none());
+        assert!(q
+            .claim("w1", true, 221 + FAILED_WORKER_BACKOFF_SECS - 1, 120)
+            .is_none());
+        let (req2, lease2, _) = q.claim("w2", true, 222, 120).unwrap();
+        assert_eq!(req2.request_id, "draft-expire");
+        assert_eq!(lease2.attempt, 2);
     }
 }
