@@ -2986,6 +2986,18 @@ async fn worker_version_and_backend_surface_in_stats_with_validation() {
     )
     .await;
     assert_eq!(code, Code::OK);
+    // Retrying /v1/draft/plan without a version header while a plan is active
+    // returns 409 and preserves the explicit version in /v1/stats.
+    let (code, _, body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/draft/plan",
+        Some("pmt_compat-explicit"),
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::CONFLICT);
+    assert_eq!(body["error"], "active_plan_exists");
 
     // 8. /v1/stats surfaces worker_version and derived backend for all workers.
     let (code, _, stats) =

@@ -121,7 +121,6 @@ pub async fn draft_plan(
         let Some(w) = reg.touch(&identity, t) else {
             return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_workers"));
         };
-        w.worker_version = Some(worker_version.unwrap_or_else(|| "compat-v3".to_owned()));
         w.client_sets_memory_mb = client_sets_memory_mb;
         if client_sets_memory_mb {
             w.send_memory_mb = false;
@@ -132,6 +131,7 @@ pub async fn draft_plan(
         if w.is_cooling(t) {
             return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "worker_cooling"));
         }
+        w.worker_version = Some(worker_version.unwrap_or_else(|| "compat-v3".to_owned()));
     }
 
     let Some(dispatch) = claim_once_for_worker(
