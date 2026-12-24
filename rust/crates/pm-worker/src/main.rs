@@ -17,12 +17,13 @@ const DEFAULT_HEALTHCHECK_MAX_AGE_SECS: u64 = 120;
 const USAGE: &str = concat!(
     "Usage: pm-worker --version\n",
     "       pm-worker --healthcheck [--max-age SECS]\n",
-    "       pm-worker (--service | --service-once) [--url URL] [--plans DIR] [--worker-id ID] ",
+    "       pm-worker (--service | --service-once) [--url URL] [--plans DIR] [--worker-id ID] [--display-name NAME] ",
     "[--capability CAP] [--environment ENV] [--poll-ms MS] [--renew-secs SECS] [--drain-timeout-secs SECS] (Linux only)\n",
     "       pm-worker (--personal | --shared-drafts) [--once] [--url URL] [--worker-id ID] ",
     "[--token-file PATH] [--backend lean] [--tier basic] (Linux only)\n",
     "       pm-worker --bundle-info\n",
     "       pm-worker --probe-host --url URL --worker-id ID\n",
+    "PAT workers may set --display-name or PM_VERIFY_DISPLAY_NAME; --worker-id does not change PAT identity.\n",
     "Probe requires a literal loopback Host and PROOFMESH_TOKEN; a returned job is left to expire."
 );
 

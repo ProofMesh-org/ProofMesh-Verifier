@@ -1,8 +1,9 @@
 use super::plan::{failure_class_for_non_diag, DEFAULT_LEAN_MEMORY_MB, DEFAULT_LEAN_TIMEOUT_SECS};
 use super::{
     announce_draining_best_effort, build_renew_client, compute_renew_interval,
-    handle_pre_start_drain, is_loopback_url, load_worker_token_from, parse_drain_timeout_secs,
-    parse_local_lean_config, parse_runner_allowlist_env, parse_runner_max_mem_bytes,
+    encode_display_name_header, handle_pre_start_drain, is_loopback_url, load_worker_token_from,
+    parse_drain_timeout_secs, parse_local_lean_config, parse_runner_allowlist_env,
+    parse_runner_max_mem_bytes,
     plan::{
         dispatch_plan, execute_runner, parse_runner_result, validate_lean_plan,
         validate_runner_plan, LeanPlan, LocalLeanConfig, Plan, RemoteLeanPayload, RunnerPlan,
@@ -17,7 +18,7 @@ use reqwest::blocking::Client;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
@@ -75,6 +76,7 @@ fn test_cfg(
         base: reqwest::Url::parse("http://127.0.0.1:8791/").unwrap(),
         token: "worker-token-0123456789abcdef01234567".into(),
         worker_id: "worker-1".into(),
+        display_name_header: Default::default(),
         capability: capability.map(ToOwned::to_owned),
         environment: environment.map(ToOwned::to_owned),
         plans: Some(plans),
@@ -129,6 +131,18 @@ fn next_work_request(listener: &TcpListener) -> (String, Vec<u8>, std::net::TcpS
 }
 
 fn read_http_req(stream: std::net::TcpStream) -> (String, Vec<u8>, std::net::TcpStream) {
+    let (path, body, _, stream) = read_http_req_headers(stream);
+    (path, body, stream)
+}
+
+fn read_http_req_headers(
+    stream: std::net::TcpStream,
+) -> (
+    String,
+    Vec<u8>,
+    BTreeMap<String, String>,
+    std::net::TcpStream,
+) {
     let timeout = Some(Duration::from_secs(2));
     stream.set_read_timeout(timeout).unwrap();
     stream.set_write_timeout(timeout).unwrap();
@@ -137,6 +151,7 @@ fn read_http_req(stream: std::net::TcpStream) -> (String, Vec<u8>, std::net::Tcp
     reader.read_line(&mut line).unwrap();
     let path = line.split_whitespace().nth(1).unwrap().to_owned();
     let mut len = 0usize;
+    let mut headers = BTreeMap::new();
     loop {
         line.clear();
         assert_ne!(
@@ -146,6 +161,9 @@ fn read_http_req(stream: std::net::TcpStream) -> (String, Vec<u8>, std::net::Tcp
         );
         if line == "\r\n" {
             break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
         }
         if let Some((_, v)) = line
             .split_once(':')
@@ -158,7 +176,7 @@ fn read_http_req(stream: std::net::TcpStream) -> (String, Vec<u8>, std::net::Tcp
     if len > 0 {
         reader.read_exact(&mut body).unwrap();
     }
-    (path, body, reader.into_inner())
+    (path, body, headers, reader.into_inner())
 }
 
 fn write_http_json(stream: &mut std::net::TcpStream, status: &str, payload: &serde_json::Value) {
@@ -173,12 +191,17 @@ fn write_http_json(stream: &mut std::net::TcpStream, status: &str, payload: &ser
 
 #[test]
 fn options_parse_accepts_service_flags_and_rejects_secrets_or_duplicates() {
+    let empty_name =
+        Options::parse(["--display-name", ""].into_iter().map(ToOwned::to_owned)).unwrap();
+    assert_eq!(empty_name.display_name.as_deref(), Some(""));
     let opts = Options::parse(
         [
             "--url",
             "http://127.0.0.1:8791",
             "--worker-id",
             "w-1",
+            "--display-name",
+            "Ada Lovelace",
             "--capability",
             "lean4:l1",
             "--environment",
@@ -193,6 +216,7 @@ fn options_parse_accepts_service_flags_and_rejects_secrets_or_duplicates() {
     )
     .unwrap();
     assert_eq!(opts.worker_id.as_deref(), Some("w-1"));
+    assert_eq!(opts.display_name.as_deref(), Some("Ada Lovelace"));
     assert_eq!(opts.capability.as_deref(), Some("lean4:l1"));
     assert_eq!(opts.environment.as_deref(), Some("lean436"));
     assert_eq!(opts.poll_ms, Some(250));
@@ -206,6 +230,60 @@ fn options_parse_accepts_service_flags_and_rejects_secrets_or_duplicates() {
             .map(ToOwned::to_owned),
     );
     assert!(dup.is_err());
+}
+
+#[test]
+fn display_name_is_sent_on_first_successful_pat_claim_only() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let mut values = Vec::new();
+        while values.len() < 2 {
+            let (stream, _) = listener.accept().unwrap();
+            let (path, _, headers, mut stream) = read_http_req_headers(stream);
+            if path == "/v1/capacity" {
+                assert!(!headers.contains_key("x-pm-display-name-hex"));
+                write_http_json(&mut stream, "200 OK", &resource_ack());
+                continue;
+            }
+            assert_eq!(path, "/v1/resource-claim");
+            values.push(headers.get("x-pm-display-name-hex").cloned());
+            write_http_json(&mut stream, "200 OK", &json!(null));
+        }
+        values
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_cfg(dir.path().to_path_buf(), None, None, None);
+    cfg.base = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
+    cfg.token = "pmt_test-personal-token".into();
+    *cfg.display_name_header.lock().unwrap() =
+        Some(encode_display_name_header("  Ada\nLovelace  "));
+    let client = loopback_test_client(Duration::from_secs(5));
+    let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
+    for _ in 0..2 {
+        assert_eq!(
+            tick(&client, &client, &cfg, &shutdown, false),
+            Ok(TickOutcome::Idle)
+        );
+    }
+    assert_eq!(
+        server.join().unwrap(),
+        vec![Some("4164614c6f76656c616365".into()), None]
+    );
+}
+
+#[test]
+fn display_name_normalization_truncates_after_trim_and_marks_empty() {
+    assert_eq!(encode_display_name_header(" \u{0007}\tAda \n"), "416461");
+    assert_eq!(encode_display_name_header("\u{0007}\u{0008}"), "-");
+    assert_eq!(
+        encode_display_name_header(&format!("{}x", " ".repeat(80))),
+        "78"
+    );
+    assert_eq!(
+        encode_display_name_header(&"é".repeat(65)),
+        hex::encode("é".repeat(64))
+    );
 }
 
 #[test]
@@ -1283,8 +1361,13 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         allow_sorry: false,
     };
     let stop = AtomicBool::new(false);
-    let (outcome, class, detail) = dispatch_plan(Plan::Lean(plan), &req, &cfg, &stop);
-    assert_eq!((outcome, class), (Outcome::Passed, None), "{detail:?}");
+    let res = dispatch_plan(Plan::Lean(plan), &req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::Passed, None, false),
+        "{:?}",
+        res.detail
+    );
 
     // Stub 2: OOM abort -> FailureClass::ResourceLimit (NOT Environment).
     let oom_stub = dir.path().join("lean-oom.sh");
@@ -1314,11 +1397,16 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         mathlib_required: false,
         allow_sorry: false,
     };
-    let (outcome, class, detail) = dispatch_plan(Plan::Lean(oom_plan), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(oom_plan), &req, &cfg, &stop);
     assert_eq!(
-        (outcome, class),
-        (Outcome::InfraFault, Some(FailureClass::ResourceLimit)),
-        "{detail:?}"
+        (res.outcome, res.failure, res.withdraw_modules),
+        (
+            Outcome::InfraFault,
+            Some(FailureClass::ResourceLimit),
+            false
+        ),
+        "{:?}",
+        res.detail
     );
 
     // Stub 3: Timeout -> FailureClass::Timeout (NOT Environment).
@@ -1345,11 +1433,12 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         mathlib_required: false,
         allow_sorry: false,
     };
-    let (outcome, class, detail) = dispatch_plan(Plan::Lean(slow_plan), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(slow_plan), &req, &cfg, &stop);
     assert_eq!(
-        (outcome, class),
-        (Outcome::InfraFault, Some(FailureClass::Timeout)),
-        "{detail:?}"
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::InfraFault, Some(FailureClass::Timeout), false),
+        "{:?}",
+        res.detail
     );
 }
 
@@ -1373,6 +1462,10 @@ source=$(cat)
 case "$source" in
   *"import Missing.Module"*) echo '<stdin>:1:1: error: missing module'; exit 1 ;;
   *"theorem goal"*)
+    if [ -e missing_axiom ]; then
+      echo 'ProofMeshSelfcheckLean:4.36.0'
+      exit 0
+    fi
     if [ -e reject ]; then
       if [ -e race ]; then : > lost; fi
       echo '<stdin>:1:1: error: rejected proof'
@@ -1445,45 +1538,85 @@ echo 'ProofMeshSelfcheckLean:4.36.0'
     };
     let stop = AtomicBool::new(false);
     assert!(validate_lean_plan(&plan(), &req, &cfg));
-    let (out, class, detail) = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
-    assert_eq!((out, class), (Outcome::Passed, None), "{detail:?}");
-    fs::write(root.join("reject"), "").unwrap();
-    let (out, class, detail) = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
     assert_eq!(
-        (out, class),
-        (Outcome::Failed, Some(FailureClass::ProofRejected)),
-        "{detail:?}"
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::Passed, None, false),
+        "{:?}",
+        res.detail
+    );
+    // Source-specific guard EnvFault (@[simp]) must not withdraw healthy modules.
+    let simp_source = "import Toy.Base\n-- @[simp]\ntheorem goal : True := by trivial\n";
+    let simp_req = Request {
+        content_sha256: hex::encode(Sha256::digest(simp_source.as_bytes())),
+        ..req.clone()
+    };
+    let mut simp_plan = plan();
+    simp_plan.request = simp_req.clone();
+    simp_plan.source = simp_source.into();
+    let res = dispatch_plan(Plan::Lean(simp_plan), &simp_req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::InfraFault, Some(FailureClass::Environment), false),
+        "{:?}",
+        res.detail
+    );
+    // Post-guard EnvFault (e.g. missing axiom report) with healthy modules must not withdraw.
+    fs::write(root.join("missing_axiom"), "").unwrap();
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::InfraFault, Some(FailureClass::Environment), false),
+        "{:?}",
+        res.detail
+    );
+    fs::remove_file(root.join("missing_axiom")).unwrap();
+    fs::write(root.join("reject"), "").unwrap();
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::Failed, Some(FailureClass::ProofRejected), false),
+        "{:?}",
+        res.detail
     );
     fs::write(root.join("race"), "").unwrap();
-    let (out, class, detail) = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
     assert_eq!(
-        (out, class),
-        (Outcome::InfraFault, Some(FailureClass::Environment)),
-        "{detail:?}"
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::InfraFault, Some(FailureClass::Environment), true),
+        "{:?}",
+        res.detail
     );
-    let (out, class, detail) = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
     assert_eq!(
-        (out, class),
-        (Outcome::InfraFault, Some(FailureClass::Environment)),
-        "{detail:?}"
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::InfraFault, Some(FailureClass::Environment), true),
+        "{:?}",
+        res.detail
     );
     fs::remove_file(root.join("lost")).unwrap();
     fs::write(root.join("slow"), "").unwrap();
     let mut timed = plan();
     timed.timeout_secs = 1;
-    let (out, class, detail) = dispatch_plan(Plan::Lean(timed), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(timed), &req, &cfg, &stop);
     assert_eq!(
-        (out, class),
-        (Outcome::InfraFault, Some(FailureClass::Timeout)),
-        "{detail:?}"
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::InfraFault, Some(FailureClass::Timeout), false),
+        "{:?}",
+        res.detail
     );
     fs::remove_file(root.join("slow")).unwrap();
     fs::write(root.join("oom"), "").unwrap();
-    let (out, class, detail) = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
     assert_eq!(
-        (out, class),
-        (Outcome::InfraFault, Some(FailureClass::ResourceLimit)),
-        "{detail:?}"
+        (res.outcome, res.failure, res.withdraw_modules),
+        (
+            Outcome::InfraFault,
+            Some(FailureClass::ResourceLimit),
+            false
+        ),
+        "{:?}",
+        res.detail
     );
     fs::remove_file(root.join("oom")).unwrap();
     let mut bad = plan();

@@ -126,7 +126,7 @@ pub async fn draft_plan(
     }
 
     let Some(dispatch) =
-        claim_once_for_worker(&cfg, &identity, &headers, supports_allow_sorry, None).await?
+        claim_once_for_worker(&cfg, &identity, &headers, supports_allow_sorry, None, None).await?
     else {
         return Ok(Code::NO_CONTENT.into_response());
     };

@@ -10,14 +10,15 @@ mod plan;
 mod tests;
 
 use self::plan::{
-    dispatch_plan, is_safe_abs_path, load_plan, LocalLeanConfig, Plan, RemoteLeanPayload,
-    DEFAULT_LEAN_MEMORY_MB, DEFAULT_LEAN_TIMEOUT_SECS, MAX_LEAN_MEMORY_MB, MAX_LEAN_THREADS,
-    MAX_REMOTE_PAYLOAD_BYTES, MIN_LEAN_MEMORY_MB, MIN_LEAN_THREADS,
+    dispatch_plan, is_safe_abs_path, load_plan, DispatchOutcome, LocalLeanConfig, Plan,
+    RemoteLeanPayload, DEFAULT_LEAN_MEMORY_MB, DEFAULT_LEAN_TIMEOUT_SECS, MAX_LEAN_MEMORY_MB,
+    MAX_LEAN_THREADS, MAX_REMOTE_PAYLOAD_BYTES, MIN_LEAN_MEMORY_MB, MIN_LEAN_THREADS,
 };
-use pm_executor::capacity::{MemoryPressure, MemorySample, ReservationLedger, ResourceNeed};
+use pm_executor::capacity::{
+    AdmissionError, MemoryPressure, MemorySample, ReservationLedger, ResourceNeed,
+};
 use pm_verifier_contract::protocol::{
-    is_valid_identifier, is_valid_sha256_hex, ExecutionLease, FailureClass, Outcome, Receipt,
-    Request,
+    is_valid_identifier, is_valid_sha256_hex, ExecutionLease, Outcome, Receipt, Request,
 };
 use reqwest::blocking::Client;
 use serde::Deserialize;
@@ -226,6 +227,7 @@ pub struct Options {
     pub url: Option<String>,
     pub plans: Option<PathBuf>,
     pub worker_id: Option<String>,
+    pub display_name: Option<String>,
     pub capability: Option<String>,
     pub environment: Option<String>,
     pub poll_ms: Option<u64>,
@@ -243,12 +245,13 @@ impl Options {
             }
             let value = args
                 .next()
-                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                .filter(|s| !s.starts_with('-') && (!s.is_empty() || flag == "--display-name"))
                 .ok_or(ServiceError::Config("missing or invalid flag value"))?;
             match flag.as_str() {
                 "--url" => options.url = Some(value),
                 "--plans" => options.plans = Some(PathBuf::from(value)),
                 "--worker-id" => options.worker_id = Some(value),
+                "--display-name" => options.display_name = Some(value),
                 "--capability" => options.capability = Some(value),
                 "--environment" => options.environment = Some(value),
                 "--poll-ms" => {
@@ -280,6 +283,7 @@ struct ServiceConfig {
     base: reqwest::Url,
     token: String,
     worker_id: String,
+    display_name_header: Mutex<Option<String>>,
     capability: Option<String>,
     environment: Option<String>,
     plans: Option<PathBuf>,
@@ -324,6 +328,21 @@ impl ServiceConfig {
         }
 
         let token = load_worker_token()?;
+        let display_name = match options.display_name {
+            Some(v) => Some(v),
+            None => match env::var("PM_VERIFY_DISPLAY_NAME") {
+                Ok(v) => Some(v),
+                Err(env::VarError::NotPresent) => None,
+                Err(env::VarError::NotUnicode(_)) => {
+                    return Err(ServiceError::Config("non-UTF-8 env var"))
+                }
+            },
+        };
+        let display_name_header = if token.starts_with("pmt_") {
+            display_name.map(|v| encode_display_name_header(&v))
+        } else {
+            None
+        };
 
         let worker_id = match options.worker_id {
             Some(v) => v,
@@ -487,6 +506,7 @@ impl ServiceConfig {
             base,
             token,
             worker_id,
+            display_name_header: Mutex::new(display_name_header),
             capability,
             environment,
             plans,
@@ -509,6 +529,16 @@ impl ServiceConfig {
             pressure: Arc::new(Mutex::new(MemoryPressure::default())),
             ledger,
         })
+    }
+}
+
+fn encode_display_name_header(value: &str) -> String {
+    let filtered: String = value.chars().filter(|c| !c.is_control()).collect();
+    let cleaned: String = filtered.trim().chars().take(64).collect();
+    if cleaned.is_empty() {
+        "-".to_owned()
+    } else {
+        hex::encode(cleaned.as_bytes())
     }
 }
 
@@ -1639,13 +1669,33 @@ fn tick(
                 local.memory_mb.max(plan::MATHLIB_LEAN_MEMORY_MB),
                 budget.cpu_millis,
             );
-            if need
+            let exceeds_static = need
                 .memory_bytes
                 .saturating_add(pm_executor::capacity::DEFAULT_SAFETY_MARGIN_BYTES)
-                > budget.memory_bytes
-                || reservation.adjust(need, sample.available_bytes).is_err()
-            {
+                > budget.memory_bytes;
+            if exceeds_static {
                 configured.retain(|n| !is_mathlib(n));
+            } else if let Err(err) = reservation.adjust(need, sample.available_bytes) {
+                match err {
+                    AdmissionError::Cpu | AdmissionError::Memory => {
+                        configured.retain(|n| !is_mathlib(n));
+                    }
+                    _ => {
+                        drop(reservation);
+                        if announce_capacity(
+                            client,
+                            cfg,
+                            0,
+                            &format!("local resource reservation unavailable: {err:?}"),
+                            shutdown,
+                        )?
+                        .is_none()
+                        {
+                            return Ok(TickOutcome::Stopped);
+                        }
+                        return Ok(TickOutcome::Paused);
+                    }
+                }
             }
         }
         let verified =
@@ -1703,6 +1753,9 @@ fn tick(
             )
             .header("x-pm-worker-id", &cfg.worker_id)
             .header("x-pm-lean-modules", modules_header);
+    }
+    if let Some(name) = cfg.display_name_header.lock().unwrap().as_ref() {
+        claim = claim.header("x-pm-display-name-hex", name);
     }
     let wait_enabled = long_poll && cfg.wait_secs > 0;
     if wait_enabled {
@@ -1780,6 +1833,8 @@ fn tick(
         }
         Err(err) => return Err(err),
     };
+    // A shared PAT must not reassert its name after a successful poll.
+    *cfg.display_name_header.lock().unwrap() = None;
     let Some(Claim { lease, request }) = maybe_claim else {
         return if shutdown.phase() != ShutdownPhase::Running {
             Ok(TickOutcome::Stopped)
@@ -1900,14 +1955,11 @@ fn tick(
             }
             reservation
                 .adjust(need, fresh.available_bytes)
-                .map_err(|err| {
-                    use pm_executor::capacity::AdmissionError;
-                    match err {
-                        AdmissionError::Cpu | AdmissionError::Memory => {
-                            (true, "task exceeds static budget")
-                        }
-                        _ => (false, "insufficient dynamic headroom"),
+                .map_err(|err| match err {
+                    AdmissionError::Cpu | AdmissionError::Memory => {
+                        (true, "task exceeds static budget")
                     }
+                    _ => (false, "insufficient dynamic headroom"),
                 })
         });
     if let Err((permanent, why)) = admission {
@@ -1990,14 +2042,16 @@ fn tick(
         Some(Plan::Lean(p)) => p.required_modules.clone(),
         _ => BTreeSet::new(),
     };
-    let (outcome, failure, detail) = match plan {
+    let DispatchOutcome {
+        outcome,
+        failure,
+        detail,
+        withdraw_modules,
+    } = match plan {
         Some(plan) => dispatch_plan(plan, &request, cfg, &control.cancel),
-        None => (Outcome::InfraFault, Some(FailureClass::Environment), None),
+        None => DispatchOutcome::env_fault(None),
     };
-    if !used_modules.is_empty()
-        && outcome == Outcome::InfraFault
-        && failure == Some(FailureClass::Environment)
-    {
+    if withdraw_modules && !used_modules.is_empty() {
         cfg.verified_modules
             .lock()
             .unwrap_or_else(|e| e.into_inner())

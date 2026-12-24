@@ -84,6 +84,7 @@ impl CompatBinding {
 #[derive(Default)]
 pub struct WorkerState {
     pub member_id: Option<String>,
+    pub display_name: Option<String>,
     pub is_static: bool,
     pub trusted: bool,
     pub last_seen: u64,
@@ -505,6 +506,7 @@ impl WorkerRegistry {
             let mut row = json!({
                 "worker_id": wid,
                 "member_id": w.member_id,
+                "display_name": w.display_name,
                 "auth_kind": if w.is_static { "static" } else { "pat" },
                 "status": status,
                 "health_status": health_status,
@@ -550,6 +552,7 @@ impl WorkerRegistry {
             workers_json.push(json!({
                 "worker_id": rec.worker_id,
                 "member_id": rec.member_id,
+                "display_name": Value::Null,
                 "auth_kind": "pat",
                 "status": "QUARANTINED",
                 "health_status": "QUARANTINED",

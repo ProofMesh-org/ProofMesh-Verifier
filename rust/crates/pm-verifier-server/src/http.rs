@@ -248,6 +248,38 @@ fn worker_supports_allow_sorry(headers: &HeaderMap, identity: &WorkerIdentity) -
     false
 }
 
+/// Decode the optional UTF-8 hex display-name wire value. A missing header
+/// leaves the current value alone; `-` explicitly clears it.
+fn claim_display_name(
+    headers: &HeaderMap,
+    identity: &WorkerIdentity,
+) -> Result<Option<Option<String>>, ApiError> {
+    let mut values = headers.get_all("x-pm-display-name-hex").iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if identity.is_static || values.next().is_some() {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_display_name"));
+    }
+    let wire = value.as_bytes();
+    if wire.len() > 512 {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_display_name"));
+    }
+    if wire == b"-" {
+        return Ok(Some(None));
+    }
+    let decoded =
+        hex::decode(wire).map_err(|_| ApiError::new(Code::BAD_REQUEST, "invalid_display_name"))?;
+    let decoded = String::from_utf8(decoded)
+        .map_err(|_| ApiError::new(Code::BAD_REQUEST, "invalid_display_name"))?;
+    let cleaned: String = decoded.chars().filter(|c| !c.is_control()).collect();
+    let cleaned = cleaned.trim();
+    if cleaned.chars().count() > 64 {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_display_name"));
+    }
+    Ok(Some((!cleaned.is_empty()).then(|| cleaned.to_owned())))
+}
+
 pub async fn run_blocking<T, F>(cfg: App, f: F) -> Result<T, ApiError>
 where
     T: Send + 'static,
@@ -542,6 +574,7 @@ pub async fn claim_once_for_worker(
     identity: &WorkerIdentity,
     headers: &HeaderMap,
     supports_allow_sorry: bool,
+    display_name: Option<Option<String>>,
     resource_config: Option<(String, bool, u64)>,
 ) -> Result<Option<ClaimedDispatch>, ApiError> {
     if cfg.quarantine.is_quarantined(&identity.worker_id) {
@@ -608,6 +641,9 @@ pub async fn claim_once_for_worker(
         };
         if generation.is_some_and(|g| !w.accepts_generation(g, t)) {
             return Ok(None);
+        }
+        if let Some(name) = display_name {
+            w.display_name = name;
         }
         let excluded = w.synthetic_excluded_config.as_ref().is_some_and(|old| {
             resource_config
@@ -917,6 +953,7 @@ async fn claim_inner(
         return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
     }
     check_specialized_scope_headers(&cfg, &headers, &identity)?;
+    let mut display_name = claim_display_name(&headers, &identity)?;
 
     if !resource_mode {
         let reg = cfg.registry.lock().unwrap();
@@ -939,6 +976,9 @@ async fn claim_inner(
                 }
                 binding.claimed = true;
                 w.last_seen = now();
+                if let Some(name) = display_name.take() {
+                    w.display_name = name;
+                }
                 return Ok(Json(json!({
                     "request": binding.wire_request(),
                     "lease": binding.wire_lease(),
@@ -956,6 +996,10 @@ async fn claim_inner(
             .get_mut(&identity.worker_id)
             .filter(|w| w.capacity_expires_at > now() && w.capacity_available_slots > 0)
             .ok_or_else(|| ApiError::new(Code::CONFLICT, "capacity_required"))?;
+        // Even a busy dispatch returns a successful idle poll. Apply the one-shot name first.
+        if let Some(name) = display_name.take() {
+            w.display_name = name;
+        }
         if w.capacity_claimed {
             return Ok(Json(Value::Null));
         }
@@ -1015,6 +1059,7 @@ async fn claim_inner(
             &identity,
             &headers,
             supports_allow_sorry,
+            display_name.take(),
             resource_config,
         )
         .await?
