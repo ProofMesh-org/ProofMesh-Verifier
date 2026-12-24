@@ -2037,50 +2037,56 @@ async fn capacity_wakeup_is_isolated_per_worker() {
         .await;
         assert_eq!(code, Code::OK);
     }
-    {
+    let bob_notify = {
         let mut reg = cfg.registry.lock().unwrap();
         assert_eq!(reg.workers.len(), 2);
-        let notifies: Vec<_> = reg
-            .workers
-            .values()
-            .map(|w| Arc::clone(&w.capacity_notify))
-            .collect();
-        assert!(
-            !Arc::ptr_eq(&notifies[0], &notifies[1]),
-            "each worker must have its own capacity_notify"
-        );
         for w in reg.workers.values_mut() {
             w.ready = true;
             w.canary_verified = true;
         }
-    }
+        let bob = reg
+            .workers
+            .values()
+            .find(|w| w.member_id.as_deref() == Some("bob"))
+            .unwrap();
+        Arc::clone(&bob.capacity_notify)
+    };
+    let claim = |pat: &'static str| {
+        let router = worker.clone();
+        tokio::spawn(async move {
+            send_req(
+                &router,
+                Method::POST,
+                "/v1/resource-claim",
+                Some(pat),
+                &[("x-pm-wait-secs", "20")],
+                None,
+            )
+            .await
+        })
+    };
+    let alice_task = claim(pat_alice);
+    let bob_task = claim(pat_bob);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !cfg
+            .registry
+            .lock()
+            .unwrap()
+            .workers
+            .values()
+            .all(|w| w.capacity_claimed)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both workers must enter the long poll before draining A");
+    assert!(!alice_task.is_finished() && !bob_task.is_finished());
 
-    let alice_router = worker.clone();
-    let alice_task = tokio::spawn(async move {
-        send_req(
-            &alice_router,
-            Method::POST,
-            "/v1/resource-claim",
-            Some(pat_alice),
-            &[("x-pm-wait-secs", "20")],
-            None,
-        )
-        .await
-    });
-    let bob_router = worker.clone();
-    let bob_task = tokio::spawn(async move {
-        send_req(
-            &bob_router,
-            Method::POST,
-            "/v1/resource-claim",
-            Some(pat_bob),
-            &[("x-pm-wait-secs", "20")],
-            None,
-        )
-        .await
-    });
-
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    // A spurious wake can be hidden by B rechecking its generation and waiting again.
+    let bob_wake = bob_notify.notified();
+    tokio::pin!(bob_wake);
+    bob_wake.as_mut().enable();
     let (code, _, _) = send_json(
         &worker,
         Method::POST,
@@ -2098,7 +2104,12 @@ async fn capacity_wakeup_is_isolated_per_worker() {
     assert_eq!(code, Code::OK);
     assert!(body.is_null(), "expected 200 null for worker A, got {body}");
 
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(250), bob_wake)
+            .await
+            .is_err(),
+        "draining A notified B"
+    );
     assert!(
         !bob_task.is_finished(),
         "worker B long-poll must NOT be woken by worker A's POST /v1/capacity"
