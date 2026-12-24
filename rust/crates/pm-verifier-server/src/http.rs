@@ -923,6 +923,10 @@ async fn claim_inner(
             .get_mut(&identity.worker_id)
             .filter(|w| w.capacity_expires_at > now() && w.capacity_available_slots > 0)
             .ok_or_else(|| ApiError::new(Code::CONFLICT, "capacity_required"))?;
+        // Even a busy dispatch returns a successful idle poll. Apply the one-shot name first.
+        if let Some(name) = display_name.take() {
+            w.display_name = name;
+        }
         if w.capacity_claimed {
             return Ok(Json(Value::Null));
         }

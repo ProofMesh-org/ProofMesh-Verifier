@@ -2265,3 +2265,64 @@ async fn pat_claim_updates_canonical_display_name_with_validation() {
         Code::BAD_REQUEST
     );
 }
+
+#[tokio::test]
+async fn resource_claim_updates_display_name_even_when_dispatch_is_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = "pmt_participant-token";
+    let host = Arc::new(Mutex::new(MockHostState::default()));
+    host.lock().unwrap().tokens.insert(
+        token.into(),
+        ("member-1".into(), vec!["draft_verifier".into()]),
+    );
+    let cfg = unified_test_app(dir.path(), spawn_mock_host(host).await, 0, false);
+    let router = build_worker_router(cfg.clone());
+    let report = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"config-1","mathlib":true});
+    for (wire, expected) in [("416461", Some("Ada")), ("-", None)] {
+        assert_eq!(
+            send_json(
+                &router,
+                Method::POST,
+                "/v1/capacity",
+                Some(token),
+                Some(report.clone())
+            )
+            .await
+            .0,
+            Code::OK
+        );
+        let gate = cfg
+            .registry
+            .lock()
+            .unwrap()
+            .workers
+            .values()
+            .next()
+            .unwrap()
+            .dispatch
+            .clone();
+        let _busy = gate.try_lock_owned().unwrap();
+        let (code, _, _) = send_req(
+            &router,
+            Method::POST,
+            "/v1/resource-claim",
+            Some(token),
+            &[("x-pm-display-name-hex", wire)],
+            None,
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(
+            cfg.registry
+                .lock()
+                .unwrap()
+                .workers
+                .values()
+                .next()
+                .unwrap()
+                .display_name
+                .as_deref(),
+            expected
+        );
+    }
+}
