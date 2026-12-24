@@ -89,7 +89,7 @@ fn reject_drift_before_launch_and_bind_version_to_audited_declaration() {
         .unwrap();
         fs::set_permissions(&lean, fs::Permissions::from_mode(0o700)).unwrap();
     };
-    configure("ProofMeshSelfcheckLean:4.36.0\n'goal' does not depend on any axioms");
+    configure("'goal' does not depend on any axioms\nProofMeshSelfcheckLean:4.36.0");
     env_fault(check(dir, &lean, GOOD, &baseline), "must expose");
     fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0").unwrap();
     fs::write(dir.join("lake-manifest.json"), manifest).unwrap();

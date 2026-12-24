@@ -743,17 +743,17 @@ fn wrapped_long_node_axiom_report_and_frozen_check_order() {
     fs::write(dir.join("lake-manifest.json"), "{}").unwrap();
     let sha = format!("{:x}", Sha256::digest(b"{}"));
     let lean = dir.join("stub-lean");
-    let ns = "ProofMesh.Node_p375_exclude_two_smooth_divisors_60_61_hi_no37_no41_div43_div47_div31_div53";
+    let ns =
+        "ProofMesh.Node_p375_exclude_two_smooth_divisors_60_61_hi_no37_no41_div43_div47_div31_no53";
     let target = format!("{ns}.goal");
     fs::write(
         &lean,
         format!(
             "#!/bin/sh\nset -eu\n/bin/cat > captured_stdin.lean\n\
-             printf '%s\\n' 'ProofMeshSelfcheckLean:4.36.0'\n\
              printf '%s\\n' \"'{target}' depends on axioms: [Classical.choice,\"\n\
              printf '%s\\n' ' Quot.sound,'\n\
              printf '%s\\n' ' propext]'\n\
-             printf '%s\\n' '<stdin>:12:0: warning: trailing linter output'\n"
+             printf '%s\\n' 'ProofMeshSelfcheckLean:4.36.0'\n"
         ),
     )
     .unwrap();
