@@ -129,6 +129,9 @@ fn next_work_request(listener: &TcpListener) -> (String, Vec<u8>, std::net::TcpS
 }
 
 fn read_http_req(stream: std::net::TcpStream) -> (String, Vec<u8>, std::net::TcpStream) {
+    let timeout = Some(Duration::from_secs(2));
+    stream.set_read_timeout(timeout).unwrap();
+    stream.set_write_timeout(timeout).unwrap();
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
@@ -136,7 +139,11 @@ fn read_http_req(stream: std::net::TcpStream) -> (String, Vec<u8>, std::net::Tcp
     let mut len = 0usize;
     loop {
         line.clear();
-        reader.read_line(&mut line).unwrap();
+        assert_ne!(
+            reader.read_line(&mut line).unwrap(),
+            0,
+            "EOF in HTTP headers"
+        );
         if line == "\r\n" {
             break;
         }

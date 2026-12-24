@@ -86,6 +86,8 @@ enum ShutdownPhase {
 
 #[derive(Clone)]
 struct ShutdownControl {
+    #[cfg(test)]
+    renew_body_started: Option<mpsc::Sender<()>>,
     drain_requested: Arc<AtomicBool>,
     force_stop: Arc<AtomicBool>,
     drain_deadline: Arc<Mutex<Option<Instant>>>,
@@ -100,6 +102,8 @@ struct ShutdownControl {
 impl ShutdownControl {
     fn new(drain_timeout: Duration, use_process_signals: bool) -> Self {
         Self {
+            #[cfg(test)]
+            renew_body_started: None,
             drain_requested: Arc::new(AtomicBool::new(false)),
             force_stop: Arc::new(AtomicBool::new(false)),
             drain_deadline: Arc::new(Mutex::new(None)),
@@ -1256,12 +1260,26 @@ fn spawn_lease_renewer(
                 let req_lease_id = lease_id.clone();
                 let req_request_id = request_id.clone();
                 let req_worker_id = worker_id.clone();
+                #[cfg(test)]
+                let body_started = shutdown.renew_body_started.clone();
                 let outcome = match run_until_force_stop(&shutdown, move || {
                     let Ok(resp) = req.send() else {
                         return RenewOutcome::Transient;
                     };
                     let code = resp.status().as_u16();
                     if resp.status().is_success() {
+                        #[cfg(test)]
+                        let resp = {
+                            let mut resp = resp;
+                            if let Some(started) = body_started {
+                                // The stalled-response fixture sends a leading JSON space.
+                                let mut prefix = [0];
+                                resp.read_exact(&mut prefix).unwrap();
+                                assert_eq!(prefix, [b' ']);
+                                started.send(()).unwrap();
+                            }
+                            resp
+                        };
                         let valid = resp.json::<ExecutionLease>().ok().is_some_and(|renewed| {
                             renewed.validate().is_ok()
                                 && renewed.lease_id == req_lease_id

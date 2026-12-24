@@ -17,13 +17,7 @@ fn pressure_during_long_poll_declines_then_recovers() {
     let shutdown = ShutdownControl::new(Duration::from_secs(DEFAULT_DRAIN_TIMEOUT_SECS), false);
     let quit = shutdown.clone();
     let server = thread::spawn(move || {
-        struct StopOnExit(ShutdownControl);
-        impl Drop for StopOnExit {
-            fn drop(&mut self) {
-                self.0.request_force_stop();
-            }
-        }
-        let _guard = StopOnExit(quit.clone());
+        let _guard = StopOnServerPanic(quit.clone());
         let request = sample_req("lab725:holdout-check", b"{}");
         let lease = ExecutionLease {
             lease_id: "lease-0000000000000001".into(),
@@ -39,22 +33,9 @@ fn pressure_during_long_poll_declines_then_recovers() {
         let mut paused = None;
         let mut slots = None;
         let deadline = Instant::now() + Duration::from_secs(15);
-        listener.set_nonblocking(true).unwrap();
         for _ in 0..20 {
-            let stream = loop {
-                if Instant::now() > deadline {
-                    quit.request_force_stop();
-                    panic!("resource recovery timed out");
-                }
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5))
-                    }
-                    Err(e) => panic!("{e}"),
-                }
-            };
-            let (path, bytes, mut stream) = read_http_req(stream);
+            let (path, bytes, mut stream) =
+                accept_test_request_until(&listener, deadline, "resource recovery");
             let response = match path.as_str() {
                 "/v1/capacity" => {
                     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -97,7 +78,7 @@ fn pressure_during_long_poll_declines_then_recovers() {
     });
     let client = loopback_test_client(Duration::from_secs(5));
     run_loop(&client, &client, &cfg, &shutdown).unwrap();
-    server.join().unwrap();
+    join_test_http(server);
     assert!(cfg.heartbeat_file.is_file());
     assert_eq!(cfg.ledger.used(), (0, 0, 0));
 }
@@ -116,7 +97,11 @@ fn paused_once_and_failed_writes_never_leak_a_reservation() {
             .unwrap();
         let ledger = cfg.ledger.clone();
         let server = thread::spawn(move || {
-            let (path, bytes, mut stream) = read_http_req(listener.accept().unwrap().0);
+            let (path, bytes, mut stream) = accept_test_request_until(
+                &listener,
+                Instant::now() + TEST_HTTP_LIMIT,
+                "capacity report",
+            );
             assert_eq!(path, "/v1/capacity");
             let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(report["available_slots"], u8::from(stage != "paused"));
@@ -124,8 +109,7 @@ fn paused_once_and_failed_writes_never_leak_a_reservation() {
             if stage == "paused" {
                 return;
             }
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/resource-claim");
+            let mut stream = expect_http(&listener, "/v1/resource-claim");
             assert_eq!(ledger.used().2, 1);
             if stage == "claim" {
                 return;
@@ -149,8 +133,7 @@ fn paused_once_and_failed_writes_never_leak_a_reservation() {
                 "200 OK",
                 &json!({"request":request,"lease":lease}),
             );
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/start");
+            let mut stream = expect_http(&listener, "/v1/start");
             if stage == "bad_ack" {
                 write_http_json(&mut stream, "202 Accepted", &json!({"status":"started"}));
                 return;
@@ -159,8 +142,7 @@ fn paused_once_and_failed_writes_never_leak_a_reservation() {
                 return;
             }
             write_http_json(&mut stream, "200 OK", &json!({"status":"started"}));
-            let (path, _, _) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/complete");
+            drop(expect_http(&listener, "/v1/complete"));
             assert_eq!(ledger.used(), (0, 0, 0));
         });
         let client = loopback_test_client(Duration::from_secs(4));
@@ -177,7 +159,7 @@ fn paused_once_and_failed_writes_never_leak_a_reservation() {
             "idle" => assert_eq!(result, Ok(TickOutcome::Idle)),
             _ => assert_eq!(result, Err(ServiceError::Transport)),
         }
-        server.join().unwrap();
+        join_test_http(server);
         assert_eq!(cfg.ledger.used(), (0, 0, 0));
     }
 }
@@ -207,14 +189,17 @@ fn corrected_local_plan_can_start_under_the_same_capacity_id() {
     let server = thread::spawn(move || {
         let mut config = None;
         for attempt in 1..=2 {
-            let (route, bytes, mut stream) = read_http_req(listener.accept().unwrap().0);
+            let (route, bytes, mut stream) = accept_test_request_until(
+                &listener,
+                Instant::now() + TEST_HTTP_LIMIT,
+                "capacity report",
+            );
             assert_eq!(route, "/v1/capacity");
             let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             let id = report["config_id"].as_str().unwrap().to_owned();
             assert_eq!(config.get_or_insert(id.clone()), &id);
             write_http_json(&mut stream, "200 OK", &resource_ack());
-            let (route, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(route, "/v1/resource-claim");
+            let mut stream = expect_http(&listener, "/v1/resource-claim");
             let lease = ExecutionLease {
                 lease_id: format!("lease-{attempt:016x}"),
                 request_id: request.request_id.clone(),
@@ -229,7 +214,11 @@ fn corrected_local_plan_can_start_under_the_same_capacity_id() {
                 "200 OK",
                 &json!({"request":request,"lease":lease}),
             );
-            let (route, bytes, mut stream) = read_http_req(listener.accept().unwrap().0);
+            let (route, bytes, mut stream) = accept_test_request_until(
+                &listener,
+                Instant::now() + TEST_HTTP_LIMIT,
+                "decline or start",
+            );
             if attempt == 2 {
                 assert_eq!(route, "/v1/start");
                 // Stop at admission without executing a compiler.
@@ -242,8 +231,7 @@ fn corrected_local_plan_can_start_under_the_same_capacity_id() {
                 "temporary"
             );
             write_http_json(&mut stream, "200 OK", &json!({"status":"declined"}));
-            let (route, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(route, "/v1/capacity");
+            let mut stream = expect_http(&listener, "/v1/capacity");
             write_http_json(&mut stream, "200 OK", &resource_ack());
         }
     });
@@ -259,7 +247,7 @@ fn corrected_local_plan_can_start_under_the_same_capacity_id() {
         tick(&client, &client, &cfg, &shutdown, false),
         Err(ServiceError::LeaseLost)
     );
-    server.join().unwrap();
+    join_test_http(server);
     assert_eq!(cfg.ledger.used(), (0, 0, 0));
 }
 
@@ -352,7 +340,7 @@ fn drain_idle_exits_cleanly_without_claiming() {
         saw
     });
     assert_eq!(run_loop(&client, &renew_client, &cfg, &shutdown), Ok(()));
-    let saw = server.join().unwrap();
+    let saw = join_test_http(server);
     assert!(
         !saw.iter().any(|p| p == "/v1/resource-claim"),
         "must not claim while draining: {saw:?}"
@@ -371,31 +359,26 @@ fn drain_in_flight_long_poll_wakes_via_capacity_zero_and_exits_fast() {
     cfg.wait_secs = 20;
     let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
     let drain_trigger = shutdown.clone();
-    let (wake_tx, wake_rx) = mpsc::channel();
     let server = thread::spawn(move || {
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/capacity");
+        let _on_failure = StopOnServerPanic(drain_trigger.clone());
+        let mut stream = expect_http(&listener, "/v1/capacity");
         write_http_json(&mut stream, "200 OK", &resource_ack());
 
-        let (path, _, mut claim_stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/resource-claim");
-        // Spawn watcher to return 200 null only after draining capacity(0) arrives.
-        thread::spawn(move || {
-            wake_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            write_http_json(&mut claim_stream, "200 OK", &json!(null));
-        });
-
-        // Trigger drain while claim long-poll is blocked.
-        thread::sleep(Duration::from_millis(80));
+        let mut claim_stream = expect_http(&listener, "/v1/resource-claim");
+        // Keep the claim pending until this worker advertises zero capacity.
         drain_trigger.request_drain();
 
-        let (path, bytes, mut cap_stream) = read_http_req(listener.accept().unwrap().0);
+        let (path, bytes, mut cap_stream) = accept_test_request_until(
+            &listener,
+            Instant::now() + TEST_HTTP_LIMIT,
+            "draining capacity",
+        );
         assert_eq!(path, "/v1/capacity");
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["available_slots"], 0);
         assert_eq!(body["reason"], "draining");
         write_http_json(&mut cap_stream, "200 OK", &resource_ack());
-        let _ = wake_tx.send(());
+        write_http_json(&mut claim_stream, "200 OK", &json!(null));
     });
     let client = loopback_test_client(Duration::from_secs(35));
     let renew_client = build_renew_client(&cfg.base).unwrap();
@@ -406,7 +389,7 @@ fn drain_in_flight_long_poll_wakes_via_capacity_zero_and_exits_fast() {
         "took {:?}",
         started.elapsed()
     );
-    server.join().unwrap();
+    join_test_http(server);
     assert_eq!(cfg.ledger.used(), (0, 0, 0));
 }
 
@@ -424,13 +407,12 @@ fn drain_lease_assigned_during_long_poll_triggers_temporary_decline() {
     let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
     let drain_trigger = shutdown.clone();
     let server = thread::spawn(move || {
+        let _on_failure = StopOnServerPanic(drain_trigger.clone());
         let mut seen = Vec::new();
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/capacity");
+        let mut stream = expect_http(&listener, "/v1/capacity");
         write_http_json(&mut stream, "200 OK", &resource_ack());
 
-        let (path, _, mut claim_stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/resource-claim");
+        let mut claim_stream = expect_http(&listener, "/v1/resource-claim");
         // Race: drain arrives just before the server returns an already-assigned lease.
         drain_trigger.request_drain();
         thread::sleep(Duration::from_millis(80));
@@ -470,7 +452,7 @@ fn drain_lease_assigned_during_long_poll_triggers_temporary_decline() {
     let client = loopback_test_client(Duration::from_secs(35));
     let renew_client = build_renew_client(&cfg.base).unwrap();
     assert_eq!(run_loop(&client, &renew_client, &cfg, &shutdown), Ok(()));
-    let (seen, declined_reason) = server.join().unwrap();
+    let (seen, declined_reason) = join_test_http(server);
     assert_eq!(declined_reason.as_deref(), Some("temporary"));
     assert!(!seen
         .iter()
@@ -491,12 +473,11 @@ fn drain_pre_start_decline_transport_error_logs_and_exits_cleanly() {
     let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
     let drain_trigger = shutdown.clone();
     let server = thread::spawn(move || {
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/capacity");
+        let _on_failure = StopOnServerPanic(drain_trigger.clone());
+        let mut stream = expect_http(&listener, "/v1/capacity");
         write_http_json(&mut stream, "200 OK", &resource_ack());
 
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/resource-claim");
+        let mut stream = expect_http(&listener, "/v1/resource-claim");
         drain_trigger.request_drain();
         write_http_json(
             &mut stream,
@@ -504,19 +485,17 @@ fn drain_pre_start_decline_transport_error_logs_and_exits_cleanly() {
             &json!({"request": request, "lease": lease}),
         );
 
-        let (path, _, stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/decline");
+        let stream = expect_http(&listener, "/v1/decline");
         // Drop TCP connection without responding (unknown decline outcome).
         drop(stream);
 
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/capacity");
+        let mut stream = expect_http(&listener, "/v1/capacity");
         write_http_json(&mut stream, "200 OK", &resource_ack());
     });
     let client = loopback_test_client(Duration::from_secs(5));
     let renew_client = build_renew_client(&cfg.base).unwrap();
     assert_eq!(run_loop(&client, &renew_client, &cfg, &shutdown), Ok(()));
-    server.join().unwrap();
+    join_test_http(server);
     assert_eq!(cfg.ledger.used(), (0, 0, 0));
 }
 
@@ -558,7 +537,7 @@ fn drain_pre_start_legacy_no_decline_completes_on_drain_and_stops_on_force() {
         handle_pre_start_drain(&renew_client, &cfg, &forced, &lease, false),
         Some(TickOutcome::Stopped)
     );
-    server.join().unwrap();
+    join_test_http(server);
 }
 
 #[test]
@@ -573,20 +552,9 @@ fn drain_ambiguous_start_never_declines() {
     let lease = sample_lease(&request, 220);
     let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
     let server = thread::spawn(move || {
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/capacity");
-        write_http_json(&mut stream, "200 OK", &resource_ack());
+        serve_lease(&listener, &request, &lease);
 
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/resource-claim");
-        write_http_json(
-            &mut stream,
-            "200 OK",
-            &json!({"request": request, "lease": lease}),
-        );
-
-        let (path, _, stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/start");
+        let stream = expect_http(&listener, "/v1/start");
         // Ambiguous TCP drop on /v1/start: worker MUST NOT call /v1/decline.
         drop(stream);
 
@@ -606,7 +574,7 @@ fn drain_ambiguous_start_never_declines() {
         tick(&client, &renew_client, &cfg, &shutdown, false),
         Err(ServiceError::Transport)
     );
-    server.join().unwrap();
+    join_test_http(server);
     assert_eq!(cfg.ledger.used(), (0, 0, 0));
 }
 
@@ -631,6 +599,7 @@ fn drain_1st_sigterm_finishes_active_job_and_submits_receipt() {
     let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
     let drain_trigger = shutdown.clone();
     let server = thread::spawn(move || {
+        let _on_failure = StopOnServerPanic(drain_trigger.clone());
         let mut renew_count = 0usize;
         let mut completed = None;
         let mut saw_draining = false;
@@ -690,16 +659,52 @@ fn drain_1st_sigterm_finishes_active_job_and_submits_receipt() {
                 Err(e) => panic!("{e}"),
             }
         }
-        (renew_count, completed, saw_draining)
+        assert!(saw_draining, "missing draining capacity report");
+        (renew_count, completed)
     });
     let client = loopback_test_client(Duration::from_secs(5));
     let renew_client = build_renew_client(&cfg.base).unwrap();
     assert_eq!(run_loop(&client, &renew_client, &cfg, &shutdown), Ok(()));
-    let (renew_count, completed, saw_draining) = server.join().unwrap();
+    let (renew_count, completed) = join_test_http(server);
     assert!(renew_count >= 1, "renewer must keep renewing during drain");
     assert_eq!(completed, Some(Outcome::Passed));
-    assert!(saw_draining);
     assert_eq!(cfg.ledger.used(), (0, 0, 0));
+}
+
+// A zero signal distinguishes a missing process from a permission or syscall error.
+fn child_is_alive(pid: libc::pid_t) -> bool {
+    assert!(pid > 1, "invalid child PID {pid}");
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    let error = std::io::Error::last_os_error();
+    assert_eq!(
+        error.raw_os_error(),
+        Some(libc::ESRCH),
+        "checking child PID {pid}: {error}"
+    );
+    false
+}
+
+fn wait_for_live_child_pid(path: &std::path::Path) -> libc::pid_t {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match fs::read_to_string(path) {
+            Ok(text) if !text.trim().is_empty() => {
+                let pid = text
+                    .trim()
+                    .parse::<libc::pid_t>()
+                    .expect("invalid child PID");
+                assert!(child_is_alive(pid), "child PID {pid} already exited");
+                return pid;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("reading child PID: {e}"),
+        }
+        assert!(Instant::now() < deadline, "child PID was not published");
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -729,21 +734,14 @@ fn drain_2nd_sigterm_or_timeout_cancels_and_reaps_without_false_receipt() {
         let lease = sample_lease(&request, 220);
         let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
         let trigger = shutdown.clone();
+        let (pid_tx, pid_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
         let server = thread::spawn(move || {
+            let _guard = StopOnServerPanic(trigger.clone());
+            serve_started_lease(&listener, &request, &lease);
+            let pid = wait_for_live_child_pid(&pid_file);
+            pid_tx.send(pid).unwrap();
             let mut saw_complete = false;
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/capacity");
-            write_http_json(&mut stream, "200 OK", &resource_ack());
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/resource-claim");
-            write_http_json(
-                &mut stream,
-                "200 OK",
-                &json!({"request": request, "lease": lease}),
-            );
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/start");
-            write_http_json(&mut stream, "200 OK", &json!({"status": "started"}));
             trigger.request_drain();
             if mode == "second_sigterm" {
                 thread::sleep(Duration::from_millis(250));
@@ -774,36 +772,112 @@ fn drain_2nd_sigterm_or_timeout_cancels_and_reaps_without_false_receipt() {
                     Err(e) => panic!("{e}"),
                 }
             }
+            // A cleanup force-stop must never be the reason this test passes.
+            done_rx
+                .try_recv()
+                .expect("worker did not stop before mock cleanup");
             saw_complete
         });
         let client = loopback_test_client(Duration::from_secs(5));
         let renew_client = build_renew_client(&cfg.base).unwrap();
         let started = Instant::now();
-        assert_eq!(
-            tick(&client, &renew_client, &cfg, &shutdown, false),
-            Ok(TickOutcome::Stopped)
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(4),
-            "{mode}: took {:?}",
-            started.elapsed()
-        );
-        if let Ok(pid_text) = fs::read_to_string(&pid_file) {
-            if let Ok(pid) = pid_text.trim().parse::<i32>() {
-                // Verify grandchild process inside the killed process group is gone.
-                thread::sleep(Duration::from_millis(100));
-                let alive = unsafe { libc::kill(pid, 0) } == 0;
-                assert!(
-                    !alive,
-                    "{mode}: child pid {pid} survived force cancellation"
-                );
+        let outcome = tick(&client, &renew_client, &cfg, &shutdown, false);
+        let elapsed = started.elapsed();
+        let _ = done_tx.send(());
+        let Ok(pid) = pid_rx.recv_timeout(TEST_HTTP_LIMIT) else {
+            join_test_http(server);
+            panic!("no live child reported");
+        };
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while child_is_alive(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let survived = child_is_alive(pid);
+        if survived {
+            // Only clean up the fixture child just observed alive, never a stale PID after join.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
             }
         }
+        let saw_complete = join_test_http(server);
         assert!(
-            !server.join().unwrap(),
+            !survived,
+            "{mode}: child pid {pid} survived force cancellation"
+        );
+        assert_eq!(outcome, Ok(TickOutcome::Stopped));
+        assert!(elapsed < Duration::from_secs(4), "{mode}: took {elapsed:?}");
+        assert!(
+            !saw_complete,
             "{mode}: must NEVER submit a false receipt on force cancel"
         );
         assert_eq!(cfg.ledger.used(), (0, 0, 0));
+    }
+}
+
+fn accept_test_request_until(
+    listener: &TcpListener,
+    deadline: Instant,
+    phase: &str,
+) -> (String, Vec<u8>, std::net::TcpStream) {
+    listener.set_nonblocking(true).unwrap();
+    loop {
+        assert!(Instant::now() < deadline, "timed out waiting for {phase}");
+        match listener.accept() {
+            Ok((stream, _)) => return read_http_req(stream),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+fn expect_http(listener: &TcpListener, path: &str) -> std::net::TcpStream {
+    let (actual, _, stream) =
+        accept_test_request_until(listener, Instant::now() + TEST_HTTP_LIMIT, path);
+    assert_eq!(actual, path);
+    stream
+}
+
+fn serve_lease(listener: &TcpListener, request: &Request, lease: &ExecutionLease) {
+    write_http_json(
+        &mut expect_http(listener, "/v1/capacity"),
+        "200 OK",
+        &resource_ack(),
+    );
+    write_http_json(
+        &mut expect_http(listener, "/v1/resource-claim"),
+        "200 OK",
+        &json!({"request": request, "lease": lease}),
+    );
+}
+
+fn serve_started_lease(listener: &TcpListener, request: &Request, lease: &ExecutionLease) {
+    serve_lease(listener, request, lease);
+    write_http_json(
+        &mut expect_http(listener, "/v1/start"),
+        "200 OK",
+        &json!({"status": "started"}),
+    );
+}
+
+// Early renewals are legitimate, but cannot satisfy the in-flight assertion.
+fn await_complete(
+    listener: &TcpListener,
+    lease: &mut ExecutionLease,
+    deadline: Instant,
+) -> (Receipt, std::net::TcpStream) {
+    loop {
+        let (path, body, mut stream) =
+            accept_test_request_until(listener, deadline, "/v1/complete");
+        match path.as_str() {
+            "/v1/complete" => return (serde_json::from_slice(&body).unwrap(), stream),
+            "/v1/renew" => {
+                lease.expires_at += 2;
+                write_http_json(&mut stream, "200 OK", &json!(lease));
+            }
+            _ => panic!("unexpected {path} before complete"),
+        }
     }
 }
 
@@ -820,56 +894,37 @@ fn renew_keeps_lease_alive_during_slow_complete() {
     let lease = sample_lease(&request, 102); // short 2s TTL
     let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
     let server = thread::spawn(move || {
-        let mut renew_count = 0usize;
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/capacity");
-        write_http_json(&mut stream, "200 OK", &resource_ack());
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/resource-claim");
-        write_http_json(
-            &mut stream,
-            "200 OK",
-            &json!({"request": request, "lease": lease}),
-        );
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/start");
-        write_http_json(&mut stream, "200 OK", &json!({"status": "started"}));
+        serve_started_lease(&listener, &request, &lease);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut lease = lease;
+        let (receipt, mut complete_stream) = await_complete(&listener, &mut lease, deadline);
 
-        let complete_deadline = Instant::now() + Duration::from_millis(1300);
-        let mut complete_stream = None;
-        let mut complete_body = None;
-        listener.set_nonblocking(true).unwrap();
-        while complete_stream.is_none() || Instant::now() < complete_deadline {
+        // Hold the completion response open for a fixed window. Count only
+        // renewals received while that response is pending.
+        let response_deadline = Instant::now() + Duration::from_millis(1300);
+        let mut renew_count = 0usize;
+        while Instant::now() < response_deadline {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let (path, bytes, mut stream) = read_http_req(stream);
-                    match path.as_str() {
-                        "/v1/complete" => {
-                            complete_body = Some(bytes);
-                            complete_stream = Some(stream);
-                        }
-                        "/v1/renew" => {
-                            renew_count += 1;
-                            let mut renewed = lease.clone();
-                            renewed.expires_at += 2 * renew_count as u64;
-                            write_http_json(
-                                &mut stream,
-                                "200 OK",
-                                &serde_json::to_value(renewed).unwrap(),
-                            );
-                        }
-                        other => panic!("unexpected {other}"),
-                    }
+                    let (path, _, mut stream) = read_http_req(stream);
+                    assert_eq!(path, "/v1/renew");
+                    renew_count += 1;
+                    let mut renewed = lease.clone();
+                    renewed.expires_at += 2 * renew_count as u64;
+                    write_http_json(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::to_value(renewed).unwrap(),
+                    );
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10))
+                    thread::sleep(Duration::from_millis(5));
                 }
                 Err(e) => panic!("{e}"),
             }
         }
-        let receipt: Receipt = serde_json::from_slice(&complete_body.unwrap()).unwrap();
         write_http_json(
-            &mut complete_stream.unwrap(),
+            &mut complete_stream,
             "200 OK",
             &json!({"status": "completed", "receipt": receipt}),
         );
@@ -877,11 +932,9 @@ fn renew_keeps_lease_alive_during_slow_complete() {
     });
     let client = loopback_test_client(Duration::from_secs(5));
     let renew_client = build_renew_client(&cfg.base).unwrap();
-    assert_eq!(
-        tick(&client, &renew_client, &cfg, &shutdown, false),
-        Ok(TickOutcome::Processed)
-    );
-    let renew_count = server.join().unwrap();
+    let result = tick(&client, &renew_client, &cfg, &shutdown, false);
+    let renew_count = join_test_http(server);
+    assert_eq!(result, Ok(TickOutcome::Processed));
     assert!(
         renew_count >= 2,
         "expected renewer to renew during slow complete, got {renew_count}"
@@ -902,66 +955,32 @@ fn complete_beats_late_renew_409_race() {
     let lease = sample_lease(&request, 220);
     let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
     let server = thread::spawn(move || {
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/capacity");
-        write_http_json(&mut stream, "200 OK", &resource_ack());
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/resource-claim");
-        write_http_json(
-            &mut stream,
-            "200 OK",
-            &json!({"request": request, "lease": lease}),
-        );
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/start");
-        write_http_json(&mut stream, "200 OK", &json!({"status": "started"}));
-
-        let mut saw_renew_409 = false;
-        let mut complete_stream = None;
-        let mut complete_body = None;
-        listener.set_nonblocking(true).unwrap();
+        serve_started_lease(&listener, &request, &lease);
         let deadline = Instant::now() + Duration::from_secs(3);
-        while (!saw_renew_409 || complete_stream.is_none()) && Instant::now() < deadline {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let (path, bytes, mut stream) = read_http_req(stream);
-                    match path.as_str() {
-                        "/v1/complete" => {
-                            complete_body = Some(bytes);
-                            complete_stream = Some(stream);
-                        }
-                        "/v1/renew" => {
-                            saw_renew_409 = true;
-                            write_http_json(
-                                &mut stream,
-                                "409 Conflict",
-                                &json!({"error": "completed"}),
-                            );
-                        }
-                        other => panic!("unexpected {other}"),
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5))
-                }
-                Err(e) => panic!("{e}"),
-            }
-        }
-        assert!(saw_renew_409, "expected concurrent /v1/renew to get 409");
-        let receipt: Receipt = serde_json::from_slice(&complete_body.unwrap()).unwrap();
+        let mut lease = lease;
+        let (receipt, mut complete_stream) = await_complete(&listener, &mut lease, deadline);
+
+        // The completion request has arrived. Return 409 to the overlapping
+        // renewal before acknowledging the completion.
+        let (path, _, mut renew_stream) =
+            accept_test_request_until(&listener, deadline, "renew during complete");
+        assert_eq!(path, "/v1/renew");
         write_http_json(
-            &mut complete_stream.unwrap(),
+            &mut renew_stream,
+            "409 Conflict",
+            &json!({"error": "completed"}),
+        );
+        write_http_json(
+            &mut complete_stream,
             "200 OK",
             &json!({"status": "completed", "receipt": receipt}),
         );
     });
     let client = loopback_test_client(Duration::from_secs(5));
     let renew_client = build_renew_client(&cfg.base).unwrap();
-    assert_eq!(
-        tick(&client, &renew_client, &cfg, &shutdown, false),
-        Ok(TickOutcome::Processed)
-    );
-    server.join().unwrap();
+    let result = tick(&client, &renew_client, &cfg, &shutdown, false);
+    join_test_http(server);
+    assert_eq!(result, Ok(TickOutcome::Processed));
     assert_eq!(cfg.ledger.used(), (0, 0, 0));
 }
 
@@ -990,21 +1009,8 @@ fn renew_409_and_401_before_complete_cancel_execution() {
         let lease = sample_lease(&request, 220);
         let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
         let server = thread::spawn(move || {
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/capacity");
-            write_http_json(&mut stream, "200 OK", &resource_ack());
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/resource-claim");
-            write_http_json(
-                &mut stream,
-                "200 OK",
-                &json!({"request": request, "lease": lease}),
-            );
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/start");
-            write_http_json(&mut stream, "200 OK", &json!({"status": "started"}));
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/renew");
+            serve_started_lease(&listener, &request, &lease);
+            let mut stream = expect_http(&listener, "/v1/renew");
             write_http_json(&mut stream, status, &json!({"error": "rejected"}));
         });
         let client = loopback_test_client(Duration::from_secs(5));
@@ -1013,7 +1019,7 @@ fn renew_409_and_401_before_complete_cancel_execution() {
             tick(&client, &renew_client, &cfg, &shutdown, false),
             Err(expected_err)
         );
-        server.join().unwrap();
+        join_test_http(server);
         assert_eq!(cfg.ledger.used(), (0, 0, 0));
     }
 }
@@ -1031,26 +1037,15 @@ fn complete_transport_unknown_during_drain_logs_and_exits_cleanly() {
     let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
     let drain_trigger = shutdown.clone();
     let server = thread::spawn(move || {
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/capacity");
-        write_http_json(&mut stream, "200 OK", &resource_ack());
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/resource-claim");
-        write_http_json(
-            &mut stream,
-            "200 OK",
-            &json!({"request": request, "lease": lease}),
-        );
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/start");
+        let _on_failure = StopOnServerPanic(drain_trigger.clone());
+        serve_lease(&listener, &request, &lease);
+        let mut stream = expect_http(&listener, "/v1/start");
         drain_trigger.request_drain();
         write_http_json(&mut stream, "200 OK", &json!({"status": "started"}));
-        let (path, _, stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/complete");
+        let stream = expect_http(&listener, "/v1/complete");
         // Drop connection so complete outcome is unknown during drain.
         drop(stream);
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/capacity");
+        let mut stream = expect_http(&listener, "/v1/capacity");
         write_http_json(&mut stream, "200 OK", &resource_ack());
     });
     let client = loopback_test_client(Duration::from_secs(5));
@@ -1061,7 +1056,7 @@ fn complete_transport_unknown_during_drain_logs_and_exits_cleanly() {
         started.elapsed() < Duration::from_secs(2),
         "must not enter retry backoff on drain"
     );
-    server.join().unwrap();
+    join_test_http(server);
     assert_eq!(cfg.ledger.used(), (0, 0, 0));
 }
 
@@ -1099,20 +1094,9 @@ fn drain_preserves_unauthorized_on_payload_fetch() {
         let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
         let drain_trigger = shutdown.clone();
         let server = thread::spawn(move || {
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/capacity");
-            write_http_json(&mut stream, "200 OK", &resource_ack());
+            serve_lease(&listener, &request, &lease);
 
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/resource-claim");
-            write_http_json(
-                &mut stream,
-                "200 OK",
-                &json!({"request": request, "lease": lease}),
-            );
-
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/payload");
+            let mut stream = expect_http(&listener, "/v1/payload");
             drain_trigger.request_drain();
             write_http_json(&mut stream, status, &json!({"error": "unauthorized"}));
 
@@ -1133,7 +1117,7 @@ fn drain_preserves_unauthorized_on_payload_fetch() {
             Err(ServiceError::Unauthorized),
             "expected Unauthorized for /v1/payload {status} during drain"
         );
-        server.join().unwrap();
+        join_test_http(server);
         assert_eq!(cfg.ledger.used(), (0, 0, 0));
     }
 }
@@ -1152,20 +1136,9 @@ fn drain_preserves_unauthorized_on_start_without_declining() {
         let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
         let drain_trigger = shutdown.clone();
         let server = thread::spawn(move || {
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/capacity");
-            write_http_json(&mut stream, "200 OK", &resource_ack());
+            serve_lease(&listener, &request, &lease);
 
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/resource-claim");
-            write_http_json(
-                &mut stream,
-                "200 OK",
-                &json!({"request": request, "lease": lease}),
-            );
-
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/start");
+            let mut stream = expect_http(&listener, "/v1/start");
             drain_trigger.request_drain();
             write_http_json(&mut stream, status, &json!({"error": "unauthorized"}));
 
@@ -1186,9 +1159,62 @@ fn drain_preserves_unauthorized_on_start_without_declining() {
             Err(ServiceError::Unauthorized),
             "expected Unauthorized for /v1/start {status} during drain"
         );
-        server.join().unwrap();
+        join_test_http(server);
         assert_eq!(cfg.ledger.used(), (0, 0, 0));
     }
+}
+
+const TEST_HTTP_LIMIT: Duration = Duration::from_secs(5);
+
+struct StopOnServerPanic(ShutdownControl);
+
+impl Drop for StopOnServerPanic {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.request_force_stop();
+        }
+    }
+}
+
+fn serve_until_released(
+    listener: &TcpListener,
+    release: &mpsc::Receiver<()>,
+    mut on_request: impl FnMut(std::net::TcpStream),
+) {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + TEST_HTTP_LIMIT;
+    let mut released = false;
+    loop {
+        if !released {
+            released = match release.try_recv() {
+                Ok(()) => true,
+                Err(mpsc::TryRecvError::Disconnected) => panic!("HTTP release sender disconnected"),
+                Err(mpsc::TryRecvError::Empty) => false,
+            };
+        }
+        assert!(Instant::now() < deadline, "HTTP hold timed out");
+        match listener.accept() {
+            Ok((stream, _)) => {
+                on_request(stream);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if released {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("HTTP accept failed: {e}"),
+        }
+    }
+}
+
+fn join_test_http<T>(handle: thread::JoinHandle<T>) -> T {
+    let deadline = Instant::now() + TEST_HTTP_LIMIT;
+    while !handle.is_finished() {
+        assert!(Instant::now() < deadline, "HTTP test thread failed to exit");
+        thread::sleep(Duration::from_millis(5));
+    }
+    handle.join().unwrap()
 }
 
 #[test]
@@ -1205,41 +1231,33 @@ fn complete_stall_interrupts_at_drain_deadline_without_35s_hang() {
     let drain_trigger = shutdown.clone();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let (drain_started_tx, drain_started_rx) = mpsc::channel::<Instant>();
+    let stop_on_server_exit = shutdown.clone();
     let server = thread::spawn(move || {
+        let _stop_guard = StopOnServerPanic(stop_on_server_exit);
         let mut held = Vec::new();
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/capacity");
-        write_http_json(&mut stream, "200 OK", &resource_ack());
+        serve_lease(&listener, &request, &lease);
 
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/resource-claim");
-        write_http_json(
-            &mut stream,
-            "200 OK",
-            &json!({"request": request, "lease": lease}),
-        );
-
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/start");
+        let mut stream = expect_http(&listener, "/v1/start");
         let _ = drain_started_tx.send(Instant::now());
         drain_trigger.request_drain();
         write_http_json(&mut stream, "200 OK", &json!({"status": "started"}));
 
-        let (path, _, stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/complete");
+        let stream = expect_http(&listener, "/v1/complete");
         held.push(stream);
 
         // Hold /v1/complete open until the test releases the latch.
-        let _ = release_rx.recv();
+        release_rx
+            .recv_timeout(TEST_HTTP_LIMIT)
+            .expect("waiting for release");
         drop(held);
     });
     let client = loopback_test_client(Duration::from_secs(35));
     let renew_client = build_renew_client(&cfg.base).unwrap();
     let run_result = run_loop(&client, &renew_client, &cfg, &shutdown);
-    let drain_started = drain_started_rx.recv().unwrap();
+    let drain_started = drain_started_rx.recv_timeout(TEST_HTTP_LIMIT).unwrap();
     let elapsed = drain_started.elapsed();
     let _ = release_tx.send(());
-    server.join().unwrap();
+    join_test_http(server);
     assert_eq!(run_result, Ok(()));
     assert!(
         elapsed < Duration::from_secs(2),
@@ -1265,44 +1283,27 @@ fn complete_stall_interrupts_immediately_on_second_sigterm_force_stop() {
     let (extra_req_tx, extra_req_rx) = mpsc::channel::<String>();
     let server = thread::spawn(move || {
         let mut held = Vec::new();
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/capacity");
-        write_http_json(&mut stream, "200 OK", &resource_ack());
+        serve_lease(&listener, &request, &lease);
 
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/resource-claim");
-        write_http_json(
-            &mut stream,
-            "200 OK",
-            &json!({"request": request, "lease": lease}),
-        );
-
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/start");
+        let mut stream = expect_http(&listener, "/v1/start");
         force_trigger.request_drain();
         write_http_json(&mut stream, "200 OK", &json!({"status": "started"}));
 
-        let (path, _, stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/complete");
+        let stream = expect_http(&listener, "/v1/complete");
         held.push(stream);
         let _ = complete_seen_tx.send(());
 
-        listener.set_nonblocking(true).unwrap();
-        while release_rx.try_recv().is_err() {
-            if let Ok((stream, _)) = listener.accept() {
-                let (path, _, _) = read_http_req(stream);
-                let _ = extra_req_tx.send(path);
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        serve_until_released(&listener, &release_rx, |stream| {
+            let (path, _, _) = read_http_req(stream);
+            let _ = extra_req_tx.send(path);
+        });
         drop(held);
     });
 
     let force_from_timer = shutdown.clone();
     let (force_at_tx, force_at_rx) = mpsc::channel::<Instant>();
     let timer = thread::spawn(move || {
-        complete_seen_rx.recv().unwrap();
-        thread::sleep(Duration::from_millis(100));
+        complete_seen_rx.recv_timeout(TEST_HTTP_LIMIT).unwrap();
         let _ = force_at_tx.send(Instant::now());
         force_from_timer.request_force_stop();
     });
@@ -1310,11 +1311,11 @@ fn complete_stall_interrupts_immediately_on_second_sigterm_force_stop() {
     let client = loopback_test_client(Duration::from_secs(35));
     let renew_client = build_renew_client(&cfg.base).unwrap();
     let tick_result = tick(&client, &renew_client, &cfg, &shutdown, false);
-    let force_at = force_at_rx.recv().unwrap();
+    let force_at = force_at_rx.recv_timeout(TEST_HTTP_LIMIT).unwrap();
     let after_force = force_at.elapsed();
     let _ = release_tx.send(());
-    timer.join().unwrap();
-    server.join().unwrap();
+    join_test_http(timer);
+    join_test_http(server);
 
     assert_eq!(tick_result, Ok(TickOutcome::Stopped));
     assert!(
@@ -1350,46 +1351,29 @@ fn force_stop_detaches_stalled_renewer_within_bounded_grace() {
     let (renew_seen_tx, renew_seen_rx) = mpsc::channel::<()>();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let (saw_complete_tx, saw_complete_rx) = mpsc::channel::<()>();
+    let stop_on_server_exit = shutdown.clone();
     let server = thread::spawn(move || {
+        let _stop_guard = StopOnServerPanic(stop_on_server_exit);
         let mut held = Vec::new();
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/capacity");
-        write_http_json(&mut stream, "200 OK", &resource_ack());
+        serve_started_lease(&listener, &request, &lease);
 
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/resource-claim");
-        write_http_json(
-            &mut stream,
-            "200 OK",
-            &json!({"request": request, "lease": lease}),
-        );
-
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/start");
-        write_http_json(&mut stream, "200 OK", &json!({"status": "started"}));
-
-        let (path, _, stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/renew");
+        let stream = expect_http(&listener, "/v1/renew");
         held.push(stream);
         let _ = renew_seen_tx.send(());
 
-        listener.set_nonblocking(true).unwrap();
-        while release_rx.try_recv().is_err() {
-            if let Ok((stream, _)) = listener.accept() {
-                let (path, _, _) = read_http_req(stream);
-                if path == "/v1/complete" {
-                    let _ = saw_complete_tx.send(());
-                }
+        serve_until_released(&listener, &release_rx, |stream| {
+            let (path, _, _) = read_http_req(stream);
+            if path == "/v1/complete" {
+                let _ = saw_complete_tx.send(());
             }
-            thread::sleep(Duration::from_millis(10));
-        }
+        });
         drop(held);
     });
 
     let force_trigger = shutdown.clone();
     let (force_at_tx, force_at_rx) = mpsc::channel::<Instant>();
     let trigger = thread::spawn(move || {
-        renew_seen_rx.recv().unwrap();
+        renew_seen_rx.recv_timeout(TEST_HTTP_LIMIT).unwrap();
         let _ = force_at_tx.send(Instant::now());
         force_trigger.request_force_stop();
     });
@@ -1397,11 +1381,11 @@ fn force_stop_detaches_stalled_renewer_within_bounded_grace() {
     let client = loopback_test_client(Duration::from_secs(35));
     let renew_client = build_renew_client(&cfg.base).unwrap();
     let run_result = run_loop(&client, &renew_client, &cfg, &shutdown);
-    let force_at = force_at_rx.recv().unwrap();
+    let force_at = force_at_rx.recv_timeout(TEST_HTTP_LIMIT).unwrap();
     let after_force = force_at.elapsed();
     let _ = release_tx.send(());
-    trigger.join().unwrap();
-    server.join().unwrap();
+    join_test_http(trigger);
+    join_test_http(server);
 
     assert_eq!(run_result, Ok(()));
     assert!(
@@ -1430,44 +1414,29 @@ fn short_drain_timeout_bounds_end_to_end_exit_even_with_stalled_complete_and_cap
     let drain_trigger = shutdown.clone();
     let (drain_started_tx, drain_started_rx) = mpsc::channel::<Instant>();
     let (release_tx, release_rx) = mpsc::channel::<()>();
+    let stop_on_server_exit = shutdown.clone();
     let server = thread::spawn(move || {
+        let _stop_guard = StopOnServerPanic(stop_on_server_exit);
         let mut held = Vec::new();
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/capacity");
-        write_http_json(&mut stream, "200 OK", &resource_ack());
+        serve_lease(&listener, &request, &lease);
 
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/resource-claim");
-        write_http_json(
-            &mut stream,
-            "200 OK",
-            &json!({"request": request, "lease": lease}),
-        );
-
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/start");
+        let mut stream = expect_http(&listener, "/v1/start");
         let _ = drain_started_tx.send(Instant::now());
         drain_trigger.request_drain();
         write_http_json(&mut stream, "200 OK", &json!({"status": "started"}));
 
         // Black-hole every subsequent request (/v1/complete, /v1/renew, /v1/capacity).
-        listener.set_nonblocking(true).unwrap();
-        while release_rx.try_recv().is_err() {
-            if let Ok((stream, _)) = listener.accept() {
-                held.push(stream);
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        serve_until_released(&listener, &release_rx, |stream| held.push(stream));
         drop(held);
     });
 
     let client = loopback_test_client(Duration::from_secs(35));
     let renew_client = build_renew_client(&cfg.base).unwrap();
     let run_result = run_loop(&client, &renew_client, &cfg, &shutdown);
-    let drain_started = drain_started_rx.recv().unwrap();
+    let drain_started = drain_started_rx.recv_timeout(TEST_HTTP_LIMIT).unwrap();
     let elapsed = drain_started.elapsed();
     let _ = release_tx.send(());
-    server.join().unwrap();
+    join_test_http(server);
 
     assert_eq!(run_result, Ok(()));
     assert!(
@@ -1520,13 +1489,15 @@ fn stop_lease_renewer_detaches_stuck_thread_after_force_stop_grace() {
     let handle = thread::spawn(move || {
         let _exit_signal = ExitSignal(exit_tx);
         let _ = entered_tx.send(());
-        let _ = release_rx.recv();
+        release_rx
+            .recv_timeout(TEST_HTTP_LIMIT)
+            .expect("waiting for release");
     });
     let mut renewer = Some(LeaseRenewer {
         handle,
         exited: exit_rx,
     });
-    entered_rx.recv().unwrap();
+    entered_rx.recv_timeout(TEST_HTTP_LIMIT).unwrap();
     shutdown.request_force_stop();
 
     let started = Instant::now();
@@ -1554,10 +1525,24 @@ fn write_http_gateway_502(stream: &mut std::net::TcpStream) {
     stream.flush().unwrap();
 }
 
+fn force_stop_on_event(
+    shutdown: ShutdownControl,
+    event: mpsc::Receiver<()>,
+) -> thread::JoinHandle<Instant> {
+    thread::spawn(move || {
+        event
+            .recv_timeout(TEST_HTTP_LIMIT)
+            .expect("stalled HTTP response");
+        let at = Instant::now();
+        shutdown.request_force_stop();
+        at
+    })
+}
+
 fn write_stalled_json_headers(stream: &mut std::net::TcpStream) {
     stream
         .write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{",
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n {",
         )
         .unwrap();
     stream.flush().unwrap();
@@ -1577,20 +1562,9 @@ fn gateway_502_on_start_never_declines_and_never_leaks_reservation() {
         let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
         let drain_trigger = shutdown.clone();
         let server = thread::spawn(move || {
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/capacity");
-            write_http_json(&mut stream, "200 OK", &resource_ack());
+            serve_lease(&listener, &request, &lease);
 
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/resource-claim");
-            write_http_json(
-                &mut stream,
-                "200 OK",
-                &json!({"request": request, "lease": lease}),
-            );
-
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/start");
+            let mut stream = expect_http(&listener, "/v1/start");
             if drain_on_start {
                 drain_trigger.request_drain();
             }
@@ -1615,7 +1589,7 @@ fn gateway_502_on_start_never_declines_and_never_leaks_reservation() {
             assert_eq!(result, Err(ServiceError::HttpStatus(502)));
             assert!(result.unwrap_err().is_transient());
         }
-        server.join().unwrap();
+        join_test_http(server);
         assert_eq!(cfg.ledger.used(), (0, 0, 0));
     }
 }
@@ -1630,16 +1604,14 @@ fn gateway_502_across_capacity_claim_and_complete_never_leaks_reservation() {
             .parse()
             .unwrap();
         let server = thread::spawn(move || {
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/capacity");
+            let mut stream = expect_http(&listener, "/v1/capacity");
             if stage == "capacity" {
                 write_http_gateway_502(&mut stream);
                 return;
             }
             write_http_json(&mut stream, "200 OK", &resource_ack());
 
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/resource-claim");
+            let mut stream = expect_http(&listener, "/v1/resource-claim");
             if stage == "claim" {
                 write_http_gateway_502(&mut stream);
                 return;
@@ -1652,12 +1624,10 @@ fn gateway_502_across_capacity_claim_and_complete_never_leaks_reservation() {
                 &json!({"request": request, "lease": lease}),
             );
 
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/start");
+            let mut stream = expect_http(&listener, "/v1/start");
             write_http_json(&mut stream, "200 OK", &json!({"status": "started"}));
 
-            let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-            assert_eq!(path, "/v1/complete");
+            let mut stream = expect_http(&listener, "/v1/complete");
             write_http_gateway_502(&mut stream);
         });
         let client = loopback_test_client(Duration::from_secs(5));
@@ -1665,7 +1635,7 @@ fn gateway_502_across_capacity_claim_and_complete_never_leaks_reservation() {
         let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
         let result = tick(&client, &renew_client, &cfg, &shutdown, false);
         assert_eq!(result, Err(ServiceError::HttpStatus(502)), "stage={stage}");
-        server.join().unwrap();
+        join_test_http(server);
         assert_eq!(cfg.ledger.used(), (0, 0, 0), "stage={stage}");
     }
 }
@@ -1680,10 +1650,11 @@ fn stalled_draining_capacity_body_respects_short_drain_timeout() {
         .unwrap();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let server = thread::spawn(move || {
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/capacity");
+        let mut stream = expect_http(&listener, "/v1/capacity");
         write_stalled_json_headers(&mut stream);
-        let _ = release_rx.recv();
+        release_rx
+            .recv_timeout(TEST_HTTP_LIMIT)
+            .expect("waiting for release");
         drop(stream);
     });
     let renew_client = build_renew_client(&cfg.base).unwrap();
@@ -1693,7 +1664,7 @@ fn stalled_draining_capacity_body_respects_short_drain_timeout() {
     announce_draining_best_effort(&renew_client, &cfg, &shutdown);
     let elapsed = started.elapsed();
     let _ = release_tx.send(());
-    server.join().unwrap();
+    join_test_http(server);
     assert!(
         elapsed < Duration::from_millis(600),
         "stalled draining capacity body blocked shutdown for {elapsed:?}"
@@ -1714,53 +1685,32 @@ fn stalled_start_body_interrupts_on_force_stop_without_decline() {
     let (stalled_tx, stalled_rx) = mpsc::channel::<()>();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let server = thread::spawn(move || {
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/capacity");
-        write_http_json(&mut stream, "200 OK", &resource_ack());
+        serve_lease(&listener, &request, &lease);
 
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/resource-claim");
-        write_http_json(
-            &mut stream,
-            "200 OK",
-            &json!({"request": request, "lease": lease}),
-        );
-
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/start");
+        let mut stream = expect_http(&listener, "/v1/start");
         write_stalled_json_headers(&mut stream);
         let _ = stalled_tx.send(());
 
-        listener.set_nonblocking(true).unwrap();
-        while release_rx.try_recv().is_err() {
-            if let Ok((extra, _)) = listener.accept() {
-                let (path, _, _) = read_http_req(extra);
-                assert_ne!(
-                    path, "/v1/decline",
-                    "must never decline on stalled /v1/start"
-                );
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        serve_until_released(&listener, &release_rx, |extra| {
+            let (path, _, _) = read_http_req(extra);
+            assert_ne!(
+                path, "/v1/decline",
+                "must never decline on stalled /v1/start"
+            );
+        });
         drop(stream);
     });
     let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
-    let stop_trigger = shutdown.clone();
-    let (force_at_tx, force_at_rx) = mpsc::channel::<Instant>();
-    let stopper = thread::spawn(move || {
-        stalled_rx.recv().unwrap();
-        thread::sleep(Duration::from_millis(50));
-        let _ = force_at_tx.send(Instant::now());
-        stop_trigger.request_force_stop();
-    });
+    let stopper = force_stop_on_event(shutdown.clone(), stalled_rx);
     let client = loopback_test_client(Duration::from_secs(35));
     let renew_client = build_renew_client(&cfg.base).unwrap();
     let result = tick(&client, &renew_client, &cfg, &shutdown, false);
-    let force_at = force_at_rx.recv().unwrap();
-    let elapsed = force_at.elapsed();
+    let finished = Instant::now();
+    let elapsed = finished
+        .checked_duration_since(join_test_http(stopper))
+        .expect("worker exited before force stop");
     let _ = release_tx.send(());
-    stopper.join().unwrap();
-    server.join().unwrap();
+    join_test_http(server);
 
     assert_eq!(result, Ok(TickOutcome::Stopped));
     assert!(
@@ -1804,50 +1754,27 @@ fn stalled_payload_body_interrupts_on_force_stop() {
     let (stalled_tx, stalled_rx) = mpsc::channel::<()>();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let server = thread::spawn(move || {
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/capacity");
-        write_http_json(&mut stream, "200 OK", &resource_ack());
+        serve_lease(&listener, &request, &lease);
 
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/resource-claim");
-        write_http_json(
-            &mut stream,
-            "200 OK",
-            &json!({"request": request, "lease": lease}),
-        );
-
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/payload");
+        let mut stream = expect_http(&listener, "/v1/payload");
         write_stalled_json_headers(&mut stream);
         let _ = stalled_tx.send(());
 
         let mut held = vec![stream];
-        listener.set_nonblocking(true).unwrap();
-        while release_rx.try_recv().is_err() {
-            if let Ok((extra, _)) = listener.accept() {
-                held.push(extra);
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        serve_until_released(&listener, &release_rx, |extra| held.push(extra));
         drop(held);
     });
     let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
-    let stop_trigger = shutdown.clone();
-    let (force_at_tx, force_at_rx) = mpsc::channel::<Instant>();
-    let stopper = thread::spawn(move || {
-        stalled_rx.recv().unwrap();
-        thread::sleep(Duration::from_millis(50));
-        let _ = force_at_tx.send(Instant::now());
-        stop_trigger.request_force_stop();
-    });
+    let stopper = force_stop_on_event(shutdown.clone(), stalled_rx);
     let client = loopback_test_client(Duration::from_secs(35));
     let renew_client = build_renew_client(&cfg.base).unwrap();
     let result = tick(&client, &renew_client, &cfg, &shutdown, false);
-    let force_at = force_at_rx.recv().unwrap();
-    let elapsed = force_at.elapsed();
+    let finished = Instant::now();
+    let elapsed = finished
+        .checked_duration_since(join_test_http(stopper))
+        .expect("worker exited before force stop");
     let _ = release_tx.send(());
-    stopper.join().unwrap();
-    server.join().unwrap();
+    join_test_http(server);
 
     assert_eq!(result, Ok(TickOutcome::Stopped));
     assert!(
@@ -1875,70 +1802,39 @@ fn stalled_renew_body_interrupts_and_cancels_active_job_on_force_stop() {
     cfg.base = format!("http://{}/", listener.local_addr().unwrap())
         .parse()
         .unwrap();
-    let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
-    let stop_on_drop = shutdown.clone();
+    let mut shutdown = ShutdownControl::new(Duration::from_secs(30), false);
     let (stalled_tx, stalled_rx) = mpsc::channel::<()>();
+    shutdown.renew_body_started = Some(stalled_tx);
+    let stop_on_drop = shutdown.clone();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let server = thread::spawn(move || {
-        struct StopOnExit(ShutdownControl);
-        impl Drop for StopOnExit {
-            fn drop(&mut self) {
-                self.0.request_force_stop();
-            }
-        }
-        let _stop_guard = StopOnExit(stop_on_drop);
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/capacity");
-        write_http_json(&mut stream, "200 OK", &resource_ack());
+        let _stop_guard = StopOnServerPanic(stop_on_drop);
+        serve_started_lease(&listener, &request, &lease);
 
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/resource-claim");
-        write_http_json(
-            &mut stream,
-            "200 OK",
-            &json!({"request": request, "lease": lease}),
-        );
-
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/start");
-        write_http_json(&mut stream, "200 OK", &json!({"status": "started"}));
-
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/renew");
+        let mut stream = expect_http(&listener, "/v1/renew");
         write_stalled_json_headers(&mut stream);
-        let _ = stalled_tx.send(());
 
         let mut held = vec![stream];
-        listener.set_nonblocking(true).unwrap();
-        while release_rx.try_recv().is_err() {
-            if let Ok((extra, _)) = listener.accept() {
-                let (path, _, extra) = read_http_req(extra);
-                assert_ne!(
-                    path, "/v1/complete",
-                    "cancelled job must never submit /v1/complete"
-                );
-                held.push(extra);
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        serve_until_released(&listener, &release_rx, |extra| {
+            let (path, _, extra) = read_http_req(extra);
+            assert_ne!(
+                path, "/v1/complete",
+                "cancelled job must never submit /v1/complete"
+            );
+            held.push(extra);
+        });
         drop(held);
     });
-    let stop_trigger = shutdown.clone();
-    let (force_at_tx, force_at_rx) = mpsc::channel::<Instant>();
-    let stopper = thread::spawn(move || {
-        stalled_rx.recv().unwrap();
-        thread::sleep(Duration::from_millis(50));
-        let _ = force_at_tx.send(Instant::now());
-        stop_trigger.request_force_stop();
-    });
+    let stopper = force_stop_on_event(shutdown.clone(), stalled_rx);
     let client = loopback_test_client(Duration::from_secs(35));
     let renew_client = build_renew_client(&cfg.base).unwrap();
     let result = run_loop(&client, &renew_client, &cfg, &shutdown);
-    let force_at = force_at_rx.recv().unwrap();
-    let elapsed = force_at.elapsed();
+    let finished = Instant::now();
+    let elapsed = finished
+        .checked_duration_since(join_test_http(stopper))
+        .expect("worker exited before force stop");
     let _ = release_tx.send(());
-    stopper.join().unwrap();
-    server.join().unwrap();
+    join_test_http(server);
 
     assert_eq!(result, Ok(()));
     assert!(
@@ -1962,33 +1858,25 @@ fn stalled_claim_long_poll_body_respects_drain_deadline() {
     let (drain_started_tx, drain_started_rx) = mpsc::channel::<Instant>();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let server = thread::spawn(move || {
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/capacity");
+        let mut stream = expect_http(&listener, "/v1/capacity");
         write_http_json(&mut stream, "200 OK", &resource_ack());
 
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/resource-claim");
+        let mut stream = expect_http(&listener, "/v1/resource-claim");
         write_stalled_json_headers(&mut stream);
         let _ = drain_started_tx.send(Instant::now());
         drain_trigger.request_drain();
 
         let mut held = vec![stream];
-        listener.set_nonblocking(true).unwrap();
-        while release_rx.try_recv().is_err() {
-            if let Ok((extra, _)) = listener.accept() {
-                held.push(extra);
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        serve_until_released(&listener, &release_rx, |extra| held.push(extra));
         drop(held);
     });
     let client = loopback_test_client(Duration::from_secs(35));
     let renew_client = build_renew_client(&cfg.base).unwrap();
     let result = tick(&client, &renew_client, &cfg, &shutdown, true);
-    let drain_started = drain_started_rx.recv().unwrap();
+    let drain_started = drain_started_rx.recv_timeout(TEST_HTTP_LIMIT).unwrap();
     let elapsed = drain_started.elapsed();
     let _ = release_tx.send(());
-    server.join().unwrap();
+    join_test_http(server);
 
     assert_eq!(result, Ok(TickOutcome::Stopped));
     assert!(
@@ -2009,30 +1897,25 @@ fn stalled_ready_capacity_body_interrupts_on_force_stop() {
     let (stalled_tx, stalled_rx) = mpsc::channel::<()>();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let server = thread::spawn(move || {
-        let (path, _, mut stream) = read_http_req(listener.accept().unwrap().0);
-        assert_eq!(path, "/v1/capacity");
+        let mut stream = expect_http(&listener, "/v1/capacity");
         write_stalled_json_headers(&mut stream);
         let _ = stalled_tx.send(());
-        let _ = release_rx.recv();
+        release_rx
+            .recv_timeout(TEST_HTTP_LIMIT)
+            .expect("waiting for release");
         drop(stream);
     });
     let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
-    let stop_trigger = shutdown.clone();
-    let (force_at_tx, force_at_rx) = mpsc::channel::<Instant>();
-    let stopper = thread::spawn(move || {
-        stalled_rx.recv().unwrap();
-        thread::sleep(Duration::from_millis(50));
-        let _ = force_at_tx.send(Instant::now());
-        stop_trigger.request_force_stop();
-    });
+    let stopper = force_stop_on_event(shutdown.clone(), stalled_rx);
     let client = loopback_test_client(Duration::from_secs(35));
     let renew_client = build_renew_client(&cfg.base).unwrap();
     let result = tick(&client, &renew_client, &cfg, &shutdown, false);
-    let force_at = force_at_rx.recv().unwrap();
-    let elapsed = force_at.elapsed();
+    let finished = Instant::now();
+    let elapsed = finished
+        .checked_duration_since(join_test_http(stopper))
+        .expect("worker exited before force stop");
     let _ = release_tx.send(());
-    stopper.join().unwrap();
-    server.join().unwrap();
+    join_test_http(server);
 
     assert_eq!(result, Ok(TickOutcome::Stopped));
     assert!(
