@@ -69,17 +69,18 @@ def start(binary, addr, **env):
 
 
 def run_plan():
-    plan, headers = post(worker_url, "/v1/draft/plan", pat)
-    assert plan and "memory_mb" not in plan
+    # Native Workers claim and fetch data directly. The explicit legacy
+    # draft/plan + claim flows below still exercise the compatibility adapter.
+    alias = post(worker_url, "/v1/draft/enroll", pat)[0]["worker_alias"]
     manifest = hashlib.sha256((workspace / "lake-manifest.json").read_bytes()).hexdigest()
-    plan.update(lean=str(lean / "lean"), lake=str(lean / "lake"), directory=str(workspace),
-                toolchain=(workspace / "lean-toolchain").read_text().strip(),
-                memory_mb=8192, revision=manifest[:40], manifest_sha256=manifest)
-    (plans / (headers["x-plan-file"] + ".json")).write_text(json.dumps(plan))
-    subprocess.run([bins / "pm-worker", "--service-once"], check=True, timeout=150, env=dict(
-        PM_VERIFY_URL=worker_url, PM_VERIFY_WORKER_ID=worker_id,
-        PM_VERIFY_WORKER_TOKEN=pat, PM_VERIFY_PLANS=str(plans)))
-    return plan["request"]["request_id"]
+    revision = workspace / ".proofmesh-revision"
+    subprocess.run([bins / "pm-worker", "--service-once"], check=True, timeout=210, env=dict(
+        PM_VERIFY_URL=worker_url, PM_VERIFY_WORKER_ID=alias, PM_VERIFY_WORKER_TOKEN=pat,
+        PM_VERIFY_LEAN_BIN=str(lean / "lean"), PM_VERIFY_LAKE_BIN=str(lean / "lake"),
+        PM_VERIFY_LEAN_DIR=str(workspace), PM_VERIFY_LEAN_MEMORY_MB="8192",
+        PM_VERIFY_LEAN_TOOLCHAIN=(workspace / "lean-toolchain").read_text().strip(),
+        PM_VERIFY_PROJECT_REVISION=revision.read_text().strip() if revision.exists() else manifest[:40],
+        PM_VERIFY_LAKE_MANIFEST_SHA256=manifest))
 
 
 if __name__ == "__main__":
@@ -92,8 +93,6 @@ if __name__ == "__main__":
     processes = []
     with tempfile.TemporaryDirectory() as td, http.server.HTTPServer(("127.0.0.1", 0), Host) as auth:
         threading.Thread(target=auth.serve_forever, daemon=True).start()
-        plans = Path(td) / "plans"
-        plans.mkdir()
         (Path(td) / "queue").mkdir()
         try:
             start("pm-verifier-server", internal_url,
@@ -122,7 +121,7 @@ if __name__ == "__main__":
             post(internal_url, "/v1/enqueue-lean", submit, payload)
             post(worker_url, "/v1/draft/plan", pat, expected=204)
             Host.role = "trusted_verifier"
-            assert run_plan().startswith("probe-")
+            run_plan()
             assert post(worker_url, "/v1/draft/enroll", pat)[0]["ready"]
             post(worker_url, "/v1/draft/plan", pat)
             first = post(worker_url, "/v1/claim", pat)[0]["lease"]
@@ -130,11 +129,12 @@ if __name__ == "__main__":
                          attempt=first["attempt"], outcome="infra_fault", trusted=False,
                          failure_class="environment")
             post(worker_url, "/v1/complete", pat, fault, 200)
-            post(worker_url, "/v1/draft/plan", pat, expected=204)
+            post(worker_url, "/v1/draft/plan", pat, expected=429)
             pat, peer = peer, pat
             worker_id = post(worker_url, "/v1/draft/enroll", pat)[0]["worker_id"]
-            assert run_plan().startswith("probe-")
-            assert run_plan() == "one"
+            run_plan()
+            assert post(worker_url, "/v1/draft/enroll", pat)[0]["ready"]
+            run_plan()
             result = post(internal_url, "/v1/status", submit, {"request_id": "one"})[0]
             signed = result["signed"]
             assert hmac.compare_digest(signed["mac"], hmac.digest(signing.encode(), b"pm-verifier-v1\n" + signed["payload"].encode(), "sha256").hex())

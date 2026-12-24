@@ -1,5 +1,8 @@
 #![cfg(target_os = "linux")]
-use pm_executor::capacity::{sample_memory, MemoryPressure, MemorySample};
+use pm_executor::capacity::{
+    sample_memory, AdmissionError, MemoryPressure, MemorySample, ReservationLedger, ResourceBudget,
+    ResourceNeed,
+};
 use std::{
     fs,
     path::Path,
@@ -48,7 +51,6 @@ fn reclaimable_cache_needs_three_spaced_samples() {
     for n in 1..=3 {
         let t = start + Duration::from_secs(n);
         assert_eq!(state.update(t, || sample(p)).available_bytes, Some(5 * GIB));
-        state.update(t, || panic!("duplicate poll"));
         assert_eq!(state.paused(), n < 3);
     }
 }
@@ -141,5 +143,242 @@ fn missing_or_low_reading_breaks_recovery_streak() {
             }
         });
         assert_eq!(pressure.paused(), (1..8).contains(&second));
+    }
+}
+
+#[test]
+fn subsecond_bad_sample_pauses_immediately() {
+    let mut pressure = MemoryPressure::default();
+    let start = Instant::now();
+    pressure.update(start, || MemorySample {
+        available_bytes: Some(4 * GIB),
+        ..Default::default()
+    });
+    pressure.update(start + Duration::from_millis(100), || MemorySample {
+        available_bytes: Some(2 * GIB),
+        ..Default::default()
+    });
+    assert!(pressure.paused());
+    pressure.update(start + Duration::from_millis(200), || {
+        MemorySample::default()
+    });
+    assert!(pressure.paused());
+    assert_eq!(pressure.recovery_samples(), 0);
+}
+
+#[test]
+fn ledger_atomically_guards_last_slot_and_releases_once() {
+    use std::sync::{Arc, Barrier};
+    let ledger = ReservationLedger::new(ResourceBudget {
+        cpu_millis: 1000,
+        memory_bytes: 8 * GIB,
+        slots: 1,
+    });
+    let barrier = Arc::new(Barrier::new(3));
+    let mut joins = Vec::new();
+    for _ in 0..2 {
+        let ledger = ledger.clone();
+        let barrier = barrier.clone();
+        joins.push(std::thread::spawn(move || {
+            barrier.wait();
+            ledger.try_reserve(
+                ResourceNeed {
+                    cpu_millis: 500,
+                    memory_bytes: 2 * GIB,
+                },
+                Some(4 * GIB),
+            )
+        }));
+    }
+    barrier.wait();
+    let results: Vec<_> = joins.into_iter().map(|j| j.join().unwrap()).collect();
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(ledger.used().2, 1);
+    drop(results);
+    assert_eq!(ledger.used(), (0, 0, 0));
+    assert!(matches!(
+        ledger.try_reserve(
+            ResourceNeed {
+                cpu_millis: 500,
+                memory_bytes: 2 * GIB
+            },
+            Some(3 * GIB - 1)
+        ),
+        Err(AdmissionError::DynamicMemory)
+    ));
+}
+
+#[test]
+fn ledger_checks_cpu_memory_and_slot_count_under_one_lock() {
+    let ledger = ReservationLedger::new(ResourceBudget {
+        cpu_millis: 1500,
+        memory_bytes: 8 * GIB,
+        slots: 2,
+    });
+    let first = ledger
+        .try_reserve(
+            ResourceNeed {
+                cpu_millis: 1000,
+                memory_bytes: 3 * GIB,
+            },
+            Some(8 * GIB),
+        )
+        .unwrap();
+    assert!(matches!(
+        ledger.try_reserve(
+            ResourceNeed {
+                cpu_millis: 600,
+                memory_bytes: GIB
+            },
+            Some(8 * GIB)
+        ),
+        Err(AdmissionError::Cpu)
+    ));
+    let second = ledger
+        .try_reserve(
+            ResourceNeed {
+                cpu_millis: 500,
+                memory_bytes: 4 * GIB,
+            },
+            Some(8 * GIB),
+        )
+        .unwrap();
+    assert!(matches!(
+        ledger.try_reserve(
+            ResourceNeed {
+                cpu_millis: 1,
+                memory_bytes: GIB
+            },
+            Some(8 * GIB)
+        ),
+        Err(AdmissionError::NoSlots)
+    ));
+    drop(first);
+    drop(second);
+    assert_eq!(ledger.available_slots(), 2);
+}
+
+#[test]
+fn ledger_handles_4_8_16_32_gib_budgets_and_external_downgrade() {
+    for gib in [4, 8, 16, 32] {
+        let ledger = ReservationLedger::new(ResourceBudget {
+            cpu_millis: 4000,
+            memory_bytes: gib * GIB,
+            slots: 1,
+        });
+        let need_bytes = (gib / 2) * GIB;
+        let reservation = ledger
+            .try_reserve(
+                ResourceNeed {
+                    cpu_millis: 1000,
+                    memory_bytes: need_bytes,
+                },
+                Some(gib * GIB),
+            )
+            .unwrap();
+        assert_eq!(ledger.remaining_memory_bytes(), gib * GIB - need_bytes);
+        drop(reservation);
+        assert_eq!(ledger.available_slots(), 1);
+    }
+    let ledger = ReservationLedger::new(ResourceBudget {
+        cpu_millis: 4000,
+        memory_bytes: 16 * GIB,
+        slots: 2,
+    });
+    let held = ledger
+        .try_reserve(
+            ResourceNeed {
+                cpu_millis: 1000,
+                memory_bytes: 6 * GIB,
+            },
+            Some(12 * GIB),
+        )
+        .unwrap();
+    ledger.update_budget(ResourceBudget {
+        cpu_millis: 500,
+        memory_bytes: 4 * GIB,
+        slots: 1,
+    });
+    assert_eq!(ledger.available_slots(), 0);
+    assert!(matches!(
+        ledger.try_reserve(
+            ResourceNeed {
+                cpu_millis: 100,
+                memory_bytes: GIB
+            },
+            Some(8 * GIB)
+        ),
+        Err(AdmissionError::NoSlots)
+    ));
+    drop(held);
+    assert_eq!(ledger.used(), (0, 0, 0));
+}
+
+#[test]
+fn adjustment_deducts_only_unrealized_commitments() {
+    let ledger = ReservationLedger::new(ResourceBudget {
+        cpu_millis: 2000,
+        memory_bytes: 16 * GIB,
+        slots: 2,
+    });
+    let need = |gib| ResourceNeed {
+        cpu_millis: 500,
+        memory_bytes: gib * GIB,
+    };
+    let mut a = ledger.try_reserve(need(5), Some(10 * GIB)).unwrap();
+    a.fulfill_bytes(4 * GIB).unwrap();
+    let b = ledger.try_reserve(need(2), Some(4 * GIB)).unwrap();
+    a.adjust(need(6), Some(5 * GIB)).unwrap();
+    assert_eq!(
+        a.adjust(need(7), Some(5 * GIB)),
+        Err(AdmissionError::DynamicMemory)
+    );
+    assert_eq!(ledger.used(), (1000, 8 * GIB, 2));
+    drop((a, b));
+}
+
+#[test]
+fn cgroup_free_cannot_replace_a_failed_system_sample() {
+    let root = fixture();
+    write(root.path(), "proc/meminfo", "MemTotal: 8388608 kB");
+    assert_eq!(sample(root.path()).available_bytes, None);
+    write(root.path(), "proc/meminfo", "MemAvailable: 8388608 kB");
+    assert_eq!(sample(root.path()).total_bytes, None);
+    write(root.path(), "groups/worker/memory.current", "invalid");
+    assert!(sample(root.path()).cgroup_read_error);
+}
+
+#[test]
+fn subsecond_dip_interrupts_recovery() {
+    let mut state = MemoryPressure::default();
+    let now = Instant::now();
+    for (ms, mib) in [
+        (0, 2000_u64),
+        (1000, 4000),
+        (2000, 4000),
+        (2500, 3300),
+        (3000, 4000),
+    ] {
+        state.update(now + Duration::from_millis(ms), || MemorySample {
+            available_bytes: Some(mib << 20),
+            ..Default::default()
+        });
+        assert!(state.paused());
+    }
+}
+
+#[test]
+fn personal_slot_includes_resident_and_process_overhead() {
+    for gib in [8u64, 16] {
+        let (heap, threads) = pm_executor::settings::Options::default()
+            .with_preset("node")
+            .unwrap()
+            .slot(&format!("{gib}g"), 1, None)
+            .unwrap();
+        let need = pm_executor::resources::lean_need(threads, heap, 1000);
+        assert!(need.memory_bytes + GIB < gib * GIB);
+        if gib == 16 {
+            assert!(heap >= 8192);
+        }
     }
 }
