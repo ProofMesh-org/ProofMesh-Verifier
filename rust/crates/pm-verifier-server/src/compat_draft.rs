@@ -8,7 +8,10 @@
 //! shared 100% with the native `/v1/{claim,payload,renew,complete}` path.
 
 use crate::{
-    http::{claim_once_for_worker, now, ApiError, App, ClaimedDispatch, ClaimedKind},
+    http::{
+        claim_once_for_worker, now, parse_worker_version, ApiError, App, ClaimMetadata,
+        ClaimedDispatch, ClaimedKind,
+    },
     registry::{CompatBinding, CompatTarget},
 };
 use axum::{
@@ -46,6 +49,7 @@ pub async fn draft_enroll(
         .authenticate_worker(&headers, true)
         .await
         .map_err(|status| ApiError::new(status, "unauthorized"))?;
+    let worker_version = parse_worker_version(&headers)?;
     let wire_id = identity
         .raw_pat_hash
         .clone()
@@ -60,6 +64,9 @@ pub async fn draft_enroll(
         if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
             if let Some(m) = &identity.member_id {
                 w.member_id = Some(m.clone());
+            }
+            if let Some(version) = worker_version {
+                w.worker_version = Some(version);
             }
             w.trusted = identity.trusted;
             let cooling = w.is_cooling(t);
@@ -99,6 +106,7 @@ pub async fn draft_plan(
     if cfg.quarantine.is_quarantined(&identity.worker_id) {
         return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
     }
+    let worker_version = parse_worker_version(&headers)?;
     let (supports_allow_sorry, client_sets_memory_mb) = parse_draft_capabilities(&headers);
     let wire_worker_id = identity
         .raw_pat_hash
@@ -123,10 +131,18 @@ pub async fn draft_plan(
         if w.is_cooling(t) {
             return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "worker_cooling"));
         }
+        w.worker_version = Some(worker_version.unwrap_or_else(|| "compat-v3".to_owned()));
     }
 
-    let Some(dispatch) =
-        claim_once_for_worker(&cfg, &identity, &headers, supports_allow_sorry, None, None).await?
+    let Some(dispatch) = claim_once_for_worker(
+        &cfg,
+        &identity,
+        &headers,
+        supports_allow_sorry,
+        ClaimMetadata::default(),
+        None,
+    )
+    .await?
     else {
         return Ok(Code::NO_CONTENT.into_response());
     };

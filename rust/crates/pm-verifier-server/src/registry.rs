@@ -26,6 +26,21 @@ fn random_u64() -> u64 {
     u64::from_be_bytes(b)
 }
 
+pub fn capability_backend(cap: &str) -> Option<&str> {
+    let prefix = cap.split(':').next().unwrap_or("").trim();
+    if prefix.is_empty() {
+        None
+    } else if prefix
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"lean"))
+    {
+        Some("lean")
+    } else {
+        Some(prefix)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyntheticKind {
     Probe { for_trusted: bool },
@@ -85,6 +100,7 @@ impl CompatBinding {
 pub struct WorkerState {
     pub member_id: Option<String>,
     pub display_name: Option<String>,
+    pub worker_version: Option<String>,
     pub is_static: bool,
     pub trusted: bool,
     pub last_seen: u64,
@@ -420,6 +436,7 @@ impl WorkerRegistry {
         let mut busy_slots = 0u64;
         let mut total_slots = 0u64;
         let mut seen_ids = BTreeSet::new();
+        let backend = capability_backend(cap);
 
         for (wid, w) in &self.workers {
             seen_ids.insert(wid.clone());
@@ -507,6 +524,8 @@ impl WorkerRegistry {
                 "worker_id": wid,
                 "member_id": w.member_id,
                 "display_name": w.display_name,
+                "worker_version": w.worker_version,
+                "backend": backend,
                 "auth_kind": if w.is_static { "static" } else { "pat" },
                 "status": status,
                 "health_status": health_status,
@@ -553,6 +572,8 @@ impl WorkerRegistry {
                 "worker_id": rec.worker_id,
                 "member_id": rec.member_id,
                 "display_name": Value::Null,
+                "worker_version": Value::Null,
+                "backend": backend,
                 "auth_kind": "pat",
                 "status": "QUARANTINED",
                 "health_status": "QUARANTINED",
