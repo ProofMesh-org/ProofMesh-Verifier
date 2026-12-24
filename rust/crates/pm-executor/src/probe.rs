@@ -678,9 +678,24 @@ fn is_axiom_report_start(line: &str) -> bool {
     no_axiom_report_name(line).is_some() || axiom_report_header(line).is_some()
 }
 
+fn is_stdin_warning(line: &str) -> bool {
+    let Some(location) = line.trim_start().strip_prefix("<stdin>:") else {
+        return false;
+    };
+    let mut fields = location.splitn(3, ':');
+    let line_number = fields.next().unwrap_or("");
+    let column_number = fields.next().unwrap_or("");
+    let message = fields.next().unwrap_or("");
+    !line_number.is_empty()
+        && line_number.bytes().all(|byte| byte.is_ascii_digit())
+        && !column_number.is_empty()
+        && column_number.bytes().all(|byte| byte.is_ascii_digit())
+        && message.starts_with(" warning:")
+}
+
 fn is_known_axiom_tail_warning(line: &str) -> bool {
     let line = line.trim_start();
-    line.starts_with("lake: warning:") || line.starts_with("warning:")
+    line.starts_with("lake: warning:") || line.starts_with("warning:") || is_stdin_warning(line)
 }
 
 /// Parse the exact report suffix emitted by the appended `#print axioms`
@@ -982,14 +997,56 @@ mod tests {
 
     #[test]
     fn trailing_warnings_and_stderr_noise_do_not_hide_axiom_report() {
-        for warning in ["lake: warning: cache notice", "warning: cache notice"] {
+        let diag = "'goal' depends on axioms: [propext, Classical.choice, Quot.sound]\n\
+                    <stdin>:99:0: warning: `Nat.old` has been deprecated\n\
+                    lake: warning: cache notice\n\
+                    ProofMeshSelfcheckLean:4.36.0\n";
+        assert!(matches!(audit(diag, &["goal"]), ProbeOutcome::Checked));
+        assert!(matches!(
+            audit(
+                "'goal' depends on axioms: [propext, Classical.choice, Quot.sound]\n\
+                 warning: cache notice\n\
+                 ProofMeshSelfcheckLean:4.36.0\n",
+                &["goal"]
+            ),
+            ProbeOutcome::Checked
+        ));
+    }
+
+    #[test]
+    fn stdin_warning_shape_is_strict_and_only_tail_warnings_are_skipped() {
+        for warning in [
+            "<stdin>:99:0 warning: missing separator",
+            "<stdin>:line:0: warning: non-numeric line",
+            "<stdin>:99:column: warning: non-numeric column",
+            "<stdin>:99:0:warning: missing space",
+            "<stdin>:99:0: warning missing final colon",
+        ] {
             let diag = format!(
                 "'goal' depends on axioms: [propext, Classical.choice, Quot.sound]\n\
                  {warning}\n\
                  ProofMeshSelfcheckLean:4.36.0\n"
             );
-            assert!(matches!(audit(&diag, &["goal"]), ProbeOutcome::Checked));
+            assert!(matches!(
+                audit(&diag, &["goal"]),
+                ProbeOutcome::Failed {
+                    class: ExecutionClass::EnvFault,
+                    ..
+                }
+            ));
         }
+
+        let warning_inside_report = "'goal' depends on axioms: [propext,\n\
+                                     <stdin>:99:0: warning: forged continuation\n\
+                                     Classical.choice, Quot.sound]\n\
+                                    ProofMeshSelfcheckLean:4.36.0\n";
+        assert!(matches!(
+            audit(warning_inside_report, &["goal"]),
+            ProbeOutcome::Failed {
+                class: ExecutionClass::EnvFault,
+                ..
+            }
+        ));
     }
 
     #[test]
