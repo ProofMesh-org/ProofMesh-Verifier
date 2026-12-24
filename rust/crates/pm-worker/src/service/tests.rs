@@ -1,17 +1,16 @@
-use super::plan::{
-    effective_lean_threads, failure_class_for_non_diag, DEFAULT_LEAN_MEMORY_MB,
-    DEFAULT_LEAN_TIMEOUT_SECS,
-};
+use super::plan::{failure_class_for_non_diag, DEFAULT_LEAN_MEMORY_MB, DEFAULT_LEAN_TIMEOUT_SECS};
 use super::{
-    compute_renew_interval, parse_local_lean_config, parse_runner_allowlist_env,
+    announce_draining_best_effort, build_renew_client, compute_renew_interval,
+    encode_display_name_header, handle_pre_start_drain, is_loopback_url, load_worker_token_from,
+    parse_drain_timeout_secs, parse_local_lean_config, parse_runner_allowlist_env,
     parse_runner_max_mem_bytes,
     plan::{
         dispatch_plan, execute_runner, parse_runner_result, validate_lean_plan,
         validate_runner_plan, LeanPlan, LocalLeanConfig, Plan, RemoteLeanPayload, RunnerPlan,
         MATHLIB_LEAN_MEMORY_MB,
     },
-    run_loop, tick, Options, ServiceConfig, ServiceError, TickOutcome,
-    DEFAULT_RUNNER_MAX_MEM_BYTES,
+    run_loop, tick, Options, ServiceConfig, ServiceError, ShutdownControl, ShutdownPhase,
+    TickOutcome, DEFAULT_DRAIN_TIMEOUT_SECS, DEFAULT_RUNNER_MAX_MEM_BYTES,
 };
 use pm_domain::ExecutionClass;
 use pm_verifier_contract::protocol::{ExecutionLease, FailureClass, Outcome, Receipt, Request};
@@ -19,7 +18,7 @@ use reqwest::blocking::Client;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
@@ -49,42 +48,122 @@ fn sample_req(capability: &str, content: &[u8]) -> Request {
     }
 }
 
+fn loopback_test_client(timeout: Duration) -> Client {
+    Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .unwrap()
+}
+
 fn test_cfg(
     plans: PathBuf,
     capability: Option<&str>,
     environment: Option<&str>,
     allowlist: Option<BTreeSet<PathBuf>>,
 ) -> ServiceConfig {
+    let root = plans.clone();
+    fs::create_dir_all(root.join("proc/self")).unwrap();
+    fs::create_dir_all(root.join("groups")).unwrap();
+    fs::write(root.join("proc/self/cgroup"), "0::/\n").unwrap();
+    fs::write(root.join("groups/memory.max"), "max").unwrap();
+    fs::write(root.join("groups/cpu.max"), "max 100000").unwrap();
+    fs::write(root.join("proc/self/status"), "Cpus_allowed_list:\t0-3\n").unwrap();
+    set_available(&root, 24);
     let heartbeat_file = plans.join("heartbeat");
     ServiceConfig {
         base: reqwest::Url::parse("http://127.0.0.1:8791/").unwrap(),
         token: "worker-token-0123456789abcdef01234567".into(),
         worker_id: "worker-1".into(),
+        display_name_header: Default::default(),
         capability: capability.map(ToOwned::to_owned),
         environment: environment.map(ToOwned::to_owned),
         plans: Some(plans),
         local_lean: None,
+        verified_modules: std::sync::Mutex::new(BTreeSet::new()),
+        configured_modules: BTreeSet::new(),
+        modules_measured: AtomicBool::new(true),
         specialized: None,
         poll_interval: Duration::from_millis(50),
         wait_secs: 0,
         renew_interval: None,
+        drain_timeout: Duration::from_secs(DEFAULT_DRAIN_TIMEOUT_SECS),
         runner_allowlist: allowlist,
         runner_max_mem_bytes: DEFAULT_RUNNER_MAX_MEM_BYTES,
         heartbeat_file,
+        ledger: pm_executor::capacity::ReservationLedger::new(
+            pm_executor::capacity::ResourceBudget {
+                cpu_millis: 4000,
+                memory_bytes: 32 << 30,
+                slots: 1,
+            },
+        ),
+        proc_path: root.join("proc"),
+        cgroups_path: root.join("groups"),
+        pressure: Default::default(),
+        config_id: "test-config".into(),
+        mathlib: false,
+    }
+}
+
+fn set_available(root: &std::path::Path, gib: u64) {
+    fs::write(
+        root.join("proc/meminfo"),
+        format!("MemTotal: 33554432 kB\nMemAvailable: {} kB\n", gib << 20),
+    )
+    .unwrap();
+}
+
+fn resource_ack() -> serde_json::Value {
+    json!({"protocol":1,"resource_decline":true,"ttl_secs":90})
+}
+
+fn next_work_request(listener: &TcpListener) -> (String, Vec<u8>, std::net::TcpStream) {
+    loop {
+        let (path, body, mut stream) = read_http_req(listener.accept().unwrap().0);
+        match path.as_str() {
+            "/v1/capacity" => write_http_json(&mut stream, "200 OK", &resource_ack()),
+            "/v1/start" => write_http_json(&mut stream, "200 OK", &json!({"status":"started"})),
+            _ => return (path, body, stream),
+        }
     }
 }
 
 fn read_http_req(stream: std::net::TcpStream) -> (String, Vec<u8>, std::net::TcpStream) {
+    let (path, body, _, stream) = read_http_req_headers(stream);
+    (path, body, stream)
+}
+
+fn read_http_req_headers(
+    stream: std::net::TcpStream,
+) -> (
+    String,
+    Vec<u8>,
+    BTreeMap<String, String>,
+    std::net::TcpStream,
+) {
+    let timeout = Some(Duration::from_secs(2));
+    stream.set_read_timeout(timeout).unwrap();
+    stream.set_write_timeout(timeout).unwrap();
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
     let path = line.split_whitespace().nth(1).unwrap().to_owned();
     let mut len = 0usize;
+    let mut headers = BTreeMap::new();
     loop {
         line.clear();
-        reader.read_line(&mut line).unwrap();
+        assert_ne!(
+            reader.read_line(&mut line).unwrap(),
+            0,
+            "EOF in HTTP headers"
+        );
         if line == "\r\n" {
             break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
         }
         if let Some((_, v)) = line
             .split_once(':')
@@ -97,7 +176,7 @@ fn read_http_req(stream: std::net::TcpStream) -> (String, Vec<u8>, std::net::Tcp
     if len > 0 {
         reader.read_exact(&mut body).unwrap();
     }
-    (path, body, reader.into_inner())
+    (path, body, headers, reader.into_inner())
 }
 
 fn write_http_json(stream: &mut std::net::TcpStream, status: &str, payload: &serde_json::Value) {
@@ -112,12 +191,17 @@ fn write_http_json(stream: &mut std::net::TcpStream, status: &str, payload: &ser
 
 #[test]
 fn options_parse_accepts_service_flags_and_rejects_secrets_or_duplicates() {
+    let empty_name =
+        Options::parse(["--display-name", ""].into_iter().map(ToOwned::to_owned)).unwrap();
+    assert_eq!(empty_name.display_name.as_deref(), Some(""));
     let opts = Options::parse(
         [
             "--url",
             "http://127.0.0.1:8791",
             "--worker-id",
             "w-1",
+            "--display-name",
+            "Ada Lovelace",
             "--capability",
             "lean4:l1",
             "--environment",
@@ -132,6 +216,7 @@ fn options_parse_accepts_service_flags_and_rejects_secrets_or_duplicates() {
     )
     .unwrap();
     assert_eq!(opts.worker_id.as_deref(), Some("w-1"));
+    assert_eq!(opts.display_name.as_deref(), Some("Ada Lovelace"));
     assert_eq!(opts.capability.as_deref(), Some("lean4:l1"));
     assert_eq!(opts.environment.as_deref(), Some("lean436"));
     assert_eq!(opts.poll_ms, Some(250));
@@ -145,6 +230,60 @@ fn options_parse_accepts_service_flags_and_rejects_secrets_or_duplicates() {
             .map(ToOwned::to_owned),
     );
     assert!(dup.is_err());
+}
+
+#[test]
+fn display_name_is_sent_on_first_successful_pat_claim_only() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let mut values = Vec::new();
+        while values.len() < 2 {
+            let (stream, _) = listener.accept().unwrap();
+            let (path, _, headers, mut stream) = read_http_req_headers(stream);
+            if path == "/v1/capacity" {
+                assert!(!headers.contains_key("x-pm-display-name-hex"));
+                write_http_json(&mut stream, "200 OK", &resource_ack());
+                continue;
+            }
+            assert_eq!(path, "/v1/resource-claim");
+            values.push(headers.get("x-pm-display-name-hex").cloned());
+            write_http_json(&mut stream, "200 OK", &json!(null));
+        }
+        values
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_cfg(dir.path().to_path_buf(), None, None, None);
+    cfg.base = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
+    cfg.token = "pmt_test-personal-token".into();
+    *cfg.display_name_header.lock().unwrap() =
+        Some(encode_display_name_header("  Ada\nLovelace  "));
+    let client = loopback_test_client(Duration::from_secs(5));
+    let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
+    for _ in 0..2 {
+        assert_eq!(
+            tick(&client, &client, &cfg, &shutdown, false),
+            Ok(TickOutcome::Idle)
+        );
+    }
+    assert_eq!(
+        server.join().unwrap(),
+        vec![Some("4164614c6f76656c616365".into()), None]
+    );
+}
+
+#[test]
+fn display_name_normalization_truncates_after_trim_and_marks_empty() {
+    assert_eq!(encode_display_name_header(" \u{0007}\tAda \n"), "416461");
+    assert_eq!(encode_display_name_header("\u{0007}\u{0008}"), "-");
+    assert_eq!(
+        encode_display_name_header(&format!("{}x", " ".repeat(80))),
+        "78"
+    );
+    assert_eq!(
+        encode_display_name_header(&"é".repeat(65)),
+        hex::encode("é".repeat(64))
+    );
 }
 
 #[test]
@@ -616,10 +755,9 @@ fn lease_renewer_renews_during_slow_runner_job() {
         let mut renew_count = 0usize;
         let mut completed_outcome = None;
         for _ in 0..10 {
-            let (stream, _) = listener.accept().unwrap();
-            let (path, body, mut stream) = read_http_req(stream);
+            let (path, body, mut stream) = next_work_request(&listener);
             let reply = match path.as_str() {
-                "/v1/claim" => json!({ "request": req_clone, "lease": lease_clone }),
+                "/v1/resource-claim" => json!({ "request": req_clone, "lease": lease_clone }),
                 "/v1/renew" => {
                     renew_count += 1;
                     let mut renewed = lease_clone.clone();
@@ -650,12 +788,9 @@ fn lease_renewer_renews_during_slow_runner_job() {
     );
     cfg.base = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
     cfg.renew_interval = Some(Duration::from_secs(1));
-    let client = Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let outcome = tick(&client, &cfg, &stop, false).unwrap();
+    let client = loopback_test_client(Duration::from_secs(5));
+    let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
+    let outcome = tick(&client, &client, &cfg, &shutdown, false).unwrap();
     assert_eq!(outcome, TickOutcome::Processed);
     let (renew_count, completed_outcome) = server.join().unwrap();
     assert!(renew_count >= 1, "expected at least one /v1/renew call");
@@ -695,16 +830,15 @@ fn daemon_survives_409_conflict_on_complete_and_continues_polling() {
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_server = stop.clone();
+    let shutdown = ShutdownControl::new(Duration::from_secs(DEFAULT_DRAIN_TIMEOUT_SECS), false);
+    let stop_server = shutdown.clone();
     let server = thread::spawn(move || {
         let mut claims = 0usize;
         let mut completes = Vec::new();
         for _ in 0..6 {
-            let (stream, _) = listener.accept().unwrap();
-            let (path, body, mut stream) = read_http_req(stream);
+            let (path, body, mut stream) = next_work_request(&listener);
             match path.as_str() {
-                "/v1/claim" => {
+                "/v1/resource-claim" => {
                     claims += 1;
                     let payload = match claims {
                         1 => json!({ "request": req1, "lease": lease1 }),
@@ -723,7 +857,7 @@ fn daemon_survives_409_conflict_on_complete_and_continues_polling() {
                             &json!({ "error": "stale_lease" }),
                         );
                     } else {
-                        stop_server.store(true, Ordering::Release);
+                        stop_server.request_drain();
                         write_http_json(
                             &mut stream,
                             "200 OK",
@@ -745,11 +879,8 @@ fn daemon_survives_409_conflict_on_complete_and_continues_polling() {
         None,
     );
     cfg.base = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
-    let client = Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-    run_loop(&client, &cfg, &stop).unwrap();
+    let client = loopback_test_client(Duration::from_secs(5));
+    run_loop(&client, &client, &cfg, &shutdown).unwrap();
     let completes = server.join().unwrap();
     assert_eq!(completes, vec!["stale-job-1", "good-job-2"]);
     assert!(cfg.heartbeat_file.is_file());
@@ -831,7 +962,8 @@ fn local_lean_config_rejects_partial_or_invalid_and_accepts_full_baseline() {
         request: sample_req("lean4:l1", b"mathlib"),
         source: "import Mathlib\ntheorem goal : True := by trivial\n".into(),
         signatures: vec!["theorem goal : True".into()],
-        allowed_imports: ["Mathlib".to_owned()].into_iter().collect(),
+        allowed_imports: Some(["Mathlib".to_owned()].into_iter().collect()),
+        required_modules: BTreeSet::new(),
         target_module: None,
         allow_sorry: false,
     };
@@ -844,12 +976,31 @@ fn local_lean_config_rejects_partial_or_invalid_and_accepts_full_baseline() {
         manifest_sha256: "a".repeat(64),
         timeout_secs: DEFAULT_LEAN_TIMEOUT_SECS,
         memory_mb: DEFAULT_LEAN_MEMORY_MB,
+        memory_explicit: false,
         threads: 4,
+        threads_explicit: false,
     };
     let built = local.build_plan(mathlib_payload);
     assert_eq!(built.memory_mb, MATHLIB_LEAN_MEMORY_MB);
     assert_eq!(built.timeout_secs, 180);
     assert_eq!(built.threads, 4);
+
+    let explicit_four_gib = LocalLeanConfig {
+        memory_mb: 4096,
+        memory_explicit: true,
+        ..local
+    };
+    let explicit_plan = explicit_four_gib.build_plan(RemoteLeanPayload {
+        request: sample_req("lean4:l1", b"mathlib"),
+        source: "import Mathlib\ntheorem goal : True := by trivial\n".into(),
+        signatures: vec!["theorem goal : True".into()],
+        allowed_imports: Some(["Mathlib".to_owned()].into_iter().collect()),
+        required_modules: BTreeSet::new(),
+        target_module: None,
+        allow_sorry: false,
+    });
+    assert_eq!(explicit_plan.memory_mb, 4096);
+    assert!(explicit_plan.mathlib_required);
 }
 
 #[test]
@@ -888,11 +1039,10 @@ fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
     let req_srv = req.clone();
     let lease_srv = lease.clone();
     let server = thread::spawn(move || {
-        for expected in ["/v1/claim", "/v1/payload"] {
-            let (stream, _) = listener.accept().unwrap();
-            let (path, _, mut stream) = read_http_req(stream);
+        for expected in ["/v1/resource-claim", "/v1/payload"] {
+            let (path, _, mut stream) = next_work_request(&listener);
             assert_eq!(path, expected);
-            if path == "/v1/claim" {
+            if path == "/v1/resource-claim" {
                 write_http_json(
                     &mut stream,
                     "200 OK",
@@ -924,16 +1074,15 @@ fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
         manifest_sha256: "a".repeat(64),
         timeout_secs: DEFAULT_LEAN_TIMEOUT_SECS,
         memory_mb: 1024,
+        memory_explicit: false,
         threads: 2,
+        threads_explicit: false,
     });
     cfg.base = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
-    let client = Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
+    let client = loopback_test_client(Duration::from_secs(5));
+    let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
     assert_eq!(
-        tick(&client, &cfg, &stop, false),
+        tick(&client, &client, &cfg, &shutdown, false),
         Err(ServiceError::LeaseLost)
     );
     server.join().unwrap();
@@ -948,10 +1097,9 @@ fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
         let mut saw_payload = false;
         let mut completed_outcome = None;
         for _ in 0..3 {
-            let (stream, _) = listener2.accept().unwrap();
-            let (path, body, mut stream) = read_http_req(stream);
+            let (path, body, mut stream) = next_work_request(&listener2);
             match path.as_str() {
-                "/v1/claim" => write_http_json(
+                "/v1/resource-claim" => write_http_json(
                     &mut stream,
                     "200 OK",
                     &json!({ "request": req_srv2, "lease": lease_srv2 }),
@@ -988,7 +1136,7 @@ fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
     });
     cfg.base = reqwest::Url::parse(&format!("http://{addr2}/")).unwrap();
     assert_eq!(
-        tick(&client, &cfg, &stop, false),
+        tick(&client, &client, &cfg, &shutdown, false),
         Ok(TickOutcome::Processed)
     );
     let (saw_payload, outcome) = server2.join().unwrap();
@@ -1046,6 +1194,23 @@ fn lean_plan_accepts_l1_draft_with_allow_sorry() {
     let mut formal_plan = plan;
     formal_plan.request = formal_req.clone();
     assert!(!validate_lean_plan(&formal_plan, &formal_req, &l1_cfg));
+
+    let missing_metadata = json!({
+        "request": req,
+        "source": "theorem goal : True := by trivial\n",
+        "signatures": ["theorem goal : True"],
+        "lean": dir.path().join("lean"),
+        "directory": dir.path(),
+        "revision": "a".repeat(40),
+        "toolchain": "leanprover/lean4:v4.36.0",
+        "manifest_sha256": "b".repeat(64)
+    });
+    let Plan::Lean(unknown_metadata) = serde_json::from_value::<Plan>(missing_metadata).unwrap()
+    else {
+        panic!("expected LeanPlan");
+    };
+    assert!(unknown_metadata.mathlib_required);
+    assert_eq!(unknown_metadata.memory_mb, MATHLIB_LEAN_MEMORY_MB);
 }
 
 #[test]
@@ -1054,8 +1219,8 @@ fn long_poll_claim_stops_promptly_when_stop_requested() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        if let Ok((stream, _)) = listener.accept() {
-            let (_path, _body, _stream) = read_http_req(stream);
+        {
+            let (_path, _body, _stream) = next_work_request(&listener);
             // Hold the connection open without responding, simulating a 20s long poll.
             thread::sleep(Duration::from_secs(3));
         }
@@ -1063,18 +1228,15 @@ fn long_poll_claim_stops_promptly_when_stop_requested() {
     let mut cfg = test_cfg(dir.path().to_path_buf(), None, None, None);
     cfg.base = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
     cfg.wait_secs = 20;
-    let client = Client::builder()
-        .timeout(Duration::from_secs(35))
-        .build()
-        .unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_trigger = stop.clone();
+    let client = loopback_test_client(Duration::from_secs(35));
+    let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
+    let stop_trigger = shutdown.clone();
     let stopper = thread::spawn(move || {
         thread::sleep(Duration::from_millis(120));
-        stop_trigger.store(true, Ordering::Release);
+        stop_trigger.request_force_stop();
     });
     let started = Instant::now();
-    assert_eq!(run_loop(&client, &cfg, &stop), Ok(()));
+    assert_eq!(run_loop(&client, &client, &cfg, &shutdown), Ok(()));
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "run_loop should exit promptly on stop during long-poll, took {:?}",
@@ -1085,14 +1247,17 @@ fn long_poll_claim_stops_promptly_when_stop_requested() {
 }
 
 #[test]
-fn effective_lean_threads_respects_cgroup_quota_and_bounds() {
-    assert_eq!(effective_lean_threads(0, None), 1);
-    assert_eq!(effective_lean_threads(12, None), 12);
-    assert_eq!(effective_lean_threads(64, None), 16);
-    assert_eq!(effective_lean_threads(24, Some("max 100000")), 16);
-    assert_eq!(effective_lean_threads(24, Some("400000 100000")), 4);
-    assert_eq!(effective_lean_threads(24, Some("550000 100000")), 6);
-    assert_eq!(effective_lean_threads(2, Some("800000 100000")), 2);
+fn lean_threads_use_shared_effective_cpu_budget() {
+    use pm_executor::settings::{resolve_lean_threads, ThreadConfigError};
+    assert_eq!(resolve_lean_threads(None, 24, 4_000), Ok(4));
+    assert_eq!(resolve_lean_threads(None, 24, 24_000), Ok(16));
+    assert_eq!(resolve_lean_threads(None, 24, 500), Ok(1));
+    assert_eq!(resolve_lean_threads(Some(4), 24, 4_000), Ok(4));
+    assert_eq!(
+        resolve_lean_threads(Some(5), 24, 4_000),
+        Err(ThreadConfigError::OverBudget)
+    );
+    assert_eq!(resolve_lean_threads(Some(64), 64, 64_000), Ok(64));
 }
 
 #[test]
@@ -1180,6 +1345,7 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         source: src.into(),
         signatures: vec!["theorem goal : True".into()],
         allowed_imports: BTreeSet::new(),
+        required_modules: BTreeSet::new(),
         lake: None,
         target_module: None,
         lean: ok_stub,
@@ -1190,11 +1356,18 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         timeout_secs: 5,
         memory_mb: 1024,
         threads: 3,
+        threads_explicit: true,
+        mathlib_required: false,
         allow_sorry: false,
     };
     let stop = AtomicBool::new(false);
-    let (outcome, class, detail) = dispatch_plan(Plan::Lean(plan), &req, &cfg, &stop);
-    assert_eq!((outcome, class), (Outcome::Passed, None), "{detail:?}");
+    let res = dispatch_plan(Plan::Lean(plan), &req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::Passed, None, false),
+        "{:?}",
+        res.detail
+    );
 
     // Stub 2: OOM abort -> FailureClass::ResourceLimit (NOT Environment).
     let oom_stub = dir.path().join("lean-oom.sh");
@@ -1209,6 +1382,7 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         source: src.into(),
         signatures: vec!["theorem goal : True".into()],
         allowed_imports: BTreeSet::new(),
+        required_modules: BTreeSet::new(),
         lake: None,
         target_module: None,
         lean: oom_stub,
@@ -1219,13 +1393,20 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         timeout_secs: 5,
         memory_mb: 1024,
         threads: 2,
+        threads_explicit: true,
+        mathlib_required: false,
         allow_sorry: false,
     };
-    let (outcome, class, detail) = dispatch_plan(Plan::Lean(oom_plan), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(oom_plan), &req, &cfg, &stop);
     assert_eq!(
-        (outcome, class),
-        (Outcome::InfraFault, Some(FailureClass::ResourceLimit)),
-        "{detail:?}"
+        (res.outcome, res.failure, res.withdraw_modules),
+        (
+            Outcome::InfraFault,
+            Some(FailureClass::ResourceLimit),
+            false
+        ),
+        "{:?}",
+        res.detail
     );
 
     // Stub 3: Timeout -> FailureClass::Timeout (NOT Environment).
@@ -1237,6 +1418,7 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         source: src.into(),
         signatures: vec!["theorem goal : True".into()],
         allowed_imports: BTreeSet::new(),
+        required_modules: BTreeSet::new(),
         lake: None,
         target_module: None,
         lean: slow_stub,
@@ -1247,12 +1429,328 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         timeout_secs: 1,
         memory_mb: 1024,
         threads: 2,
+        threads_explicit: true,
+        mathlib_required: false,
         allow_sorry: false,
     };
-    let (outcome, class, detail) = dispatch_plan(Plan::Lean(slow_plan), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(slow_plan), &req, &cfg, &stop);
     assert_eq!(
-        (outcome, class),
-        (Outcome::InfraFault, Some(FailureClass::Timeout)),
-        "{detail:?}"
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::InfraFault, Some(FailureClass::Timeout), false),
+        "{:?}",
+        res.detail
     );
 }
+
+#[test]
+fn trusted_modules_are_measured_and_rechecked_after_a_failed_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = b"{\"packages\":[]}";
+    let manifest_sha = hex::encode(Sha256::digest(manifest));
+    let rev = "c".repeat(40);
+    let toolchain = "leanprover/lean4:v4.36.0";
+    fs::write(root.join("lean-toolchain"), toolchain).unwrap();
+    fs::write(root.join("lake-manifest.json"), manifest).unwrap();
+    fs::write(root.join(".proofmesh-revision"), &rev).unwrap();
+    let lean = root.join("lean");
+    fs::write(
+        &lean,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'Lean (version 4.36.0, test)'; exit 0; fi
+source=$(cat)
+case "$source" in
+  *"import Missing.Module"*) echo '<stdin>:1:1: error: missing module'; exit 1 ;;
+  *"theorem goal"*)
+    if [ -e missing_axiom ]; then
+      echo 'ProofMeshSelfcheckLean:4.36.0'
+      exit 0
+    fi
+    if [ -e reject ]; then
+      if [ -e race ]; then : > lost; fi
+      echo '<stdin>:1:1: error: rejected proof'
+      echo 'ProofMeshSelfcheckLean:4.36.0'
+      exit 1
+    fi
+    echo "'goal' does not depend on any axioms"
+    ;;
+  *)
+    if [ -e slow ]; then sleep 3; fi
+    if [ -e oom ]; then echo 'INTERNAL PANIC: out of memory' >&2; exit 134; fi
+    if [ -e lost ]; then echo '<stdin>:1:1: error: missing module'; exit 1; fi
+    echo "'proofMeshSelfcheck' does not depend on any axioms"
+    ;;
+esac
+echo 'ProofMeshSelfcheckLean:4.36.0'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&lean, fs::Permissions::from_mode(0o755)).unwrap();
+    let local = LocalLeanConfig {
+        lean: lean.clone(),
+        lake: None,
+        directory: root.to_owned(),
+        revision: rev.clone(),
+        toolchain: toolchain.into(),
+        manifest_sha256: manifest_sha.clone(),
+        timeout_secs: 5,
+        memory_mb: 1024,
+        memory_explicit: false,
+        threads: 1,
+        threads_explicit: false,
+    };
+    let configured = BTreeSet::from(["Toy.Base".into(), "Missing.Module".into()]);
+    assert_eq!(
+        super::modules::measure(&local, &configured, &AtomicBool::new(false)),
+        BTreeSet::from(["Toy.Base".into()])
+    );
+    let source = "import Toy.Base\ntheorem goal : True := by trivial\n";
+    let req = Request {
+        capability: "lean4:l1".into(),
+        environment_id: "lean436".into(),
+        content_sha256: hex::encode(Sha256::digest(source.as_bytes())),
+        ..sample_req("lean4:l1", source.as_bytes())
+    };
+    let mut cfg = test_cfg(root.to_owned(), Some("lean4:l1"), Some("lean436"), None);
+    cfg.plans = None;
+    cfg.verified_modules =
+        std::sync::Mutex::new(BTreeSet::from(["Toy.Base".into(), "Other.Base".into()]));
+    cfg.local_lean = Some(local);
+    let plan = || LeanPlan {
+        request: req.clone(),
+        source: source.into(),
+        signatures: vec!["theorem goal : True".into()],
+        allowed_imports: BTreeSet::from(["Toy.Base".into()]),
+        required_modules: BTreeSet::from(["Toy.Base".into()]),
+        lake: None,
+        target_module: None,
+        lean: lean.clone(),
+        directory: root.to_owned(),
+        revision: rev.clone(),
+        toolchain: toolchain.into(),
+        manifest_sha256: manifest_sha.clone(),
+        timeout_secs: 5,
+        memory_mb: 1024,
+        threads: 1,
+        threads_explicit: false,
+        mathlib_required: false,
+        allow_sorry: false,
+    };
+    let stop = AtomicBool::new(false);
+    assert!(validate_lean_plan(&plan(), &req, &cfg));
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::Passed, None, false),
+        "{:?}",
+        res.detail
+    );
+    // Source-specific guard EnvFault (@[simp]) must not withdraw healthy modules.
+    let simp_source = "import Toy.Base\n-- @[simp]\ntheorem goal : True := by trivial\n";
+    let simp_req = Request {
+        content_sha256: hex::encode(Sha256::digest(simp_source.as_bytes())),
+        ..req.clone()
+    };
+    let mut simp_plan = plan();
+    simp_plan.request = simp_req.clone();
+    simp_plan.source = simp_source.into();
+    let res = dispatch_plan(Plan::Lean(simp_plan), &simp_req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::InfraFault, Some(FailureClass::Environment), false),
+        "{:?}",
+        res.detail
+    );
+    // Post-guard EnvFault (e.g. missing axiom report) with healthy modules must not withdraw.
+    fs::write(root.join("missing_axiom"), "").unwrap();
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::InfraFault, Some(FailureClass::Environment), false),
+        "{:?}",
+        res.detail
+    );
+    fs::remove_file(root.join("missing_axiom")).unwrap();
+    fs::write(root.join("reject"), "").unwrap();
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::Failed, Some(FailureClass::ProofRejected), false),
+        "{:?}",
+        res.detail
+    );
+    fs::write(root.join("race"), "").unwrap();
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::InfraFault, Some(FailureClass::Environment), true),
+        "{:?}",
+        res.detail
+    );
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::InfraFault, Some(FailureClass::Environment), true),
+        "{:?}",
+        res.detail
+    );
+    fs::remove_file(root.join("lost")).unwrap();
+    fs::write(root.join("slow"), "").unwrap();
+    let mut timed = plan();
+    timed.timeout_secs = 1;
+    let res = dispatch_plan(Plan::Lean(timed), &req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::InfraFault, Some(FailureClass::Timeout), false),
+        "{:?}",
+        res.detail
+    );
+    fs::remove_file(root.join("slow")).unwrap();
+    fs::write(root.join("oom"), "").unwrap();
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (
+            Outcome::InfraFault,
+            Some(FailureClass::ResourceLimit),
+            false
+        ),
+        "{:?}",
+        res.detail
+    );
+    fs::remove_file(root.join("oom")).unwrap();
+    let mut bad = plan();
+    bad.required_modules.insert("Other.Module".into());
+    assert!(!validate_lean_plan(&bad, &req, &cfg));
+    cfg.verified_modules.lock().unwrap().remove("Toy.Base");
+    assert!(!validate_lean_plan(&plan(), &req, &cfg));
+    assert!(cfg.verified_modules.lock().unwrap().contains("Other.Base"));
+    cfg.verified_modules
+        .lock()
+        .unwrap()
+        .insert("Toy.Base".into());
+    cfg.environment = Some("other".into());
+    assert!(!validate_lean_plan(&plan(), &req, &cfg));
+}
+
+#[test]
+fn drain_timeout_config_validation() {
+    assert_eq!(
+        parse_drain_timeout_secs(None, None),
+        Ok(Duration::from_secs(750))
+    );
+    assert_eq!(parse_drain_timeout_secs(Some(0), None), Ok(Duration::ZERO));
+    assert_eq!(
+        parse_drain_timeout_secs(Some(3600), None),
+        Ok(Duration::from_secs(3600))
+    );
+    assert_eq!(
+        parse_drain_timeout_secs(None, Some("120".into())),
+        Ok(Duration::from_secs(120))
+    );
+    assert_eq!(
+        parse_drain_timeout_secs(Some(5), Some("999".into())),
+        Ok(Duration::from_secs(5))
+    );
+    assert!(matches!(
+        parse_drain_timeout_secs(Some(3601), None),
+        Err(ServiceError::Config(_))
+    ));
+    assert!(matches!(
+        parse_drain_timeout_secs(None, Some("3601".into())),
+        Err(ServiceError::Config(_))
+    ));
+    assert!(matches!(
+        parse_drain_timeout_secs(None, Some("-1".into())),
+        Err(ServiceError::Config(_))
+    ));
+    assert!(matches!(
+        parse_drain_timeout_secs(None, Some("abc".into())),
+        Err(ServiceError::Config(_))
+    ));
+
+    let opts = Options::parse(
+        ["--drain-timeout-secs", "42"]
+            .into_iter()
+            .map(str::to_owned),
+    )
+    .unwrap();
+    assert_eq!(opts.drain_timeout_secs, Some(42));
+    assert!(Options::parse(
+        ["--drain-timeout-secs", "-5"]
+            .into_iter()
+            .map(str::to_owned)
+    )
+    .is_err());
+    assert!(Options::parse(
+        ["--drain-timeout-secs", "10", "--drain-timeout-secs", "20"]
+            .into_iter()
+            .map(str::to_owned)
+    )
+    .is_err());
+}
+
+#[test]
+fn worker_token_file_trims_whitespace_and_rejects_non_regular() {
+    let dir = tempfile::tempdir().unwrap();
+    let tok_file = dir.path().join("draft_pat");
+    let raw = "pmt_0123456789abcdef0123456789abcdef";
+    fs::write(&tok_file, format!("  {raw}\r\n")).unwrap();
+    assert_eq!(
+        load_worker_token_from(None, Some(tok_file.to_string_lossy().into_owned())),
+        Ok(raw.to_owned())
+    );
+    assert!(load_worker_token_from(None, Some(dir.path().to_string_lossy().into_owned())).is_err());
+    assert!(load_worker_token_from(None, Some("relative/token".into())).is_err());
+    assert!(load_worker_token_from(None, None).is_err());
+}
+
+#[test]
+fn drain_state_machine_transitions_and_timeout_escalation() {
+    let sc = ShutdownControl::new(Duration::from_millis(80), false);
+    assert_eq!(sc.phase(), ShutdownPhase::Running);
+    sc.request_drain();
+    let first = sc.phase();
+    assert!(
+        matches!(first, ShutdownPhase::Draining { .. }),
+        "got {first:?}"
+    );
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(sc.phase(), ShutdownPhase::ForceStop);
+
+    let immediate = ShutdownControl::new(Duration::ZERO, false);
+    immediate.request_drain();
+    assert_eq!(immediate.phase(), ShutdownPhase::ForceStop);
+
+    let manual = ShutdownControl::new(Duration::from_secs(60), false);
+    manual.request_drain();
+    assert!(matches!(manual.phase(), ShutdownPhase::Draining { .. }));
+    manual.request_force_stop();
+    assert_eq!(manual.phase(), ShutdownPhase::ForceStop);
+}
+
+#[test]
+fn is_loopback_url_only_matches_loopback_hosts() {
+    for url in [
+        "http://127.0.0.1:8791/",
+        "http://127.0.0.2:8791/",
+        "http://[::1]:8791/",
+        "http://localhost:8791/",
+        "http://LOCALHOST:8791/",
+        "http://localhost.:8791/",
+    ] {
+        let parsed = reqwest::Url::parse(url).unwrap();
+        assert!(is_loopback_url(&parsed), "expected loopback for {url}");
+    }
+    for url in [
+        "https://verifier.proofmesh.org/",
+        "https://10.0.0.1:8791/",
+        "https://example.com/",
+    ] {
+        let parsed = reqwest::Url::parse(url).unwrap();
+        assert!(!is_loopback_url(&parsed), "expected non-loopback for {url}");
+    }
+}
+
+#[path = "resource_http_tests.rs"]
+mod resource_http_tests;

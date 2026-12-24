@@ -7,6 +7,7 @@ use crate::{
 };
 use pm_domain::ClaimedVerificationJob;
 use pm_executor::{
+    capacity::{Reservation, ReservationLedger},
     guard::MAX_PROOF_BYTES,
     verification::{Module, Verifier},
 };
@@ -24,6 +25,8 @@ pub struct Personal<'a> {
     host: Host,
     reg: Registration,
     verifier: Verifier<'a>,
+    ledger: ReservationLedger,
+    admission_blocked: bool,
     checked: Option<Instant>,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -50,10 +53,27 @@ impl<'a> Personal<'a> {
         if !host.pending_completions(&worker)?.is_empty() {
             return Err(Error::Unconfirmed);
         }
+        let (budget, _) = pm_executor::resources::sample_budget(
+            std::path::Path::new("/proc"),
+            std::path::Path::new("/sys/fs/cgroup"),
+        );
+        if budget.cpu_millis != 0
+            && pm_executor::settings::resolve_lean_threads(
+                Some(verifier.threads),
+                u16::try_from(std::thread::available_parallelism().map_or(1, usize::from))
+                    .unwrap_or(u16::MAX),
+                budget.cpu_millis,
+            )
+            .is_err()
+        {
+            return Err(Error::Configuration);
+        }
         Ok(Self {
             host,
             reg: Registration::new(worker)?,
             verifier,
+            ledger: ReservationLedger::new(budget),
+            admission_blocked: false,
             checked: None,
         })
     }
@@ -70,6 +90,7 @@ impl<'a> Personal<'a> {
             .is_none_or(|n| n < 16 << 30)
             || verifier.baseline.lean_toolchain != "leanprover/lean4:v4.36.0"
             || verifier.baseline.project_revision != MATHLIB
+            || verifier.memory_mb < 8192
             || verifier.baseline.lake_manifest_sha256 != MANIFEST
             || !project.join(".lake/build/lib/lean/Mathlib.olean").is_file()
             || std::fs::read_to_string(project.join(".proofmesh-revision"))
@@ -112,6 +133,9 @@ impl<'a> Personal<'a> {
         Ok(reply)
     }
     pub fn tick(&mut self, stop: &AtomicBool) -> Result<Outcome, Error> {
+        if self.admission_blocked {
+            return Ok(Outcome::Paused);
+        }
         if stop.load(Ordering::Acquire) {
             return Ok(Outcome::Paused);
         }
@@ -183,7 +207,24 @@ impl<'a> Personal<'a> {
                     return Ok(Outcome::Paused);
                 }
                 let before = Instant::now();
+                let imports_owned: Vec<String> = imports.iter().map(|s| (*s).to_string()).collect();
+                let memory_mb = self.verifier.memory_mb;
+                if pm_executor::settings::needs_mathlib("", &imports_owned, true)
+                    && memory_mb < 8192
+                {
+                    return Err(Error::Configuration);
+                }
+                let reservation = match self.reserve(memory_mb) {
+                    Some(reservation) => reservation,
+                    None => {
+                        eprintln!(
+                            "personal admission paused: insufficient local CPU or memory budget"
+                        );
+                        return Ok(Outcome::Paused);
+                    }
+                };
                 let measured = self.verifier.check_environment(imports, stop);
+                drop(reservation);
                 if stop.load(Ordering::Acquire) {
                     return Ok(Outcome::Paused);
                 }
@@ -200,18 +241,107 @@ impl<'a> Personal<'a> {
             return Ok(Outcome::Paused);
         }
         let shared = self.reg.shared_drafts;
-        run_draft(&self.host, &mut self.reg, stop, |job, flag| {
-            execute(&self.verifier, job, flag, shared)
-        })
+        let memory_mb = self.verifier.memory_mb;
+        let Some(mut reservation) = self.reserve(memory_mb) else {
+            eprintln!("personal admission paused: insufficient local CPU or memory budget");
+            return Ok(Outcome::Paused);
+        };
+        let verifier = &self.verifier;
+        let ledger = &self.ledger;
+        let mut blocked = false;
+        let result = run_draft_checked(
+            &self.host,
+            &mut self.reg,
+            stop,
+            |job, reg| {
+                let needs_mathlib =
+                    pm_executor::settings::needs_mathlib("", &job.allowed_imports, true);
+                let memory_mb = verifier.memory_mb;
+                let (budget, fresh) = pm_executor::resources::sample_budget(
+                    std::path::Path::new("/proc"),
+                    std::path::Path::new("/sys/fs/cgroup"),
+                );
+                ledger.update_budget(budget);
+                let need = pm_executor::resources::lean_need(
+                    verifier.threads,
+                    memory_mb,
+                    budget.cpu_millis,
+                );
+                reg.sample_capacity(Instant::now(), || fresh);
+                if reg.pressure.paused()
+                    || pm_executor::settings::resolve_lean_threads(
+                        Some(verifier.threads),
+                        u16::MAX,
+                        budget.cpu_millis,
+                    )
+                    .is_err()
+                    || fresh.cgroup_read_error
+                    || (needs_mathlib && memory_mb < 8192)
+                    || reservation.adjust(need, fresh.available_bytes).is_err()
+                {
+                    eprintln!("personal admission paused after claim: local budget shrank; task left unstarted");
+                    blocked = true;
+                    return false;
+                }
+                true
+            },
+            |job, flag| execute(verifier, job, flag, shared),
+        );
+        self.admission_blocked |= blocked;
+        drop(reservation);
+        let (budget, _) = pm_executor::resources::sample_budget(
+            std::path::Path::new("/proc"),
+            std::path::Path::new("/sys/fs/cgroup"),
+        );
+        self.ledger.update_budget(budget);
+        result
+    }
+
+    fn reserve(&mut self, memory_mb: u32) -> Option<Reservation> {
+        let (budget, sample) = pm_executor::resources::sample_budget(
+            std::path::Path::new("/proc"),
+            std::path::Path::new("/sys/fs/cgroup"),
+        );
+        self.ledger.update_budget(budget);
+        self.reg.sample_capacity(Instant::now(), || sample);
+        if self.reg.pressure.paused()
+            || pm_executor::settings::resolve_lean_threads(
+                Some(self.verifier.threads),
+                u16::MAX,
+                budget.cpu_millis,
+            )
+            .is_err()
+            || budget.memory_bytes == 0
+            || sample.cgroup_read_error
+        {
+            return None;
+        }
+        let cpu = budget.cpu_millis;
+        let need = pm_executor::resources::lean_need(self.verifier.threads, memory_mb, cpu);
+        self.ledger.try_reserve(need, sample.available_bytes).ok()
     }
 }
 
 /// One synchronous claim after registration and self-check. The slot is free
 /// when this returns. Only a validated input can reach the execution callback.
+#[cfg(test)]
 pub(crate) fn run_draft(
     host: &Host,
     reg: &mut Registration,
     stop: &AtomicBool,
+    run: impl FnOnce(&ClaimedVerificationJob, &AtomicBool) -> Value + Send,
+) -> Result<Outcome, Error> {
+    run_draft_checked(host, reg, stop, |_, _| true, run)
+}
+
+/// Personal has no resource-decline endpoint. Returning None leaves the newly
+/// claimed task unstarted and uncompleted; the caller stops further claims so
+/// the Host lease can expire without manufacturing a verification result.
+pub(crate) fn run_draft_checked(
+    host: &Host,
+    reg: &mut Registration,
+    stop: &AtomicBool,
+    admit: impl FnOnce(&ClaimedVerificationJob, &mut Registration) -> bool,
     run: impl FnOnce(&ClaimedVerificationJob, &AtomicBool) -> Value + Send,
 ) -> Result<Outcome, Error> {
     let Some((mut lease, invalid)) = host.claim_draft(reg)? else {
@@ -227,6 +357,10 @@ pub(crate) fn run_draft(
         crate::lease::wire::failure(field)
     } else {
         let job = lease.job().clone();
+        if !admit(&job, reg) {
+            lease.cancel();
+            return Ok(Outcome::Paused);
+        }
         host.supervise(&mut lease, stop, |flag| run(&job, flag))?
     };
     if stop.load(Ordering::Acquire) {

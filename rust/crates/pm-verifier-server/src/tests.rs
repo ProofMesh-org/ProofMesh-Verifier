@@ -1218,7 +1218,8 @@ async fn t7_t8_compat_draft_plan_and_queue_prune_completed() {
         request: q.jobs["prune-4"].request.clone(),
         source: String::new(),
         signatures: vec![],
-        allowed_imports: BTreeSet::new(),
+        allowed_imports: Some(BTreeSet::new()),
+        required_modules: Default::default(),
         target_module: None,
         allow_sorry: false,
         submitter_member_id: None,
@@ -1319,6 +1320,388 @@ async fn long_poll_claim_wakes_immediately_on_shutdown() {
         "long-poll claim should wake promptly on shutdown, took {:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+async fn resource_protocol_binds_start_decline_and_config_exclusion() {
+    let td = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(td.path(), KEY_V1, Some("k1")));
+    let job = sample_job("resource-protocol-1", 'a');
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue",
+        Some(HOST_TOKEN),
+        Some(serde_json::to_value(job).unwrap()),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let report = |config_id: &str| json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":config_id,"mathlib":true});
+    let (code, _, negotiation) = send_json(
+        &router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(report("config-aa")),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(negotiation["resource_decline"], true);
+    assert_eq!(negotiation["ttl_secs"], 90);
+
+    let (code, _, first) = send_json(
+        &router,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(WORKER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(first["lease"]["attempt"], 1);
+    let decline = json!({"request_id":"resource-protocol-1","lease_id":first["lease"]["lease_id"],"reason":"permanent"});
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/decline",
+        Some(WORKER_TOKEN),
+        Some(decline.clone()),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/decline",
+        Some(WORKER_TOKEN),
+        Some(decline),
+    )
+    .await;
+    assert_eq!(code, Code::OK, "same lease decline replay is idempotent");
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(report("config-aa")),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, blocked) = send_json(
+        &router,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(WORKER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(
+        blocked.is_null(),
+        "same config cannot reclaim a permanently incompatible job"
+    );
+
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(report("config-bb")),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, second) = send_json(
+        &router,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(WORKER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(
+        second["lease"]["attempt"], 1,
+        "pre-start decline returns the attempt"
+    );
+    let start = json!({"request_id":"resource-protocol-1","lease_id":second["lease"]["lease_id"]});
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/start",
+        Some(WORKER_TOKEN),
+        Some(start.clone()),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let late = json!({"request_id":"resource-protocol-1","lease_id":second["lease"]["lease_id"],"reason":"temporary"});
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/decline",
+        Some(WORKER_TOKEN),
+        Some(late),
+    )
+    .await;
+    assert_eq!(code, Code::CONFLICT, "started leases cannot be declined");
+}
+
+#[tokio::test]
+async fn declined_probe_and_canary_never_change_health_or_trust() {
+    let td = tempfile::tempdir().unwrap();
+    let pat = "pmt_trusted_synthetic_resource_0123456789abcdef";
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    host_state
+        .lock()
+        .unwrap()
+        .tokens
+        .insert(pat.into(), ("bob".into(), vec!["trusted_verifier".into()]));
+    let host_url = spawn_mock_host(host_state).await;
+    let cfg = unified_test_app(td.path(), host_url, 1, false);
+    let internal = build_internal_router(cfg.clone());
+    let worker = build_worker_router(cfg.clone());
+    let report = |config_id: &str| json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":config_id,"mathlib":true});
+    let (code, _, ack) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/capacity",
+        Some(pat),
+        &[],
+        Some(report("synthetic-aa")),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(ack["resource_decline"], true);
+
+    let mut unsupported = report("synthetic-small");
+    unsupported["mathlib"] = json!(false);
+    assert_eq!(
+        send_req(
+            &worker,
+            Method::POST,
+            "/v1/capacity",
+            Some(pat),
+            &[],
+            Some(unsupported)
+        )
+        .await
+        .0,
+        Code::OK
+    );
+    assert_eq!(
+        send_req(
+            &worker,
+            Method::POST,
+            "/v1/resource-claim",
+            Some(pat),
+            &[],
+            None
+        )
+        .await
+        .0,
+        Code::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        send_req(
+            &worker,
+            Method::POST,
+            "/v1/capacity",
+            Some(pat),
+            &[],
+            Some(report("synthetic-aa"))
+        )
+        .await
+        .0,
+        Code::OK
+    );
+    let (code, _, probe) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(pat),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(probe["request"]["request_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("probe-"));
+    let decline = json!({"request_id":probe["request"]["request_id"],"lease_id":probe["lease"]["lease_id"],"reason":"permanent"});
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/decline",
+        Some(pat),
+        &[],
+        Some(decline.clone()),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/decline",
+        Some(pat),
+        &[],
+        Some(decline),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, blocked) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(pat),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(
+        blocked.is_null(),
+        "a permanent probe decline cannot be bypassed with a real job"
+    );
+
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/capacity",
+        Some(pat),
+        &[],
+        Some(report("synthetic-bb")),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, probe2) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(pat),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(probe2["request"]["request_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("probe-"));
+    let start_probe = json!({"request_id":probe2["request"]["request_id"],"lease_id":probe2["lease"]["lease_id"]});
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/start",
+        Some(pat),
+        &[],
+        Some(start_probe),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(pat),
+        &[],
+        Some(make_receipt(&probe2, "passed", None)),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/capacity",
+        Some(pat),
+        &[],
+        Some(report("synthetic-bb")),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, canary) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(pat),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(!canary["request"]["request_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("probe-"));
+    let canary_decline = json!({"request_id":canary["request"]["request_id"],"lease_id":canary["lease"]["lease_id"],"reason":"temporary"});
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/decline",
+        Some(pat),
+        &[],
+        Some(canary_decline.clone()),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/decline",
+        Some(pat),
+        &[],
+        Some(canary_decline),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, blocked_canary) =
+        send_req(&worker, Method::POST, "/v1/claim", Some(pat), &[], None).await;
+    assert_eq!(code, Code::OK);
+    assert!(
+        blocked_canary.is_null(),
+        "legacy claim cannot bypass synthetic backoff"
+    );
+
+    {
+        let reg = cfg.registry.lock().unwrap();
+        let state = &reg
+            .workers
+            .values()
+            .find(|w| w.member_id.as_deref() == Some("bob"))
+            .unwrap();
+        assert_eq!(state.environment_faults, 0);
+        assert_eq!(state.canary_passed, 0);
+        assert_eq!(state.canary_failed, 0);
+        assert!(!state.canary_verified);
+        assert_eq!(
+            state.next_canary_idx, 0,
+            "declined canary index must be retried"
+        );
+    }
+
+    // Expired capacity is reported as zero available slots in Host stats.
+    if let Some(state) = cfg
+        .registry
+        .lock()
+        .unwrap()
+        .workers
+        .values_mut()
+        .find(|w| w.member_id.as_deref() == Some("bob"))
+    {
+        state.capacity_expires_at = 0;
+    }
+    let (code, _, stats) =
+        send_json(&internal, Method::GET, "/v1/stats", Some(HOST_TOKEN), None).await;
+    assert_eq!(code, Code::OK);
+    let row = stats["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["member_id"] == "bob")
+        .unwrap();
+    assert_eq!(row["available_slots"], 0);
+    assert_eq!(row["capacity_reason"], "capacity_expired");
 }
 
 #[test]
@@ -1486,4 +1869,910 @@ async fn http_resource_limit_preserves_pat_worker_readiness_while_env_fault_cool
     assert_eq!(w2["trusted_dispatch"], false);
     assert_eq!(w2["environment_faults"], 1);
     assert!(!w2["cooldown_until"].is_null());
+}
+
+#[tokio::test]
+async fn another_capacity_report_cannot_double_dispatch_or_restart_a_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(dir.path(), KEY_V1, Some("k1")));
+    for id in ["only-slot-a", "only-slot-b"] {
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/enqueue",
+            Some(HOST_TOKEN),
+            Some(sample_job(id, 'a')),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
+    let report = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"config-1","mathlib":true});
+    let post = |op, body| send_json(&router, Method::POST, op, Some(WORKER_TOKEN), body);
+    assert_eq!(post("/v1/capacity", Some(report.clone())).await.0, Code::OK);
+    let first = post("/v1/resource-claim", None).await.2;
+    assert_eq!(first["request"]["request_id"], "only-slot-a");
+    assert_eq!(post("/v1/capacity", Some(report)).await.0, Code::OK);
+    let (code, _, blocked) = post("/v1/resource-claim", None).await;
+    assert_eq!(code, Code::OK);
+    assert!(blocked.is_null());
+    let binding = json!({"request_id":"only-slot-a","lease_id":first["lease"]["lease_id"]});
+    assert_eq!(post("/v1/start", Some(binding.clone())).await.0, Code::OK);
+    assert_eq!(post("/v1/start", Some(binding)).await.0, Code::CONFLICT);
+}
+
+#[tokio::test]
+async fn resource_claim_long_poll_wakes_on_capacity_zero_with_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(dir.path(), KEY_V1, Some("k1")));
+    let ready = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"config-1","mathlib":true});
+    let draining = json!({"protocol":1,"available_slots":0,"reason":"draining","config_id":"config-1","mathlib":true});
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(ready),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let claim_router = router.clone();
+    let started = std::time::Instant::now();
+    let claim_task = tokio::spawn(async move {
+        send_req(
+            &claim_router,
+            Method::POST,
+            "/v1/resource-claim",
+            Some(WORKER_TOKEN),
+            &[("x-pm-wait-secs", "20")],
+            None,
+        )
+        .await
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(draining),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, body) = tokio::time::timeout(std::time::Duration::from_secs(2), claim_task)
+        .await
+        .expect("long-poll should wake immediately on capacity(0)")
+        .unwrap();
+    assert_eq!(code, Code::OK);
+    assert!(
+        body.is_null(),
+        "expected 200 null for fenced long-poll, got {body}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn resource_claim_long_poll_wakes_on_capacity_generation_change_with_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(dir.path(), KEY_V1, Some("k1")));
+    let ready1 = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"config-1","mathlib":true});
+    let ready2 = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"config-2","mathlib":true});
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(ready1),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let claim_router = router.clone();
+    let claim_task = tokio::spawn(async move {
+        send_req(
+            &claim_router,
+            Method::POST,
+            "/v1/resource-claim",
+            Some(WORKER_TOKEN),
+            &[("x-pm-wait-secs", "20")],
+            None,
+        )
+        .await
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(ready2),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, body) = tokio::time::timeout(std::time::Duration::from_secs(2), claim_task)
+        .await
+        .expect("long-poll should wake immediately on newer capacity generation")
+        .unwrap();
+    assert_eq!(code, Code::OK);
+    assert!(
+        body.is_null(),
+        "expected 200 null for fenced long-poll, got {body}"
+    );
+}
+
+#[tokio::test]
+async fn capacity_wakeup_is_isolated_per_worker() {
+    let td = tempfile::tempdir().unwrap();
+    let pat_alice = "pmt_alice_wakeup_0123456789abcdef01";
+    let pat_bob = "pmt_bob___wakeup_0123456789abcdef01";
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    {
+        let mut st = host_state.lock().unwrap();
+        st.tokens.insert(
+            pat_alice.into(),
+            ("alice".into(), vec!["draft_verifier".into()]),
+        );
+        st.tokens.insert(
+            pat_bob.into(),
+            ("bob".into(), vec!["draft_verifier".into()]),
+        );
+    }
+    let host_url = spawn_mock_host(host_state).await;
+    let cfg = unified_test_app(td.path(), host_url, 0, false);
+    let worker = build_worker_router(cfg.clone());
+
+    let ready = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"config-1","mathlib":true});
+    let draining = json!({"protocol":1,"available_slots":0,"reason":"draining","config_id":"config-1","mathlib":true});
+    for pat in [pat_alice, pat_bob] {
+        let (code, _, _) = send_json(
+            &worker,
+            Method::POST,
+            "/v1/capacity",
+            Some(pat),
+            Some(ready.clone()),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
+    let bob_notify = {
+        let mut reg = cfg.registry.lock().unwrap();
+        assert_eq!(reg.workers.len(), 2);
+        for w in reg.workers.values_mut() {
+            w.ready = true;
+            w.canary_verified = true;
+        }
+        let bob = reg
+            .workers
+            .values()
+            .find(|w| w.member_id.as_deref() == Some("bob"))
+            .unwrap();
+        Arc::clone(&bob.capacity_notify)
+    };
+    let claim = |pat: &'static str| {
+        let router = worker.clone();
+        tokio::spawn(async move {
+            send_req(
+                &router,
+                Method::POST,
+                "/v1/resource-claim",
+                Some(pat),
+                &[("x-pm-wait-secs", "20")],
+                None,
+            )
+            .await
+        })
+    };
+    let alice_task = claim(pat_alice);
+    let bob_task = claim(pat_bob);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !cfg
+            .registry
+            .lock()
+            .unwrap()
+            .workers
+            .values()
+            .all(|w| w.capacity_claimed)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both workers must enter the long poll before draining A");
+    assert!(!alice_task.is_finished() && !bob_task.is_finished());
+
+    // A spurious wake can be hidden by B rechecking its generation and waiting again.
+    let bob_wake = bob_notify.notified();
+    tokio::pin!(bob_wake);
+    bob_wake.as_mut().enable();
+    let (code, _, _) = send_json(
+        &worker,
+        Method::POST,
+        "/v1/capacity",
+        Some(pat_alice),
+        Some(draining.clone()),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, body) = tokio::time::timeout(std::time::Duration::from_secs(2), alice_task)
+        .await
+        .expect("worker A long-poll must wake on its own capacity(0)")
+        .unwrap();
+    assert_eq!(code, Code::OK);
+    assert!(body.is_null(), "expected 200 null for worker A, got {body}");
+
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(250), bob_wake)
+            .await
+            .is_err(),
+        "draining A notified B"
+    );
+    assert!(
+        !bob_task.is_finished(),
+        "worker B long-poll must NOT be woken by worker A's POST /v1/capacity"
+    );
+
+    let (code, _, _) = send_json(
+        &worker,
+        Method::POST,
+        "/v1/capacity",
+        Some(pat_bob),
+        Some(draining),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, body) = tokio::time::timeout(std::time::Duration::from_secs(2), bob_task)
+        .await
+        .expect("worker B long-poll must wake on its own capacity(0)")
+        .unwrap();
+    assert_eq!(code, Code::OK);
+    assert!(body.is_null(), "expected 200 null for worker B, got {body}");
+}
+
+fn module_headers<'a>(worker: &'a str, modules: &'a str) -> Vec<(&'a str, &'a str)> {
+    vec![
+        ("x-pm-capability", "lean4:l1"),
+        ("x-pm-environment", "lean436"),
+        ("x-pm-worker-id", worker),
+        ("x-pm-lean-modules", modules),
+    ]
+}
+
+fn pat_worker_id(token: &str) -> String {
+    format!(
+        "draft-{}",
+        &hex::encode(Sha256::digest(token.as_bytes()))[..12]
+    )
+}
+
+async fn claim_as(router: &Router, token: &str, headers: &[(&str, &str)], expected: Code) -> Value {
+    let report = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"test-config-1","mathlib":true});
+    let (code, _, _) = send_json(
+        router,
+        Method::POST,
+        "/v1/capacity",
+        Some(token),
+        Some(report),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, body) = send_req(
+        router,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(token),
+        headers,
+        None,
+    )
+    .await;
+    assert_eq!(code, expected, "{body}");
+    if code == Code::OK && !body.is_null() {
+        let binding = json!({"request_id":body["request"]["request_id"],"lease_id":body["lease"]["lease_id"]});
+        let (code, _, _) = send_json(
+            router,
+            Method::POST,
+            "/v1/start",
+            Some(token),
+            Some(binding),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
+    body
+}
+
+#[tokio::test]
+async fn declared_modules_filter_before_lease_and_survive_restart() {
+    fn app_for(dir: &Path, id: &str) -> App {
+        let mut cfg = static_test_app(dir, KEY_V1, None);
+        Arc::get_mut(&mut cfg).unwrap().auth = Authenticator::new(
+            Sha256::digest(HOST_TOKEN).into(),
+            Some(StaticWorkerAuth {
+                token_sha256: Sha256::digest(WORKER_TOKEN).into(),
+                worker_id: id.into(),
+            }),
+            None,
+        );
+        cfg
+    }
+    let td = tempfile::tempdir().unwrap();
+    let b = build_router(app_for(td.path(), "worker-b"));
+    let mut payload = sample_lean_payload(
+        "module-job",
+        "lean4:l1",
+        "import Mathlib\ntheorem goal : True := by trivial\n",
+        false,
+        Some("alice"),
+    );
+    payload["required_modules"] = json!(["Mathlib"]);
+    let (code, _, _) = send_json(
+        &b,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    for headers in [
+        vec![],
+        module_headers("worker-b", "Mathlib.Algebra"),
+        module_headers("worker-b", "mathlib"),
+    ] {
+        assert!(claim_as(&b, WORKER_TOKEN, &headers, Code::OK)
+            .await
+            .is_null());
+    }
+    claim_as(
+        &b,
+        WORKER_TOKEN,
+        &[("x-pm-lean-modules", "Mathlib")],
+        Code::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    claim_as(
+        &b,
+        WORKER_TOKEN,
+        &[
+            ("x-pm-capability", "lean4:l1"),
+            ("x-pm-environment", "other"),
+            ("x-pm-worker-id", "worker-b"),
+            ("x-pm-lean-modules", "Mathlib"),
+        ],
+        Code::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    claim_as(
+        &b,
+        WORKER_TOKEN,
+        &module_headers("worker-b", "../Mathlib"),
+        Code::BAD_REQUEST,
+    )
+    .await;
+    let first = claim_as(
+        &b,
+        WORKER_TOKEN,
+        &module_headers("worker-b", "Mathlib"),
+        Code::OK,
+    )
+    .await;
+    assert_eq!(first["lease"]["attempt"], 1);
+    let (code, _, _) = send_json(
+        &b,
+        Method::POST,
+        "/v1/complete",
+        Some(WORKER_TOKEN),
+        Some(make_receipt(&first, "infra_fault", Some("environment"))),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    drop(b);
+    let b = build_router(app_for(td.path(), "worker-b"));
+    for modules in ["Mathlib", "Init"] {
+        assert!(claim_as(
+            &b,
+            WORKER_TOKEN,
+            &module_headers("worker-b", modules),
+            Code::OK
+        )
+        .await
+        .is_null());
+    }
+    let a = build_router(app_for(td.path(), "worker-a"));
+    let second = claim_as(
+        &a,
+        WORKER_TOKEN,
+        &module_headers("worker-a", "Mathlib"),
+        Code::OK,
+    )
+    .await;
+    assert_eq!(second["lease"]["attempt"], 2);
+    let (code, _, _) = send_json(
+        &a,
+        Method::POST,
+        "/v1/complete",
+        Some(WORKER_TOKEN),
+        Some(make_receipt(&second, "infra_fault", Some("environment"))),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, status) = send_json(
+        &a,
+        Method::POST,
+        "/v1/status",
+        Some(HOST_TOKEN),
+        Some(json!({"request_id": "module-job"})),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(status["attempts"], 2);
+    assert_eq!(
+        status["scheduling"]["reason"],
+        "waiting_for_eligible_worker"
+    );
+    assert_eq!(
+        status["scheduling"]["environment_fault_workers"],
+        json!(["worker-a", "worker-b"])
+    );
+    let c = build_router(app_for(td.path(), "worker-c"));
+    let third = claim_as(
+        &c,
+        WORKER_TOKEN,
+        &module_headers("worker-c", "Mathlib"),
+        Code::OK,
+    )
+    .await;
+    assert_eq!(third["lease"]["attempt"], 3);
+    let (code, _, completed) = send_json(
+        &c,
+        Method::POST,
+        "/v1/complete",
+        Some(WORKER_TOKEN),
+        Some(make_receipt(&third, "infra_fault", Some("environment"))),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(completed["status"], "completed");
+}
+
+#[tokio::test]
+async fn required_modules_validate_and_cannot_upgrade_a_legacy_replay() {
+    let td = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(td.path(), KEY_V1, None));
+    let mut payload = sample_lean_payload(
+        "module-validation",
+        "lean4:l1",
+        "import Mathlib\ntheorem goal : True := by trivial\n",
+        false,
+        None,
+    );
+    for modules in [
+        json!(["Other"]),
+        json!(["../Mathlib"]),
+        json!(["Mathlib", "bad-name"]),
+    ] {
+        payload["required_modules"] = modules;
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/enqueue-lean",
+            Some(HOST_TOKEN),
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(code, Code::BAD_REQUEST);
+    }
+    payload.as_object_mut().unwrap().remove("required_modules");
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(
+        claim_as(&router, WORKER_TOKEN, &[], Code::OK).await["lease"]["attempt"],
+        1
+    );
+    payload["required_modules"] = json!(["Mathlib"]);
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(code, Code::CONFLICT);
+}
+
+#[tokio::test]
+async fn declared_modules_preserve_anti_self_and_legacy_plan_is_unaware() {
+    let td = tempfile::tempdir().unwrap();
+    let state = Arc::new(Mutex::new(MockHostState::default()));
+    let alice = "pmt_alice_module_test_0123456789abcdef";
+    let bob = "pmt_bob_module_test_0123456789abcdef";
+    {
+        let mut st = state.lock().unwrap();
+        st.tokens.insert(
+            alice.into(),
+            ("alice".into(), vec!["trusted_verifier".into()]),
+        );
+        st.tokens
+            .insert(bob.into(), ("bob".into(), vec!["trusted_verifier".into()]));
+    }
+    let cfg = unified_test_app(td.path(), spawn_mock_host(state).await, 0, false);
+    let internal = build_internal_router(cfg.clone());
+    let worker = build_worker_router(cfg);
+    for token in [alice, bob] {
+        let probe = claim_as(&worker, token, &[], Code::OK).await;
+        assert!(probe["request"]["request_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("probe-"));
+        let (code, _, _) = send_json(
+            &worker,
+            Method::POST,
+            "/v1/complete",
+            Some(token),
+            Some(make_receipt(&probe, "passed", None)),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
+    let mut payload = sample_lean_payload(
+        "self-module-job",
+        "lean4:l1",
+        "import Mathlib\ntheorem goal : True := by trivial\n",
+        false,
+        Some("alice"),
+    );
+    payload["required_modules"] = json!(["Mathlib"]);
+    let (code, _, _) = send_json(
+        &internal,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let alice_id = pat_worker_id(alice);
+    let bob_id = pat_worker_id(bob);
+    assert!(claim_as(
+        &worker,
+        alice,
+        &module_headers(&alice_id, "Mathlib"),
+        Code::OK
+    )
+    .await
+    .is_null());
+    assert!(claim_as(&worker, bob, &[], Code::OK).await.is_null());
+    let headers = module_headers(&bob_id, "Mathlib");
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/draft/plan",
+        Some(bob),
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::NO_CONTENT);
+    assert_eq!(
+        claim_as(&worker, bob, &headers, Code::OK).await["request"]["request_id"],
+        "self-module-job"
+    );
+}
+
+#[tokio::test]
+async fn resource_and_module_filters_apply_together_before_lease() {
+    let td = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(td.path(), KEY_V1, None));
+    for (id, module) in [
+        ("needs-mathlib", "Mathlib"),
+        ("needs-submodule", "Init.Data"),
+        ("eligible-init", "Init"),
+    ] {
+        let mut payload = sample_lean_payload(
+            id,
+            "lean4:l1",
+            &format!("import {module}\ntheorem goal : True := by trivial\n"),
+            false,
+            None,
+        );
+        payload["allowed_imports"] = json!([module]);
+        payload["required_modules"] = json!([module]);
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/enqueue-lean",
+            Some(HOST_TOKEN),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
+    let headers = module_headers("worker-1", "Mathlib,Init");
+    // A forged header on the legacy endpoint cannot lease a declared job.
+    let (code, _, legacy) = send_req(
+        &router,
+        Method::POST,
+        "/v1/claim",
+        Some(WORKER_TOKEN),
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(legacy.is_null());
+    let report = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"no-mathlib-1","mathlib":false});
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(report),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, claim) = send_req(
+        &router,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(WORKER_TOKEN),
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(claim["request"]["request_id"], "eligible-init");
+    for id in ["needs-mathlib", "needs-submodule"] {
+        let (code, _, status) = send_json(
+            &router,
+            Method::POST,
+            "/v1/status",
+            Some(HOST_TOKEN),
+            Some(json!({"request_id":id})),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(status["attempts"], 0);
+    }
+}
+
+#[tokio::test]
+async fn legacy_local_job_without_sidecar_can_use_non_mathlib_capacity() {
+    let td = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(td.path(), KEY_V1, None));
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue",
+        Some(HOST_TOKEN),
+        Some(sample_job("local-no-sidecar", 'a')),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let report = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"no-mathlib-1","mathlib":false});
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(report),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, claim) = send_json(
+        &router,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(WORKER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(claim["request"]["request_id"], "local-no-sidecar");
+}
+
+#[tokio::test]
+async fn pat_claim_updates_canonical_display_name_with_validation() {
+    let td = tempfile::tempdir().unwrap();
+    let host = Arc::new(Mutex::new(MockHostState::default()));
+    host.lock().unwrap().tokens.insert(
+        "pmt_participant-token".into(),
+        ("member-1".into(), vec!["draft_verifier".into()]),
+    );
+    host.lock().unwrap().tokens.insert(
+        "pmt_second-token".into(),
+        ("member-2".into(), vec!["draft_verifier".into()]),
+    );
+    let host_url = spawn_mock_host(host).await;
+    let cfg = unified_test_app(td.path(), host_url, 0, false);
+    let router = build_worker_router(cfg.clone());
+    let token = "pmt_participant-token";
+
+    async fn update(router: &axum::Router, token: &str, value: &str) -> Code {
+        send_req(
+            router,
+            Method::POST,
+            "/v1/claim",
+            Some(token),
+            &[("x-pm-display-name-hex", value)],
+            None,
+        )
+        .await
+        .0
+    }
+    let named = hex::encode("\u{0001}  Same Name\n");
+    assert_eq!(update(&router, "invalid", &named).await, Code::UNAUTHORIZED);
+    assert!(cfg.registry.lock().unwrap().workers.is_empty());
+    assert_eq!(update(&router, token, &named).await, Code::OK);
+    let worker_id = {
+        let reg = cfg.registry.lock().unwrap();
+        let (id, state) = reg.workers.iter().next().unwrap();
+        assert_eq!(state.display_name.as_deref(), Some("Same Name"));
+        id.clone()
+    };
+
+    // An omitted header preserves the name.
+    let (code, _, _) = send_json(&router, Method::POST, "/v1/claim", Some(token), None).await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(
+        cfg.registry.lock().unwrap().workers[&worker_id]
+            .display_name
+            .as_deref(),
+        Some("Same Name")
+    );
+
+    {
+        let mut registry = cfg.registry.lock().unwrap();
+        let worker = registry.workers.get_mut(&worker_id).unwrap();
+        worker.jobs_completed = 3;
+        worker.jobs_failed = 1;
+        worker.verification_checks = 4;
+    }
+    let renamed = hex::encode("New Name");
+    assert_eq!(update(&router, token, &renamed).await, Code::OK);
+    let internal = build_internal_router(cfg.clone());
+    let (code, _, stats) =
+        send_json(&internal, Method::GET, "/v1/stats", Some(HOST_TOKEN), None).await;
+    assert_eq!(code, Code::OK);
+    let listed = stats["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker_id"] == worker_id)
+        .unwrap();
+    assert_eq!(listed["display_name"], "New Name");
+    assert_eq!(listed["jobs_completed"], 3);
+    assert_eq!(listed["jobs_failed"], 1);
+    assert_eq!(listed["verification_checks"], 4);
+
+    assert_eq!(
+        update(&router, "pmt_second-token", &renamed).await,
+        Code::OK
+    );
+    {
+        let reg = cfg.registry.lock().unwrap();
+        assert_eq!(reg.workers.len(), 2);
+        assert_eq!(
+            reg.workers[&worker_id].display_name.as_deref(),
+            Some("New Name")
+        );
+        assert!(reg.workers.iter().any(
+            |(id, state)| id != &worker_id && state.display_name.as_deref() == Some("New Name")
+        ));
+    }
+
+    for invalid in [
+        "-x".to_owned(),
+        hex::encode("界".repeat(65)),
+        hex::encode([0xff]),
+        "00".repeat(257),
+    ] {
+        assert_eq!(update(&router, token, &invalid).await, Code::BAD_REQUEST);
+    }
+    assert_eq!(
+        cfg.registry.lock().unwrap().workers[&worker_id]
+            .display_name
+            .as_deref(),
+        Some("New Name")
+    );
+
+    assert_eq!(update(&router, token, "-").await, Code::OK);
+    {
+        let reg = cfg.registry.lock().unwrap();
+        assert_eq!(reg.workers[&worker_id].display_name, None);
+        assert!(reg
+            .workers
+            .values()
+            .any(|w| w.display_name.as_deref() == Some("New Name")));
+    }
+    let controls = hex::encode("\u{0000}\u{0007}  \n");
+    assert_eq!(
+        update(&router, "pmt_second-token", &controls).await,
+        Code::OK
+    );
+    assert!(cfg
+        .registry
+        .lock()
+        .unwrap()
+        .workers
+        .values()
+        .all(|w| w.display_name.is_none()));
+
+    let static_router = build_worker_router(static_test_app(td.path(), KEY_V1, None));
+    assert_eq!(
+        update(&static_router, WORKER_TOKEN, &named).await,
+        Code::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn resource_claim_updates_display_name_even_when_dispatch_is_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = "pmt_participant-token";
+    let host = Arc::new(Mutex::new(MockHostState::default()));
+    host.lock().unwrap().tokens.insert(
+        token.into(),
+        ("member-1".into(), vec!["draft_verifier".into()]),
+    );
+    let cfg = unified_test_app(dir.path(), spawn_mock_host(host).await, 0, false);
+    let router = build_worker_router(cfg.clone());
+    let report = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"config-1","mathlib":true});
+    for (wire, expected) in [("416461", Some("Ada")), ("-", None)] {
+        assert_eq!(
+            send_json(
+                &router,
+                Method::POST,
+                "/v1/capacity",
+                Some(token),
+                Some(report.clone())
+            )
+            .await
+            .0,
+            Code::OK
+        );
+        let gate = cfg
+            .registry
+            .lock()
+            .unwrap()
+            .workers
+            .values()
+            .next()
+            .unwrap()
+            .dispatch
+            .clone();
+        let _busy = gate.try_lock_owned().unwrap();
+        let (code, _, _) = send_req(
+            &router,
+            Method::POST,
+            "/v1/resource-claim",
+            Some(token),
+            &[("x-pm-display-name-hex", wire)],
+            None,
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(
+            cfg.registry
+                .lock()
+                .unwrap()
+                .workers
+                .values()
+                .next()
+                .unwrap()
+                .display_name
+                .as_deref(),
+            expected
+        );
+    }
 }

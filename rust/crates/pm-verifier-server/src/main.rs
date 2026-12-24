@@ -381,25 +381,25 @@ fn load_config() -> Result<LoadedServer, StartupError> {
     let queue = QueueStore::in_state_dir(&dir);
     let payloads = PayloadStore::new(&dir);
 
-    // Reload submitter_member_id metadata for any queued jobs so anti-self-verify
-    // survives restarts.
+    // Recover submitter metadata. Required modules are bound to the durable
+    // queue record and must agree with the corresponding sidecar.
     let mut registry = WorkerRegistry::default();
-    if let Ok(entries) = queue.read(|q| {
-        let mut out = Vec::new();
-        for job in q.jobs.values() {
-            if matches!(job.state, JobState::Queued | JobState::Leased) {
-                if let Ok(Some(p)) = payloads.load(&job.request) {
-                    if let Some(sub) = p.submitter_member_id {
+    let entries = queue
+        .read(|q| {
+            let mut out = Vec::new();
+            for job in q.jobs.values() {
+                if matches!(job.state, JobState::Queued | JobState::Leased) {
+                    let payload = payloads.load_for_job(job)?;
+                    if let Some(sub) = payload.and_then(|p| p.submitter_member_id) {
                         out.push((job.request.request_id.clone(), sub));
                     }
                 }
             }
-        }
-        Ok(out)
-    }) {
-        for (rid, sub) in entries {
-            registry.record_submitter(&rid, Some(&sub));
-        }
+            Ok(out)
+        })
+        .map_err(|_| StartupError::InvalidConfig("failed to restore queue metadata"))?;
+    for (rid, sub) in entries {
+        registry.record_submitter(&rid, Some(&sub));
     }
 
     let auth = Authenticator::new(Sha256::digest(host_token).into(), static_worker, pat_host);

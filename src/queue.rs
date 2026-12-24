@@ -164,17 +164,69 @@ pub struct AttemptRecord {
     pub recorded_at: u64,
 }
 
+fn valid_requirements(request: &Request, modules: &BTreeSet<String>) -> bool {
+    modules.is_empty()
+        || (request.capability == "lean4:l1" && crate::lean::valid_required_modules(modules))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResourceLease {
+    config_id: String,
+    started: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Decline {
+    lease_id: String,
+    retry_at: u64,
+    excluded_config: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobRecord {
     pub enqueue_seq: u64,
     pub request: Request,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub required_modules: BTreeSet<String>,
     pub state: JobState,
     pub attempts: u32,
     #[serde(default)]
     pub active_lease: Option<ExecutionLease>,
     #[serde(default)]
     pub attempt_history: Vec<AttemptRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resource: Option<ResourceLease>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    declines: BTreeMap<String, Decline>,
+}
+
+impl JobRecord {
+    /// An unversioned retry cannot establish that an incompatible configuration changed.
+    pub fn resource_eligible(&self, worker: &str, config: Option<&str>, now: u64) -> bool {
+        self.declines.get(worker).is_none_or(|d| {
+            now >= d.retry_at
+                && d.excluded_config
+                    .as_deref()
+                    .is_none_or(|old| config.is_some_and(|current| old != current))
+        })
+    }
+
+    fn active_resource(
+        &mut self,
+        lease_id: &str,
+        worker: &str,
+        now: u64,
+    ) -> Result<&mut ResourceLease, QueueError> {
+        let stale = || QueueError::StaleLease(lease_id.into());
+        let lease = self.active_lease.as_ref().ok_or_else(stale)?;
+        if lease.lease_id != lease_id || lease.worker_id != worker || lease.expires_at <= now {
+            return Err(stale());
+        }
+        self.resource.as_mut().ok_or_else(stale)
+    }
 }
 
 /// On-disk state of the verification queue. Contains zero trust configuration
@@ -231,6 +283,8 @@ pub enum CompleteResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JobStatusView {
     pub request: Request,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub required_modules: BTreeSet<String>,
     pub state: JobState,
     pub attempts: u32,
     pub max_attempts: u32,
@@ -299,6 +353,11 @@ impl QueueState {
             job.request
                 .validate()
                 .map_err(|e| QueueError::CorruptState(format!("job '{key}': {e}")))?;
+            if !valid_requirements(&job.request, &job.required_modules) {
+                return Err(QueueError::CorruptState(format!(
+                    "job '{key}' invalid required_modules"
+                )));
+            }
             if key != &job.request.request_id {
                 return Err(QueueError::CorruptState(format!(
                     "job key '{key}' does not match request_id '{}'",
@@ -326,6 +385,31 @@ impl QueueState {
             if job.state == JobState::Completed && !self.receipts.contains_key(key) {
                 return Err(QueueError::CorruptState(format!(
                     "completed job '{key}' is missing its receipt"
+                )));
+            }
+            if job.declines.iter().any(|(worker, d)| {
+                !is_valid_identifier(worker)
+                    || parse_lease_id_seq(&d.lease_id)
+                        .is_none_or(|seq| seq == 0 || seq >= self.next_lease_seq)
+                    || job
+                        .active_lease
+                        .as_ref()
+                        .is_some_and(|lease| lease.lease_id == d.lease_id)
+                    || d.excluded_config
+                        .as_deref()
+                        .is_some_and(|id| !is_valid_identifier(id))
+            }) || job
+                .resource
+                .as_ref()
+                .is_some_and(|r| !is_valid_identifier(&r.config_id))
+            {
+                return Err(QueueError::CorruptState(format!(
+                    "job '{key}' has invalid resource binding"
+                )));
+            }
+            if job.resource.is_some() && job.active_lease.is_none() {
+                return Err(QueueError::CorruptState(format!(
+                    "job '{key}' has orphan resource state"
                 )));
             }
             match (job.state, &job.active_lease) {
@@ -442,9 +526,20 @@ impl QueueState {
     }
 
     pub fn enqueue(&mut self, request: Request) -> Result<EnqueueResult, QueueError> {
+        self.enqueue_with_required_modules(request, BTreeSet::new())
+    }
+
+    pub fn enqueue_with_required_modules(
+        &mut self,
+        request: Request,
+        required_modules: BTreeSet<String>,
+    ) -> Result<EnqueueResult, QueueError> {
         request.validate()?;
+        if !valid_requirements(&request, &required_modules) {
+            return Err(QueueError::Protocol("invalid required_modules".into()));
+        }
         if let Some(existing) = self.jobs.get(&request.request_id) {
-            if existing.request == request {
+            if existing.request == request && existing.required_modules == required_modules {
                 return Ok(EnqueueResult::Replayed {
                     request_id: existing.request.request_id.clone(),
                     enqueue_seq: existing.enqueue_seq,
@@ -466,10 +561,13 @@ impl QueueState {
             JobRecord {
                 enqueue_seq: seq,
                 request,
+                required_modules,
                 state: JobState::Queued,
                 attempts: 0,
                 active_lease: None,
                 attempt_history: Vec::new(),
+                resource: None,
+                declines: BTreeMap::new(),
             },
         );
         Ok(EnqueueResult::Enqueued {
@@ -496,6 +594,7 @@ impl QueueState {
             if !expired {
                 continue;
             }
+            job.resource = None;
             if let Some(lease) = job.active_lease.take() {
                 job.attempt_history.push(AttemptRecord {
                     attempt: lease.attempt,
@@ -556,7 +655,7 @@ impl QueueState {
     /// expired lease to reap or a queued job matching `capabilities`. Used by
     /// transports to skip a durable rewrite on an empty claim.
     pub fn claim_has_work(&self, capabilities: &[String], now: u64) -> bool {
-        self.claim_has_work_filtered(capabilities, now, |_| true)
+        self.claim_has_work_filtered(capabilities, now, |job| job.required_modules.is_empty())
     }
 
     /// Claim the oldest queued job matching `capabilities` and `allow`.
@@ -645,7 +744,101 @@ impl QueueState {
         now: u64,
         lease_ttl: u64,
     ) -> Result<Option<ExecutionLease>, QueueError> {
-        self.claim_filtered(worker_id, capabilities, now, lease_ttl, |_| true)
+        self.claim_filtered(worker_id, capabilities, now, lease_ttl, |job| {
+            job.required_modules.is_empty() && job.resource_eligible(worker_id, None, now)
+        })
+    }
+
+    /// Called inside the same store transaction as claim_filtered.
+    pub fn enable_resources(
+        &mut self,
+        lease: &ExecutionLease,
+        config_id: &str,
+    ) -> Result<(), QueueError> {
+        let job = self
+            .jobs
+            .get_mut(&lease.request_id)
+            .ok_or_else(|| QueueError::UnknownJob(lease.request_id.clone()))?;
+        if job.active_lease.as_ref() != Some(lease)
+            || job.resource.is_some()
+            || config_id.is_empty()
+        {
+            return Err(QueueError::StaleLease(lease.lease_id.clone()));
+        }
+        job.resource = Some(ResourceLease {
+            config_id: config_id.into(),
+            started: false,
+        });
+        Ok(())
+    }
+
+    pub fn start_execution(
+        &mut self,
+        request: &str,
+        lease: &str,
+        worker: &str,
+        now: u64,
+    ) -> Result<(), QueueError> {
+        self.check_clock(now)?;
+        let job = self
+            .jobs
+            .get_mut(request)
+            .ok_or_else(|| QueueError::StaleLease(lease.into()))?;
+        let resource = job.active_resource(lease, worker, now)?;
+        if resource.started {
+            return Err(QueueError::StaleLease(lease.into()));
+        }
+        resource.started = true;
+        self.last_clock = now;
+        Ok(())
+    }
+
+    /// Return a pre-execution lease without spending an attempt or rolling back
+    /// lease/epoch watermarks. A replay never touches the current lease.
+    pub fn decline_resources(
+        &mut self,
+        request: &str,
+        lease: &str,
+        worker: &str,
+        now: u64,
+        permanent: bool,
+    ) -> Result<(), QueueError> {
+        self.check_clock(now)?;
+        let job = self
+            .jobs
+            .get_mut(request)
+            .ok_or_else(|| QueueError::StaleLease(lease.into()))?;
+        if job
+            .declines
+            .get(worker)
+            .is_some_and(|d| d.lease_id == lease)
+        {
+            return Ok(());
+        }
+        let resource = job.active_resource(lease, worker, now)?;
+        if resource.started {
+            return Err(QueueError::StaleLease(lease.into()));
+        }
+        let excluded_config = permanent.then(|| resource.config_id.clone());
+        let retry_at = if permanent {
+            now
+        } else {
+            now.saturating_add(30)
+        };
+        job.declines.insert(
+            worker.into(),
+            Decline {
+                lease_id: lease.into(),
+                retry_at,
+                excluded_config,
+            },
+        );
+        job.resource = None;
+        job.active_lease = None;
+        job.attempts -= 1;
+        job.state = JobState::Queued;
+        self.last_clock = now;
+        Ok(())
     }
 
     /// Renew an active lease for the exact `(request_id, lease_id, worker_id)`.
@@ -778,6 +971,9 @@ impl QueueState {
             )));
         }
 
+        if job.resource.as_ref().is_some_and(|r| !r.started) {
+            return Err(QueueError::StaleLease(receipt.lease_id.clone()));
+        }
         let will_requeue =
             receipt.outcome == Outcome::InfraFault && job.attempts < self.max_attempts;
         if !will_requeue && self.receipts.len() >= MAX_QUEUE_RECEIPTS {
@@ -791,6 +987,7 @@ impl QueueState {
             .get_mut(&receipt.request_id)
             .expect("job verified above");
         job.active_lease = None;
+        job.resource = None;
         job.attempt_history.push(AttemptRecord {
             attempt: receipt.attempt,
             epoch: receipt.epoch,
@@ -830,6 +1027,7 @@ impl QueueState {
             .ok_or_else(|| QueueError::UnknownJob(request_id.to_string()))?;
         Ok(JobStatusView {
             request: job.request.clone(),
+            required_modules: job.required_modules.clone(),
             state: job.state,
             attempts: job.attempts,
             max_attempts: self.max_attempts,
@@ -1186,6 +1384,34 @@ impl QueueStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_claim_cannot_lease_declared_jobs() {
+        let mut q = QueueState::default();
+        let req = Request {
+            schema_version: SCHEMA_VERSION,
+            request_id: "declared".into(),
+            project_id: "demo".into(),
+            bench_id: "lean4-proof".into(),
+            manifest_version: "1".into(),
+            work_id: "work".into(),
+            work_version: 1,
+            delivery_id: "delivery".into(),
+            capability: "lean4:l1".into(),
+            environment_id: "lean436".into(),
+            content_sha256: "a".repeat(64),
+        };
+        q.enqueue_with_required_modules(req.clone(), BTreeSet::from(["Mathlib".into()]))
+            .unwrap();
+        let mut q: QueueState = serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
+        assert!(!q.claim_has_work(&[], 100));
+        assert!(q.claim("legacy", &[], 100, 60).unwrap().is_none());
+        assert!(matches!(
+            q.enqueue(req),
+            Err(QueueError::RequestConflict(_))
+        ));
+        assert_eq!(q.jobs["declared"].attempts, 0);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

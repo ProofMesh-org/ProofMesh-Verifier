@@ -84,7 +84,13 @@ pub async fn draft_enroll(
     })))
 }
 
-pub async fn draft_plan(State(cfg): State<App>, headers: HeaderMap) -> Result<Response, ApiError> {
+pub async fn draft_plan(
+    State(cfg): State<App>,
+    mut headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    // Legacy plans cannot attest to installed modules, even if a client
+    // supplies a forged native claim header.
+    headers.remove("x-pm-lean-modules");
     let identity = cfg
         .auth
         .authenticate_worker(&headers, false)
@@ -120,7 +126,7 @@ pub async fn draft_plan(State(cfg): State<App>, headers: HeaderMap) -> Result<Re
     }
 
     let Some(dispatch) =
-        claim_once_for_worker(&cfg, &identity, &headers, supports_allow_sorry).await?
+        claim_once_for_worker(&cfg, &identity, &headers, supports_allow_sorry, None, None).await?
     else {
         return Ok(Code::NO_CONTENT.into_response());
     };
@@ -167,10 +173,14 @@ pub async fn draft_plan(State(cfg): State<App>, headers: HeaderMap) -> Result<Re
     };
 
     let name = hex::encode(Sha256::digest(wire_req.request_id.as_bytes()));
-    let imports: Vec<String> = if payload.allowed_imports.is_empty() {
+    let imports: Vec<String> = if payload
+        .allowed_imports
+        .as_ref()
+        .is_none_or(|v| v.is_empty())
+    {
         vec!["Mathlib".into()]
     } else {
-        payload.allowed_imports.into_iter().collect()
+        payload.allowed_imports.into_iter().flatten().collect()
     };
     let mut body = json!({
         "request": wire_req,

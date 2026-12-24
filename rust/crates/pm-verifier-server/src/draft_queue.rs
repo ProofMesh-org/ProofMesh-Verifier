@@ -40,12 +40,16 @@ struct DraftJob {
     created_at: u64,
     attempts: u32,
     failed_workers: Vec<String>,
+    permanent_workers: HashMap<String, String>,
+    retry_after: HashMap<String, u64>,
 }
 
 #[derive(Clone)]
 struct ActiveDraft {
     job: DraftJob,
     lease: ExecutionLease,
+    started: bool,
+    config_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -71,12 +75,14 @@ pub struct DraftQueue {
     pending: VecDeque<DraftJob>,
     active: HashMap<String, ActiveDraft>,
     settled: HashMap<String, SettledDraft>,
+    declined: HashMap<(String, String), (String, u64)>,
 }
 
 impl DraftQueue {
     pub fn reap(&mut self, now: u64) {
         self.settled
             .retain(|_, res| now.saturating_sub(res.completed_at) < DRAFT_TTL_SECS);
+        self.declined.retain(|_, (_, expires)| *expires > now);
         let expired_ids: Vec<String> = self
             .active
             .iter()
@@ -148,14 +154,36 @@ impl DraftQueue {
             created_at: now,
             attempts: 0,
             failed_workers: Vec::new(),
+            permanent_workers: HashMap::new(),
+            retry_after: HashMap::new(),
         });
         Ok("enqueued")
     }
 
+    #[cfg(test)]
     pub fn claim(
         &mut self,
         worker_id: &str,
         supports_allow_sorry: bool,
+        now: u64,
+        lease_ttl_secs: u64,
+    ) -> Option<(Request, ExecutionLease, LeanPayload)> {
+        self.claim_with_resources(
+            worker_id,
+            supports_allow_sorry,
+            None,
+            false,
+            now,
+            lease_ttl_secs,
+        )
+    }
+
+    pub fn claim_with_resources(
+        &mut self,
+        worker_id: &str,
+        supports_allow_sorry: bool,
+        config_id: Option<&str>,
+        mathlib: bool,
         now: u64,
         lease_ttl_secs: u64,
     ) -> Option<(Request, ExecutionLease, LeanPayload)> {
@@ -164,14 +192,22 @@ impl DraftQueue {
             supports_allow_sorry
                 || !(j.payload.allow_sorry && contains_sorry_word(&j.payload.source))
         };
+        let eligible = |j: &DraftJob| {
+            sorry_compatible(j)
+                && (config_id.is_none() || mathlib || !j.payload.requires_mathlib())
+                && j.permanent_workers
+                    .get(worker_id)
+                    .is_none_or(|old| config_id.is_some_and(|id| id != old))
+                && j.retry_after.get(worker_id).copied().unwrap_or(0) <= now
+        };
+        // The fallback relaxes only the previous execution-failure rule.
         let pos = self
             .pending
             .iter()
-            .position(|j| sorry_compatible(j) && !j.failed_workers.iter().any(|w| w == worker_id))
+            .position(|j| eligible(j) && !j.failed_workers.iter().any(|w| w == worker_id))
             .or_else(|| {
                 self.pending.iter().position(|j| {
-                    sorry_compatible(j)
-                        && now.saturating_sub(j.created_at) >= SAME_WORKER_RETRY_GRACE_SECS
+                    eligible(j) && now.saturating_sub(j.created_at) >= SAME_WORKER_RETRY_GRACE_SECS
                 })
             })?;
         let mut job = self.pending.remove(pos)?;
@@ -192,9 +228,91 @@ impl DraftQueue {
             ActiveDraft {
                 job,
                 lease: lease.clone(),
+                started: false,
+                config_id: config_id.map(str::to_owned),
             },
         );
         Some((request, lease, worker_payload))
+    }
+
+    pub fn start(
+        &mut self,
+        request_id: &str,
+        lease_id: &str,
+        worker_id: &str,
+        now: u64,
+    ) -> Result<(), ApiError> {
+        self.reap(now);
+        let active = self
+            .active
+            .get_mut(request_id)
+            .ok_or_else(|| ApiError::new(Code::CONFLICT, "stale_lease"))?;
+        if active.started
+            || active.config_id.is_none()
+            || active.lease.lease_id != lease_id
+            || active.lease.worker_id != worker_id
+            || active.lease.expires_at <= now
+        {
+            return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
+        }
+        active.started = true;
+        Ok(())
+    }
+
+    pub fn tracks_decline(&self, request: &str, lease: &str) -> bool {
+        self.contains_active(request)
+            || self
+                .declined
+                .contains_key(&(request.to_owned(), lease.to_owned()))
+    }
+
+    pub fn decline(
+        &mut self,
+        request_id: &str,
+        lease_id: &str,
+        worker_id: &str,
+        now: u64,
+        permanent: bool,
+    ) -> Result<(), ApiError> {
+        self.reap(now);
+        let replay_key = (request_id.to_owned(), lease_id.to_owned());
+        if self
+            .declined
+            .get(&replay_key)
+            .is_some_and(|(wid, expires)| wid == worker_id && *expires > now)
+        {
+            return Ok(());
+        }
+        let active = self
+            .active
+            .get(request_id)
+            .ok_or_else(|| ApiError::new(Code::CONFLICT, "stale_lease"))?;
+        if active.lease.lease_id != lease_id
+            || active.lease.worker_id != worker_id
+            || active.lease.expires_at <= now
+            || active.started
+            || active.config_id.is_none()
+        {
+            return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
+        }
+        let active = self.active.remove(request_id).unwrap();
+        let mut job = active.job;
+        job.attempts = job.attempts.saturating_sub(1);
+        if permanent {
+            job.permanent_workers
+                .insert(worker_id.to_owned(), active.config_id.unwrap_or_default());
+        } else {
+            job.retry_after.insert(
+                worker_id.to_owned(),
+                now.saturating_add(SAME_WORKER_RETRY_GRACE_SECS),
+            );
+        }
+        self.pending.push_front(job);
+        self.declined.insert(
+            replay_key,
+            (worker_id.to_owned(), now.saturating_add(DRAFT_TTL_SECS)),
+        );
+        Ok(())
     }
 
     pub fn fetch_payload(
@@ -261,6 +379,7 @@ impl DraftQueue {
             || !receipt.matches_request(&active.job.payload.request)
             || receipt.outcome == Outcome::NotRun
             || receipt.validate().is_err()
+            || (active.config_id.is_some() && !active.started)
         {
             return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
         }
@@ -367,7 +486,8 @@ mod tests {
             },
             source: source.into(),
             signatures: vec!["theorem goal : True".into()],
-            allowed_imports: BTreeSet::from(["Mathlib".into()]),
+            allowed_imports: Some(BTreeSet::from(["Mathlib".into()])),
+            required_modules: Default::default(),
             target_module: None,
             allow_sorry,
             submitter_member_id: Some("alice".into()),
@@ -407,5 +527,70 @@ mod tests {
         assert_eq!(status["draft_result"]["trusted"], false);
         assert_eq!(status["draft_result"]["outcome"], "passed");
         assert_eq!(status["draft_result"]["worker_id"], "w-new");
+    }
+
+    #[test]
+    fn resource_draft_filter_decline_replay_and_start_are_bound() {
+        let mut q = DraftQueue::default();
+        let payload = sample_draft(
+            "draft-resource",
+            "import Mathlib\ntheorem goal : True := by trivial\n",
+            false,
+        );
+        q.enqueue(payload, 100).unwrap();
+        assert!(q
+            .claim_with_resources("w1", true, Some("cfg-aa"), false, 101, 120)
+            .is_none());
+        let (req, lease, _) = q.claim("w1", true, 101, 120).unwrap();
+        assert_eq!(lease.attempt, 1);
+        assert!(
+            q.decline(&req.request_id, &lease.lease_id, "w1", 102, true)
+                .is_err(),
+            "permanent decline cannot mutate an old-protocol lease"
+        );
+        assert!(q
+            .start(&req.request_id, &lease.lease_id, "w1", 102)
+            .is_err());
+    }
+
+    #[test]
+    fn permanent_draft_decline_returns_attempt_and_excludes_only_same_config() {
+        let mut q = DraftQueue::default();
+        q.enqueue(
+            sample_draft("draft-config", "theorem goal : True := by trivial\n", false),
+            100,
+        )
+        .unwrap();
+        let (req, lease, _) = q
+            .claim_with_resources("w1", true, Some("cfg-aa"), true, 101, 120)
+            .unwrap();
+        q.decline(&req.request_id, &lease.lease_id, "w1", 102, true)
+            .unwrap();
+        q.decline(&req.request_id, &lease.lease_id, "w1", 103, true)
+            .unwrap();
+        assert!(q
+            .claim_with_resources("w1", true, Some("cfg-aa"), true, 104, 120)
+            .is_none());
+        assert!(q.claim("w1", true, 104, 120).is_none());
+        let (req2, lease2, _) = q
+            .claim_with_resources("w1", true, Some("cfg-bb"), true, 104, 120)
+            .unwrap();
+        assert_eq!(req2.request_id, "draft-config");
+        assert_eq!(lease2.attempt, 1);
+        let receipt =
+            Receipt::from_request_and_lease(&req2, &lease2, Outcome::Passed, None, true, None);
+        assert!(
+            q.complete("w1", &receipt, 105).is_err(),
+            "resource protocol requires start before completion"
+        );
+        q.start(&req2.request_id, &lease2.lease_id, "w1", 105)
+            .unwrap();
+        assert!(q
+            .decline(&req2.request_id, &lease2.lease_id, "w1", 105, false)
+            .is_err());
+        assert_eq!(
+            q.complete("w1", &receipt, 106).unwrap(),
+            DraftCompleteOutcome::Completed { passed: true }
+        );
     }
 }

@@ -38,6 +38,9 @@ pub struct SyntheticJob {
     pub request: Request,
     pub lease: ExecutionLease,
     pub payload: LeanPayload,
+    /// Resource decline is legal only until this lease has started.
+    pub started: bool,
+    pub resource_config_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +84,7 @@ impl CompatBinding {
 #[derive(Default)]
 pub struct WorkerState {
     pub member_id: Option<String>,
+    pub display_name: Option<String>,
     pub is_static: bool,
     pub trusted: bool,
     pub last_seen: u64,
@@ -100,10 +104,28 @@ pub struct WorkerState {
     pub send_memory_mb: bool,
     pub client_sets_memory_mb: bool,
     pub synthetic: Option<SyntheticJob>,
+    /// Latest authenticated native capacity report. Expired reports fail closed.
+    pub capacity_config_id: Option<String>,
+    pub capacity_mathlib: bool,
+    pub capacity_available_slots: u8,
+    pub capacity_generation: u64,
+    pub capacity_notify: std::sync::Arc<tokio::sync::Notify>,
+    pub dispatch: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub capacity_claimed: bool,
+    pub capacity_reason: Option<String>,
+    pub capacity_expires_at: u64,
+    pub synthetic_retry_until: u64,
+    pub synthetic_excluded_config: Option<String>,
     pub compat: Option<CompatBinding>,
 }
 
 impl WorkerState {
+    pub fn accepts_generation(&self, generation: u64, now: u64) -> bool {
+        self.capacity_generation == generation
+            && self.capacity_expires_at > now
+            && self.capacity_available_slots > 0
+    }
+
     pub fn is_cooling(&self, now: u64) -> bool {
         self.cooldown_until > now
     }
@@ -168,19 +190,28 @@ pub struct WorkerRegistry {
     pub canary: CanaryEngine,
     /// `request_id -> submitter_member_id` for anti-self-verification.
     pub submitters: HashMap<String, String>,
+    pub declined_synthetic: HashMap<(String, String, String), u64>,
 }
 
 impl WorkerRegistry {
     pub fn reap(&mut self, now: u64) {
+        self.declined_synthetic.retain(|_, expires| *expires > now);
         for w in self.workers.values_mut() {
             if w.synthetic
                 .as_ref()
                 .is_some_and(|s| s.lease.expires_at <= now)
             {
-                w.synthetic = None;
-                w.ready = false;
-                w.trusted_ready = false;
-                w.record_fault(now);
+                let expired = w.synthetic.take().unwrap();
+                if expired.resource_config_id.is_some() && !expired.started {
+                    if matches!(expired.kind, SyntheticKind::Canary { .. }) {
+                        w.next_canary_idx = w.next_canary_idx.saturating_sub(1);
+                    }
+                    w.synthetic_retry_until = now.saturating_add(30);
+                } else {
+                    w.ready = false;
+                    w.trusted_ready = false;
+                    w.record_fault(now);
+                }
             }
             if w.compat.as_ref().is_some_and(|c| c.lease.expires_at <= now) {
                 w.compat = None;
@@ -291,7 +322,8 @@ impl WorkerRegistry {
             request: request.clone(),
             source,
             signatures: vec![signature],
-            allowed_imports: BTreeSet::from(["Mathlib".into()]),
+            allowed_imports: Some(BTreeSet::from(["Mathlib".into()])),
+            required_modules: Default::default(),
             target_module: None,
             allow_sorry: false,
             submitter_member_id: None,
@@ -303,6 +335,8 @@ impl WorkerRegistry {
             request,
             lease,
             payload,
+            started: false,
+            resource_config_id: None,
         };
         if let Some(w) = self.workers.get_mut(&identity.worker_id) {
             w.synthetic = Some(job.clone());
@@ -341,6 +375,8 @@ impl WorkerRegistry {
             request,
             lease,
             payload,
+            started: false,
+            resource_config_id: None,
         };
         if let Some(w) = self.workers.get_mut(&identity.worker_id) {
             w.synthetic = Some(job.clone());
@@ -396,7 +432,15 @@ impl WorkerRegistry {
                 && (!w.ready
                     || (w.trusted && !w.trusted_ready)
                     || (canary_interval > 0 && !w.canary_verified));
-            let ready = !quarantined && !cooling && !probing;
+            let capacity_reported = w.capacity_config_id.is_some();
+            let resource_slots = if !capacity_reported {
+                1
+            } else if w.capacity_expires_at > now {
+                w.capacity_available_slots
+            } else {
+                0
+            };
+            let ready = !quarantined && !cooling && !probing && resource_slots > 0;
             let trusted_dispatch = online && ready && w.trusted;
 
             let active_jobs = trusted_active_by_worker.get(wid).copied().unwrap_or(0)
@@ -442,7 +486,13 @@ impl WorkerRegistry {
             let effective_kinds: Vec<&str> = if quarantined || !online || !ready {
                 Vec::new()
             } else if is_l1_pool {
-                if trusted_dispatch {
+                if capacity_reported && !w.capacity_mathlib {
+                    if trusted_dispatch {
+                        vec!["L1"]
+                    } else {
+                        Vec::new()
+                    }
+                } else if trusted_dispatch {
                     vec!["L1", "L1_MATHLIB"]
                 } else {
                     vec!["L1_MATHLIB"]
@@ -456,6 +506,7 @@ impl WorkerRegistry {
             let mut row = json!({
                 "worker_id": wid,
                 "member_id": w.member_id,
+                "display_name": w.display_name,
                 "auth_kind": if w.is_static { "static" } else { "pat" },
                 "status": status,
                 "health_status": health_status,
@@ -468,6 +519,11 @@ impl WorkerRegistry {
                 "environment_id": environment,
                 "active_jobs": active_jobs,
                 "max_concurrency": 1,
+                "available_slots": if ready && online && active_jobs == 0 { resource_slots } else { 0 },
+                "capacity_reason": if capacity_reported && w.capacity_expires_at > now { w.capacity_reason.as_deref() } else if capacity_reported { Some("capacity_expired") } else { None },
+                "capacity_expires_at": capacity_reported.then_some(w.capacity_expires_at),
+                "config_id": w.capacity_config_id,
+                "mathlib": capacity_reported.then_some(w.capacity_mathlib),
                 "jobs_completed": w.jobs_completed,
                 "jobs_failed": w.jobs_failed,
                 "verification_checks": w.verification_checks,
@@ -496,6 +552,7 @@ impl WorkerRegistry {
             workers_json.push(json!({
                 "worker_id": rec.worker_id,
                 "member_id": rec.member_id,
+                "display_name": Value::Null,
                 "auth_kind": "pat",
                 "status": "QUARANTINED",
                 "health_status": "QUARANTINED",

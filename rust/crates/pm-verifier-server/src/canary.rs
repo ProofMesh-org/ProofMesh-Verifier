@@ -168,6 +168,7 @@ impl CanaryEngine {
     /// Record a freshly verified real L1 proof as future canary material.
     pub fn record_verified_sample(&mut self, payload: &LeanPayload) {
         if payload.allow_sorry
+            || !payload.required_modules.is_empty()
             || payload.target_module.is_some()
             || payload.signatures.len() != 1
             || payload.source.len() > MAX_SAMPLE_SOURCE_BYTES
@@ -177,7 +178,7 @@ impl CanaryEngine {
         let sample = VerifiedSample {
             source: payload.source.clone(),
             signatures: payload.signatures.clone(),
-            allowed_imports: payload.allowed_imports.clone(),
+            allowed_imports: payload.allowed_imports.clone().unwrap_or_default(),
         };
         if mutate_sample(&sample, CanaryKind::SorryInjection, "deadbeef").is_none() {
             return;
@@ -246,7 +247,8 @@ impl CanaryEngine {
             request: request.clone(),
             source,
             signatures,
-            allowed_imports: sample.allowed_imports,
+            allowed_imports: Some(sample.allowed_imports),
+            required_modules: Default::default(),
             target_module: None,
             allow_sorry: false,
             submitter_member_id: None,
@@ -300,7 +302,8 @@ mod tests {
             },
             source: src.into(),
             signatures: vec!["theorem goal (x : Nat) : x = x".into()],
-            allowed_imports: BTreeSet::from(["Mathlib".into()]),
+            allowed_imports: Some(BTreeSet::from(["Mathlib".into()])),
+            required_modules: Default::default(),
             target_module: None,
             allow_sorry: false,
             submitter_member_id: None,

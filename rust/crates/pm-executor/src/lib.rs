@@ -16,6 +16,7 @@ pub mod overlay;
 #[cfg(target_os = "linux")]
 pub mod preflight;
 mod probe;
+pub mod resources;
 mod scope;
 pub mod settings;
 pub use probe::{run_trusted_probe, LeanProbe, ProbeOutcome};

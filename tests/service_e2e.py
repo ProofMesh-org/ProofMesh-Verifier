@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shlex
 import socket
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from lean_lanes import run_lanes
+from resource_protocol import legacy_matrix, trusted_matrix
 
 server, worker, lean = map(lambda p: str(Path(p).resolve()), sys.argv[1:])
 submit, execute, key, key_v2 = [secrets.token_hex(32) for _ in range(4)]
@@ -120,6 +122,15 @@ with tempfile.TemporaryDirectory() as td:
         PM_VERIFY_WORKER_TOKEN=execute,
         PM_VERIFY_WORKER_ID="worker",
     )
+    legacy_matrix(worker, worker_env)
+    observed = root / "lean-argv"
+    wrapper = root / "record-lean"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$@" >> {shlex.quote(str(observed))}\n'
+        f'exec {shlex.quote(lean)} "$@"\n'
+    )
+    wrapper.chmod(0o700)
     proc = start(addr, server_env)
     try:
         # 2. HTTP status mapping for QueueError: 400 invalid id, 404 unknown job.
@@ -147,7 +158,8 @@ with tempfile.TemporaryDirectory() as td:
                 source=source,
                 signatures=["theorem goal : True"],
                 allowed_imports=[],
-                lean=lean,
+                lean=str(wrapper),
+                threads=1,
                 directory=str(workspace),
                 toolchain=pin,
                 revision="a" * 40,
@@ -165,6 +177,8 @@ with tempfile.TemporaryDirectory() as td:
             post(addr, "enqueue", mutated, submit, 409)
             post(addr, "complete", dict(job, outcome="passed", trusted=True), submit, 401)
 
+            if n == 0:
+                trusted_matrix(post, addr, execute, submit, rid)
             subprocess.run(
                 [
                     worker,
@@ -191,6 +205,10 @@ with tempfile.TemporaryDirectory() as td:
             receipt = json.loads(signed["payload"])
             assert all(receipt[k] == v for k, v in job.items())
             assert receipt["trusted"] and receipt["outcome"] == outcome, receipt
+            if n == 0:
+                args = observed.read_text().splitlines()
+                assert args[args.index("-M") + 1] == "1024", args
+                assert args[args.index("-j") + 1] == "1", args
             print(rid, receipt["outcome"])
 
         # Non-secret error logging when worker token is rejected.
@@ -352,7 +370,184 @@ with tempfile.TemporaryDirectory() as td:
         )
         assert hc_bad_arg.returncode == 2, hc_bad_arg.returncode
     finally:
+        t0 = time.monotonic()
         stop(daemon, expect_clean=True)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 2.5, f"idle long-poll daemon stop took too long: {elapsed:.2f}s"
         stop(proc, expect_clean=True)
 
 run_lanes(lean, worker, free_addr, start, stop, post)
+
+
+def run_drain_e2e(worker, free_addr, start, stop, post):
+    """Real-process SIGTERM bounded drain, 2nd-SIGTERM force-cancel, and PG reap tests."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        plans = root / "plans"
+        state = root / "state"
+        plans.mkdir()
+        state.mkdir()
+        inp = root / "holdout.json"
+        inp.write_bytes(b'{"candidate":"drain-test"}\n')
+        inp_sha = hashlib.sha256(inp.read_bytes()).hexdigest()
+        submit_tok, worker_tok, rkey = [secrets.token_hex(32) for _ in range(3)]
+        started_file = root / "finish.started"
+        pid_file = root / "grandchild.pid"
+        runner_script = root / "drain_runner.py"
+        runner_script.write_text(
+            "import hashlib, json, subprocess, sys, time\n"
+            "job = json.load(sys.stdin)\n"
+            "if job['request_id'] == 'e2e-drain-finish':\n"
+            f"    open({str(started_file)!r}, 'w').write('started')\n"
+            "    time.sleep(2.5)\n"
+            "    d = hashlib.sha256(b'cfg').hexdigest()\n"
+            "    print(json.dumps({'schema_version': 1, 'request_id': job['request_id'], "
+            "'config_sha256': d, 'result_sha256': d, 'outcome': 'passed'}))\n"
+            "elif job['request_id'] == 'e2e-drain-force':\n"
+            "    child = subprocess.Popen(['/bin/sleep', '30'])\n"
+            f"    open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+            "    child.wait()\n"
+        )
+        addr = free_addr()
+        srv_env = dict(
+            PM_VERIFY_BIND=addr,
+            PM_VERIFY_STATE=str(state),
+            PM_VERIFY_SUBMIT_TOKEN=submit_tok,
+            PM_VERIFY_WORKER_TOKEN=worker_tok,
+            PM_VERIFY_RECEIPT_KEY=rkey,
+            PM_VERIFY_WORKER_ID="drain-worker",
+            PM_VERIFY_CAPABILITY="lab725:holdout-check",
+            PM_VERIFY_ENVIRONMENT="runner-v1",
+            PM_VERIFY_LEASE_TTL_SECS="5",
+        )
+        wkr_env = dict(
+            PM_VERIFY_URL="http://" + addr,
+            PM_VERIFY_PLANS=str(plans),
+            PM_VERIFY_WORKER_TOKEN=worker_tok,
+            PM_VERIFY_WORKER_ID="drain-worker",
+            PM_VERIFY_RUNNER_ALLOWLIST=str(Path(sys.executable).resolve()),
+            PM_VERIFY_HEARTBEAT_FILE=str(root / "drain.heartbeat"),
+            PM_VERIFY_WAIT_SECS="20",
+        )
+        proc = start(addr, srv_env)
+        try:
+            def make_job(rid):
+                job = dict(
+                    schema_version=1,
+                    project_id="sample",
+                    bench_id="parity-725",
+                    manifest_version="0.1.0",
+                    request_id=rid,
+                    work_id=rid,
+                    work_version=1,
+                    delivery_id=rid,
+                    environment_id="runner-v1",
+                    capability="lab725:holdout-check",
+                    content_sha256=inp_sha,
+                )
+                plan = dict(
+                    request=job,
+                    program=sys.executable,
+                    args=[str(runner_script)],
+                    input_file=str(inp),
+                    timeout_secs=30,
+                    max_output_bytes=16384,
+                )
+                (plans / (hashlib.sha256(rid.encode()).hexdigest() + ".json")).write_text(
+                    json.dumps(plan)
+                )
+                assert post(addr, "enqueue", job, submit_tok)["status"] == "enqueued"
+                return job
+
+            # A. 1st SIGTERM during active job finishes cleanly and submits valid signed receipt.
+            job_a = make_job("e2e-drain-finish")
+            daemon_a = subprocess.Popen(
+                [
+                    worker,
+                    "--service",
+                    "--poll-ms",
+                    "100",
+                    "--renew-secs",
+                    "1",
+                    "--drain-timeout-secs",
+                    "30",
+                    "--capability",
+                    "lab725:holdout-check",
+                    "--environment",
+                    "runner-v1",
+                ],
+                env=wkr_env,
+            )
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    if started_file.is_file():
+                        break
+                    time.sleep(0.05)
+                assert started_file.is_file(), "e2e-drain-finish runner start marker was not written"
+                daemon_a.terminate()
+                rc = daemon_a.wait(15)
+                assert rc == 0, f"drain finish expected exit 0, got {rc}"
+                final_a = post(addr, "status", {"request_id": job_a["request_id"]}, submit_tok)
+                assert final_a["state"] == "completed", final_a
+                receipt_a = json.loads(final_a["signed"]["payload"])
+                assert receipt_a["outcome"] == "passed", receipt_a
+                print("e2e-drain-finish passed")
+            finally:
+                if daemon_a.poll() is None:
+                    daemon_a.kill()
+                    daemon_a.wait(5)
+
+            # B. 2nd SIGTERM escalates to ForceStop, kills/reaps grandchild PG, and sends NO false receipt.
+            job_b = make_job("e2e-drain-force")
+            daemon_b = subprocess.Popen(
+                [
+                    worker,
+                    "--service",
+                    "--poll-ms",
+                    "100",
+                    "--renew-secs",
+                    "1",
+                    "--drain-timeout-secs",
+                    "30",
+                    "--capability",
+                    "lab725:holdout-check",
+                    "--environment",
+                    "runner-v1",
+                ],
+                env=wkr_env,
+            )
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    if pid_file.is_file() and pid_file.read_text().strip().isdigit():
+                        break
+                    time.sleep(0.05)
+                assert pid_file.is_file(), "grandchild pid file was not written"
+                child_pid = int(pid_file.read_text().strip())
+                daemon_b.terminate()
+                time.sleep(0.25)
+                assert daemon_b.poll() is None, "1st SIGTERM must keep draining active job"
+                t0 = time.monotonic()
+                daemon_b.terminate()
+                rc = daemon_b.wait(10)
+                assert rc == 0, f"2nd SIGTERM force stop expected exit 0, got {rc}"
+                assert time.monotonic() - t0 < 4.0
+                time.sleep(0.1)
+                try:
+                    os.kill(child_pid, 0)
+                    raise AssertionError(f"grandchild pid {child_pid} survived 2nd SIGTERM")
+                except ProcessLookupError:
+                    pass
+                final_b = post(addr, "status", {"request_id": job_b["request_id"]}, submit_tok)
+                assert final_b["state"] != "completed", f"must not submit false receipt: {final_b}"
+                print("e2e-drain-force passed")
+            finally:
+                if daemon_b.poll() is None:
+                    daemon_b.kill()
+                    daemon_b.wait(5)
+        finally:
+            stop(proc, expect_clean=True)
+
+
+run_drain_e2e(worker, free_addr, start, stop, post)
