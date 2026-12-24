@@ -804,8 +804,23 @@ fn lean_path_cache_skips_repeat_lake_env_and_invalidates_on_lakefile_change() {
     let lake_log = dir.join("lake.calls");
     let lean_log = dir.join("lean.paths");
     let lake_path_file = dir.join("resolved-lean-path");
-    let path_v1 = format!("{}/lib-v1:{}/lean-lib", dir.display(), dir.display());
-    let path_v2 = format!("{}/lib-v2:{}/lean-lib", dir.display(), dir.display());
+    let lib_v1 = dir.join("lib-v1");
+    let lib_v2 = dir.join("lib-v2");
+    let lib_v3 = dir.join("lib-v3");
+    let lean_lib = dir.join("lean-lib");
+    let unbuilt_pkg = dir.join("unbuilt-pkg");
+    for d in [&lib_v1, &lib_v2, &lib_v3, &lean_lib] {
+        fs::create_dir_all(d).unwrap();
+    }
+    // Include an unbuilt directory alongside existing directories (matching real Lake workspaces).
+    let path_v1 = format!(
+        "{}:{}:{}",
+        unbuilt_pkg.display(),
+        lib_v1.display(),
+        lean_lib.display()
+    );
+    let path_v2 = format!("{}:{}", lib_v2.display(), lean_lib.display());
+    let path_v3 = format!("{}:{}", lib_v3.display(), lean_lib.display());
     fs::write(&lake_path_file, format!("{path_v1}\n")).unwrap();
 
     let lake = Path::new(concat!(
@@ -842,7 +857,7 @@ fn lean_path_cache_skips_repeat_lake_env_and_invalidates_on_lakefile_change() {
     assert_eq!(
         lake_calls.len(),
         1,
-        "lake must only run once while baseline is unchanged: {lake_calls:?}"
+        "lake must only run once while baseline and dirs are unchanged: {lake_calls:?}"
     );
     let lean_paths: Vec<String> = fs::read_to_string(&lean_log)
         .unwrap()
@@ -851,9 +866,30 @@ fn lean_path_cache_skips_repeat_lake_env_and_invalidates_on_lakefile_change() {
         .collect();
     assert_eq!(lean_paths, vec![path_v1.clone(), path_v1.clone(), path_v1]);
 
-    // Modifying lakefile.toml invalidates the cache key and forces a fresh lake env lookup.
-    fs::write(dir.join("lakefile.toml"), "name = \"sample_v2\"\n").unwrap();
+    // Deleting a cached dependency dir invalidates the cache even when lakefile.toml is unchanged.
+    fs::remove_dir_all(&lib_v1).unwrap();
     fs::write(&lake_path_file, format!("{path_v2}\n")).unwrap();
+    assert!(v.verify(&module, &stop).ok);
+
+    let lake_calls_removed: Vec<String> = fs::read_to_string(&lake_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(lake_calls_removed.len(), 2, "{lake_calls_removed:?}");
+    let lean_paths_removed: Vec<String> = fs::read_to_string(&lean_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        lean_paths_removed.last().map(String::as_str),
+        Some(path_v2.as_str())
+    );
+
+    // Modifying lakefile.toml also invalidates the cache key and forces a fresh lake env lookup.
+    fs::write(dir.join("lakefile.toml"), "name = \"sample_v2\"\n").unwrap();
+    fs::write(&lake_path_file, format!("{path_v3}\n")).unwrap();
     assert!(v.verify(&module, &stop).ok);
 
     let lake_calls_after: Vec<String> = fs::read_to_string(&lake_log)
@@ -861,7 +897,7 @@ fn lean_path_cache_skips_repeat_lake_env_and_invalidates_on_lakefile_change() {
         .lines()
         .map(str::to_owned)
         .collect();
-    assert_eq!(lake_calls_after.len(), 2, "{lake_calls_after:?}");
+    assert_eq!(lake_calls_after.len(), 3, "{lake_calls_after:?}");
     let lean_paths_after: Vec<String> = fs::read_to_string(&lean_log)
         .unwrap()
         .lines()
@@ -869,7 +905,7 @@ fn lean_path_cache_skips_repeat_lake_env_and_invalidates_on_lakefile_change() {
         .collect();
     assert_eq!(
         lean_paths_after.last().map(String::as_str),
-        Some(path_v2.as_str())
+        Some(path_v3.as_str())
     );
 }
 

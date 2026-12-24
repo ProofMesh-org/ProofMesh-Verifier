@@ -55,8 +55,27 @@ struct CacheKey {
 }
 
 #[cfg(target_os = "linux")]
-fn cache() -> &'static Mutex<HashMap<CacheKey, OsString>> {
-    static CACHE: OnceLock<Mutex<HashMap<CacheKey, OsString>>> = OnceLock::new();
+#[derive(Debug, Clone)]
+struct CachedEntry {
+    lean_path: OsString,
+    /// Snapshot of `(path, is_dir)` captured when `lake env` resolved this entry.
+    /// Any directory removal (`true -> false`) or newly materialized build dir
+    /// (`false -> true`) invalidates the cached entry on lookup.
+    dir_states: Vec<(PathBuf, bool)>,
+}
+
+#[cfg(target_os = "linux")]
+impl CachedEntry {
+    fn is_valid(&self) -> bool {
+        self.dir_states
+            .iter()
+            .all(|(path, existed)| path.is_dir() == *existed)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cache() -> &'static Mutex<HashMap<CacheKey, CachedEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<CacheKey, CachedEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -113,7 +132,7 @@ fn build_key(v: &Verifier<'_>, lake: &Path) -> Option<CacheKey> {
 }
 
 #[cfg(target_os = "linux")]
-fn parse_lean_path(raw: &[u8]) -> Option<OsString> {
+fn parse_lean_path(raw: &[u8]) -> Option<(OsString, Vec<PathBuf>)> {
     let text = std::str::from_utf8(raw).ok()?;
     let line = text.strip_suffix('\n')?;
     if line.is_empty() || line.contains(['\n', '\r', '\0']) {
@@ -130,7 +149,8 @@ fn parse_lean_path(raw: &[u8]) -> Option<OsString> {
     {
         return None;
     }
-    env::join_paths(&paths).ok()
+    let joined = env::join_paths(&paths).ok()?;
+    Some((joined, paths))
 }
 
 /// Resolve and cache `LEAN_PATH` for a verified immutable workspace.
@@ -156,8 +176,14 @@ pub(crate) fn resolve(
     let Some(key) = build_key(v, lake) else {
         return Resolution::Fallback;
     };
-    if let Some(cached) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return Resolution::Cached(cached.clone());
+    {
+        let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(&key) {
+            if entry.is_valid() {
+                return Resolution::Cached(entry.lean_path.clone());
+            }
+            guard.remove(&key);
+        }
     }
 
     let probe_limits = Limits {
@@ -186,14 +212,23 @@ pub(crate) fn resolve(
         Termination::TimedOut => Resolution::TimedOut,
         Termination::OutputLimit => Resolution::Fallback,
         Termination::Exited(status) if status.success() => {
-            let Some(joined) = parse_lean_path(&out.diagnostic) else {
+            let Some((joined, paths)) = parse_lean_path(&out.diagnostic) else {
                 return Resolution::Fallback;
+            };
+            let dir_states: Vec<(PathBuf, bool)> =
+                paths.into_iter().map(|p| (p.clone(), p.is_dir())).collect();
+            if !dir_states.iter().any(|(_, exists)| *exists) {
+                return Resolution::Fallback;
+            }
+            let entry = CachedEntry {
+                lean_path: joined.clone(),
+                dir_states,
             };
             let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
             if guard.len() >= MAX_CACHE_ENTRIES && !guard.contains_key(&key) {
                 guard.clear();
             }
-            guard.insert(key, joined.clone());
+            guard.insert(key, entry);
             Resolution::Cached(joined)
         }
         Termination::Exited(_) => Resolution::Fallback,
@@ -229,7 +264,8 @@ mod tests {
     #[test]
     fn parse_lean_path_requires_single_line_of_absolute_paths() {
         assert_eq!(
-            parse_lean_path(b"/opt/lean/lib/lean:/project/.lake/build/lib/lean\n"),
+            parse_lean_path(b"/opt/lean/lib/lean:/project/.lake/build/lib/lean\n")
+                .map(|(joined, _)| joined),
             Some(OsString::from(
                 "/opt/lean/lib/lean:/project/.lake/build/lib/lean"
             ))
