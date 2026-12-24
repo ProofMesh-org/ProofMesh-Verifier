@@ -1219,6 +1219,7 @@ async fn t7_t8_compat_draft_plan_and_queue_prune_completed() {
         source: String::new(),
         signatures: vec![],
         allowed_imports: Some(BTreeSet::new()),
+        required_modules: Default::default(),
         target_module: None,
         allow_sorry: false,
         submitter_member_id: None,
@@ -2130,6 +2131,455 @@ async fn capacity_wakeup_is_isolated_per_worker() {
         .unwrap();
     assert_eq!(code, Code::OK);
     assert!(body.is_null(), "expected 200 null for worker B, got {body}");
+}
+
+fn module_headers<'a>(worker: &'a str, modules: &'a str) -> Vec<(&'a str, &'a str)> {
+    vec![
+        ("x-pm-capability", "lean4:l1"),
+        ("x-pm-environment", "lean436"),
+        ("x-pm-worker-id", worker),
+        ("x-pm-lean-modules", modules),
+    ]
+}
+
+fn pat_worker_id(token: &str) -> String {
+    format!(
+        "draft-{}",
+        &hex::encode(Sha256::digest(token.as_bytes()))[..12]
+    )
+}
+
+async fn claim_as(router: &Router, token: &str, headers: &[(&str, &str)], expected: Code) -> Value {
+    let report = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"test-config-1","mathlib":true});
+    let (code, _, _) = send_json(
+        router,
+        Method::POST,
+        "/v1/capacity",
+        Some(token),
+        Some(report),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, body) = send_req(
+        router,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(token),
+        headers,
+        None,
+    )
+    .await;
+    assert_eq!(code, expected, "{body}");
+    if code == Code::OK && !body.is_null() {
+        let binding = json!({"request_id":body["request"]["request_id"],"lease_id":body["lease"]["lease_id"]});
+        let (code, _, _) = send_json(
+            router,
+            Method::POST,
+            "/v1/start",
+            Some(token),
+            Some(binding),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
+    body
+}
+
+#[tokio::test]
+async fn declared_modules_filter_before_lease_and_survive_restart() {
+    fn app_for(dir: &Path, id: &str) -> App {
+        let mut cfg = static_test_app(dir, KEY_V1, None);
+        Arc::get_mut(&mut cfg).unwrap().auth = Authenticator::new(
+            Sha256::digest(HOST_TOKEN).into(),
+            Some(StaticWorkerAuth {
+                token_sha256: Sha256::digest(WORKER_TOKEN).into(),
+                worker_id: id.into(),
+            }),
+            None,
+        );
+        cfg
+    }
+    let td = tempfile::tempdir().unwrap();
+    let b = build_router(app_for(td.path(), "worker-b"));
+    let mut payload = sample_lean_payload(
+        "module-job",
+        "lean4:l1",
+        "import Mathlib\ntheorem goal : True := by trivial\n",
+        false,
+        Some("alice"),
+    );
+    payload["required_modules"] = json!(["Mathlib"]);
+    let (code, _, _) = send_json(
+        &b,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    for headers in [
+        vec![],
+        module_headers("worker-b", "Mathlib.Algebra"),
+        module_headers("worker-b", "mathlib"),
+    ] {
+        assert!(claim_as(&b, WORKER_TOKEN, &headers, Code::OK)
+            .await
+            .is_null());
+    }
+    claim_as(
+        &b,
+        WORKER_TOKEN,
+        &[("x-pm-lean-modules", "Mathlib")],
+        Code::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    claim_as(
+        &b,
+        WORKER_TOKEN,
+        &[
+            ("x-pm-capability", "lean4:l1"),
+            ("x-pm-environment", "other"),
+            ("x-pm-worker-id", "worker-b"),
+            ("x-pm-lean-modules", "Mathlib"),
+        ],
+        Code::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    claim_as(
+        &b,
+        WORKER_TOKEN,
+        &module_headers("worker-b", "../Mathlib"),
+        Code::BAD_REQUEST,
+    )
+    .await;
+    let first = claim_as(
+        &b,
+        WORKER_TOKEN,
+        &module_headers("worker-b", "Mathlib"),
+        Code::OK,
+    )
+    .await;
+    assert_eq!(first["lease"]["attempt"], 1);
+    let (code, _, _) = send_json(
+        &b,
+        Method::POST,
+        "/v1/complete",
+        Some(WORKER_TOKEN),
+        Some(make_receipt(&first, "infra_fault", Some("environment"))),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    drop(b);
+    let b = build_router(app_for(td.path(), "worker-b"));
+    for modules in ["Mathlib", "Init"] {
+        assert!(claim_as(
+            &b,
+            WORKER_TOKEN,
+            &module_headers("worker-b", modules),
+            Code::OK
+        )
+        .await
+        .is_null());
+    }
+    let a = build_router(app_for(td.path(), "worker-a"));
+    let second = claim_as(
+        &a,
+        WORKER_TOKEN,
+        &module_headers("worker-a", "Mathlib"),
+        Code::OK,
+    )
+    .await;
+    assert_eq!(second["lease"]["attempt"], 2);
+    let (code, _, _) = send_json(
+        &a,
+        Method::POST,
+        "/v1/complete",
+        Some(WORKER_TOKEN),
+        Some(make_receipt(&second, "infra_fault", Some("environment"))),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, status) = send_json(
+        &a,
+        Method::POST,
+        "/v1/status",
+        Some(HOST_TOKEN),
+        Some(json!({"request_id": "module-job"})),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(status["attempts"], 2);
+    assert_eq!(
+        status["scheduling"]["reason"],
+        "waiting_for_eligible_worker"
+    );
+    assert_eq!(
+        status["scheduling"]["environment_fault_workers"],
+        json!(["worker-a", "worker-b"])
+    );
+    let c = build_router(app_for(td.path(), "worker-c"));
+    let third = claim_as(
+        &c,
+        WORKER_TOKEN,
+        &module_headers("worker-c", "Mathlib"),
+        Code::OK,
+    )
+    .await;
+    assert_eq!(third["lease"]["attempt"], 3);
+    let (code, _, completed) = send_json(
+        &c,
+        Method::POST,
+        "/v1/complete",
+        Some(WORKER_TOKEN),
+        Some(make_receipt(&third, "infra_fault", Some("environment"))),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(completed["status"], "completed");
+}
+
+#[tokio::test]
+async fn required_modules_validate_and_cannot_upgrade_a_legacy_replay() {
+    let td = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(td.path(), KEY_V1, None));
+    let mut payload = sample_lean_payload(
+        "module-validation",
+        "lean4:l1",
+        "import Mathlib\ntheorem goal : True := by trivial\n",
+        false,
+        None,
+    );
+    for modules in [
+        json!(["Other"]),
+        json!(["../Mathlib"]),
+        json!(["Mathlib", "bad-name"]),
+    ] {
+        payload["required_modules"] = modules;
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/enqueue-lean",
+            Some(HOST_TOKEN),
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(code, Code::BAD_REQUEST);
+    }
+    payload.as_object_mut().unwrap().remove("required_modules");
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(
+        claim_as(&router, WORKER_TOKEN, &[], Code::OK).await["lease"]["attempt"],
+        1
+    );
+    payload["required_modules"] = json!(["Mathlib"]);
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(code, Code::CONFLICT);
+}
+
+#[tokio::test]
+async fn declared_modules_preserve_anti_self_and_legacy_plan_is_unaware() {
+    let td = tempfile::tempdir().unwrap();
+    let state = Arc::new(Mutex::new(MockHostState::default()));
+    let alice = "pmt_alice_module_test_0123456789abcdef";
+    let bob = "pmt_bob_module_test_0123456789abcdef";
+    {
+        let mut st = state.lock().unwrap();
+        st.tokens.insert(
+            alice.into(),
+            ("alice".into(), vec!["trusted_verifier".into()]),
+        );
+        st.tokens
+            .insert(bob.into(), ("bob".into(), vec!["trusted_verifier".into()]));
+    }
+    let cfg = unified_test_app(td.path(), spawn_mock_host(state).await, 0, false);
+    let internal = build_internal_router(cfg.clone());
+    let worker = build_worker_router(cfg);
+    for token in [alice, bob] {
+        let probe = claim_as(&worker, token, &[], Code::OK).await;
+        assert!(probe["request"]["request_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("probe-"));
+        let (code, _, _) = send_json(
+            &worker,
+            Method::POST,
+            "/v1/complete",
+            Some(token),
+            Some(make_receipt(&probe, "passed", None)),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
+    let mut payload = sample_lean_payload(
+        "self-module-job",
+        "lean4:l1",
+        "import Mathlib\ntheorem goal : True := by trivial\n",
+        false,
+        Some("alice"),
+    );
+    payload["required_modules"] = json!(["Mathlib"]);
+    let (code, _, _) = send_json(
+        &internal,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let alice_id = pat_worker_id(alice);
+    let bob_id = pat_worker_id(bob);
+    assert!(claim_as(
+        &worker,
+        alice,
+        &module_headers(&alice_id, "Mathlib"),
+        Code::OK
+    )
+    .await
+    .is_null());
+    assert!(claim_as(&worker, bob, &[], Code::OK).await.is_null());
+    let headers = module_headers(&bob_id, "Mathlib");
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/draft/plan",
+        Some(bob),
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::NO_CONTENT);
+    assert_eq!(
+        claim_as(&worker, bob, &headers, Code::OK).await["request"]["request_id"],
+        "self-module-job"
+    );
+}
+
+#[tokio::test]
+async fn resource_and_module_filters_apply_together_before_lease() {
+    let td = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(td.path(), KEY_V1, None));
+    for (id, module) in [
+        ("needs-mathlib", "Mathlib"),
+        ("needs-submodule", "Init.Data"),
+        ("eligible-init", "Init"),
+    ] {
+        let mut payload = sample_lean_payload(
+            id,
+            "lean4:l1",
+            &format!("import {module}\ntheorem goal : True := by trivial\n"),
+            false,
+            None,
+        );
+        payload["allowed_imports"] = json!([module]);
+        payload["required_modules"] = json!([module]);
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/enqueue-lean",
+            Some(HOST_TOKEN),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
+    let headers = module_headers("worker-1", "Mathlib,Init");
+    // A forged header on the legacy endpoint cannot lease a declared job.
+    let (code, _, legacy) = send_req(
+        &router,
+        Method::POST,
+        "/v1/claim",
+        Some(WORKER_TOKEN),
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(legacy.is_null());
+    let report = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"no-mathlib-1","mathlib":false});
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(report),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, claim) = send_req(
+        &router,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(WORKER_TOKEN),
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(claim["request"]["request_id"], "eligible-init");
+    for id in ["needs-mathlib", "needs-submodule"] {
+        let (code, _, status) = send_json(
+            &router,
+            Method::POST,
+            "/v1/status",
+            Some(HOST_TOKEN),
+            Some(json!({"request_id":id})),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(status["attempts"], 0);
+    }
+}
+
+#[tokio::test]
+async fn legacy_local_job_without_sidecar_can_use_non_mathlib_capacity() {
+    let td = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(td.path(), KEY_V1, None));
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue",
+        Some(HOST_TOKEN),
+        Some(sample_job("local-no-sidecar", 'a')),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let report = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"no-mathlib-1","mathlib":false});
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(report),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, claim) = send_json(
+        &router,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(WORKER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(claim["request"]["request_id"], "local-no-sidecar");
 }
 
 #[tokio::test]

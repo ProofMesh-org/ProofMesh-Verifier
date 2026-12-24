@@ -84,7 +84,13 @@ pub async fn draft_enroll(
     })))
 }
 
-pub async fn draft_plan(State(cfg): State<App>, headers: HeaderMap) -> Result<Response, ApiError> {
+pub async fn draft_plan(
+    State(cfg): State<App>,
+    mut headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    // Legacy plans cannot attest to installed modules, even if a client
+    // supplies a forged native claim header.
+    headers.remove("x-pm-lean-modules");
     let identity = cfg
         .auth
         .authenticate_worker(&headers, false)

@@ -81,6 +81,9 @@ fn test_cfg(
         environment: environment.map(ToOwned::to_owned),
         plans: Some(plans),
         local_lean: None,
+        verified_modules: std::sync::Mutex::new(BTreeSet::new()),
+        configured_modules: BTreeSet::new(),
+        modules_measured: AtomicBool::new(true),
         specialized: None,
         poll_interval: Duration::from_millis(50),
         wait_secs: 0,
@@ -992,6 +995,7 @@ fn local_lean_config_rejects_partial_or_invalid_and_accepts_full_baseline() {
         source: "import Mathlib\ntheorem goal : True := by trivial\n".into(),
         signatures: vec!["theorem goal : True".into()],
         allowed_imports: Some(["Mathlib".to_owned()].into_iter().collect()),
+        required_modules: BTreeSet::new(),
         target_module: None,
         allow_sorry: false,
     };
@@ -1023,6 +1027,7 @@ fn local_lean_config_rejects_partial_or_invalid_and_accepts_full_baseline() {
         source: "import Mathlib\ntheorem goal : True := by trivial\n".into(),
         signatures: vec!["theorem goal : True".into()],
         allowed_imports: Some(["Mathlib".to_owned()].into_iter().collect()),
+        required_modules: BTreeSet::new(),
         target_module: None,
         allow_sorry: false,
     });
@@ -1372,6 +1377,7 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         source: src.into(),
         signatures: vec!["theorem goal : True".into()],
         allowed_imports: BTreeSet::new(),
+        required_modules: BTreeSet::new(),
         lake: None,
         target_module: None,
         lean: ok_stub,
@@ -1387,8 +1393,13 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         allow_sorry: false,
     };
     let stop = AtomicBool::new(false);
-    let (outcome, class, detail) = dispatch_plan(Plan::Lean(plan), &req, &cfg, &stop);
-    assert_eq!((outcome, class), (Outcome::Passed, None), "{detail:?}");
+    let res = dispatch_plan(Plan::Lean(plan), &req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::Passed, None, false),
+        "{:?}",
+        res.detail
+    );
 
     // Stub 2: OOM abort -> FailureClass::ResourceLimit (NOT Environment).
     let oom_stub = dir.path().join("lean-oom.sh");
@@ -1403,6 +1414,7 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         source: src.into(),
         signatures: vec!["theorem goal : True".into()],
         allowed_imports: BTreeSet::new(),
+        required_modules: BTreeSet::new(),
         lake: None,
         target_module: None,
         lean: oom_stub,
@@ -1417,11 +1429,16 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         mathlib_required: false,
         allow_sorry: false,
     };
-    let (outcome, class, detail) = dispatch_plan(Plan::Lean(oom_plan), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(oom_plan), &req, &cfg, &stop);
     assert_eq!(
-        (outcome, class),
-        (Outcome::InfraFault, Some(FailureClass::ResourceLimit)),
-        "{detail:?}"
+        (res.outcome, res.failure, res.withdraw_modules),
+        (
+            Outcome::InfraFault,
+            Some(FailureClass::ResourceLimit),
+            false
+        ),
+        "{:?}",
+        res.detail
     );
 
     // Stub 3: Timeout -> FailureClass::Timeout (NOT Environment).
@@ -1433,6 +1450,7 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         source: src.into(),
         signatures: vec!["theorem goal : True".into()],
         allowed_imports: BTreeSet::new(),
+        required_modules: BTreeSet::new(),
         lake: None,
         target_module: None,
         lean: slow_stub,
@@ -1447,12 +1465,204 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         mathlib_required: false,
         allow_sorry: false,
     };
-    let (outcome, class, detail) = dispatch_plan(Plan::Lean(slow_plan), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(slow_plan), &req, &cfg, &stop);
     assert_eq!(
-        (outcome, class),
-        (Outcome::InfraFault, Some(FailureClass::Timeout)),
-        "{detail:?}"
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::InfraFault, Some(FailureClass::Timeout), false),
+        "{:?}",
+        res.detail
     );
+}
+
+#[test]
+fn trusted_modules_are_measured_and_rechecked_after_a_failed_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = b"{\"packages\":[]}";
+    let manifest_sha = hex::encode(Sha256::digest(manifest));
+    let rev = "c".repeat(40);
+    let toolchain = "leanprover/lean4:v4.36.0";
+    fs::write(root.join("lean-toolchain"), toolchain).unwrap();
+    fs::write(root.join("lake-manifest.json"), manifest).unwrap();
+    fs::write(root.join(".proofmesh-revision"), &rev).unwrap();
+    let lean = root.join("lean");
+    fs::write(
+        &lean,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'Lean (version 4.36.0, test)'; exit 0; fi
+source=$(cat)
+case "$source" in
+  *"import Missing.Module"*) echo '<stdin>:1:1: error: missing module'; exit 1 ;;
+  *"theorem goal"*)
+    if [ -e missing_axiom ]; then
+      echo 'ProofMeshSelfcheckLean:4.36.0'
+      exit 0
+    fi
+    if [ -e reject ]; then
+      if [ -e race ]; then : > lost; fi
+      echo '<stdin>:1:1: error: rejected proof'
+      echo 'ProofMeshSelfcheckLean:4.36.0'
+      exit 1
+    fi
+    echo "'goal' does not depend on any axioms"
+    ;;
+  *)
+    if [ -e slow ]; then sleep 3; fi
+    if [ -e oom ]; then echo 'INTERNAL PANIC: out of memory' >&2; exit 134; fi
+    if [ -e lost ]; then echo '<stdin>:1:1: error: missing module'; exit 1; fi
+    echo "'proofMeshSelfcheck' does not depend on any axioms"
+    ;;
+esac
+echo 'ProofMeshSelfcheckLean:4.36.0'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&lean, fs::Permissions::from_mode(0o755)).unwrap();
+    let local = LocalLeanConfig {
+        lean: lean.clone(),
+        lake: None,
+        directory: root.to_owned(),
+        revision: rev.clone(),
+        toolchain: toolchain.into(),
+        manifest_sha256: manifest_sha.clone(),
+        timeout_secs: 5,
+        memory_mb: 1024,
+        memory_explicit: false,
+        threads: 1,
+        threads_explicit: false,
+    };
+    let configured = BTreeSet::from(["Toy.Base".into(), "Missing.Module".into()]);
+    assert_eq!(
+        super::modules::measure(&local, &configured, &AtomicBool::new(false)),
+        BTreeSet::from(["Toy.Base".into()])
+    );
+    let source = "import Toy.Base\ntheorem goal : True := by trivial\n";
+    let req = Request {
+        capability: "lean4:l1".into(),
+        environment_id: "lean436".into(),
+        content_sha256: hex::encode(Sha256::digest(source.as_bytes())),
+        ..sample_req("lean4:l1", source.as_bytes())
+    };
+    let mut cfg = test_cfg(root.to_owned(), Some("lean4:l1"), Some("lean436"), None);
+    cfg.plans = None;
+    cfg.verified_modules =
+        std::sync::Mutex::new(BTreeSet::from(["Toy.Base".into(), "Other.Base".into()]));
+    cfg.local_lean = Some(local);
+    let plan = || LeanPlan {
+        request: req.clone(),
+        source: source.into(),
+        signatures: vec!["theorem goal : True".into()],
+        allowed_imports: BTreeSet::from(["Toy.Base".into()]),
+        required_modules: BTreeSet::from(["Toy.Base".into()]),
+        lake: None,
+        target_module: None,
+        lean: lean.clone(),
+        directory: root.to_owned(),
+        revision: rev.clone(),
+        toolchain: toolchain.into(),
+        manifest_sha256: manifest_sha.clone(),
+        timeout_secs: 5,
+        memory_mb: 1024,
+        threads: 1,
+        threads_explicit: false,
+        mathlib_required: false,
+        allow_sorry: false,
+    };
+    let stop = AtomicBool::new(false);
+    assert!(validate_lean_plan(&plan(), &req, &cfg));
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::Passed, None, false),
+        "{:?}",
+        res.detail
+    );
+    // Source-specific guard EnvFault (@[simp]) must not withdraw healthy modules.
+    let simp_source = "import Toy.Base\n-- @[simp]\ntheorem goal : True := by trivial\n";
+    let simp_req = Request {
+        content_sha256: hex::encode(Sha256::digest(simp_source.as_bytes())),
+        ..req.clone()
+    };
+    let mut simp_plan = plan();
+    simp_plan.request = simp_req.clone();
+    simp_plan.source = simp_source.into();
+    let res = dispatch_plan(Plan::Lean(simp_plan), &simp_req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::InfraFault, Some(FailureClass::Environment), false),
+        "{:?}",
+        res.detail
+    );
+    // Post-guard EnvFault (e.g. missing axiom report) with healthy modules must not withdraw.
+    fs::write(root.join("missing_axiom"), "").unwrap();
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::InfraFault, Some(FailureClass::Environment), false),
+        "{:?}",
+        res.detail
+    );
+    fs::remove_file(root.join("missing_axiom")).unwrap();
+    fs::write(root.join("reject"), "").unwrap();
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::Failed, Some(FailureClass::ProofRejected), false),
+        "{:?}",
+        res.detail
+    );
+    fs::write(root.join("race"), "").unwrap();
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::InfraFault, Some(FailureClass::Environment), true),
+        "{:?}",
+        res.detail
+    );
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::InfraFault, Some(FailureClass::Environment), true),
+        "{:?}",
+        res.detail
+    );
+    fs::remove_file(root.join("lost")).unwrap();
+    fs::write(root.join("slow"), "").unwrap();
+    let mut timed = plan();
+    timed.timeout_secs = 1;
+    let res = dispatch_plan(Plan::Lean(timed), &req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (Outcome::InfraFault, Some(FailureClass::Timeout), false),
+        "{:?}",
+        res.detail
+    );
+    fs::remove_file(root.join("slow")).unwrap();
+    fs::write(root.join("oom"), "").unwrap();
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (
+            Outcome::InfraFault,
+            Some(FailureClass::ResourceLimit),
+            false
+        ),
+        "{:?}",
+        res.detail
+    );
+    fs::remove_file(root.join("oom")).unwrap();
+    let mut bad = plan();
+    bad.required_modules.insert("Other.Module".into());
+    assert!(!validate_lean_plan(&bad, &req, &cfg));
+    cfg.verified_modules.lock().unwrap().remove("Toy.Base");
+    assert!(!validate_lean_plan(&plan(), &req, &cfg));
+    assert!(cfg.verified_modules.lock().unwrap().contains("Other.Base"));
+    cfg.verified_modules
+        .lock()
+        .unwrap()
+        .insert("Toy.Base".into());
+    cfg.environment = Some("other".into());
+    assert!(!validate_lean_plan(&plan(), &req, &cfg));
 }
 
 #[test]

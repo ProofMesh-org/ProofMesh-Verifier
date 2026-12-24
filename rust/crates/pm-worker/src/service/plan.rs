@@ -76,6 +76,7 @@ pub(super) struct LeanPlan {
     pub(super) source: String,
     pub(super) signatures: Vec<String>,
     pub(super) allowed_imports: BTreeSet<String>,
+    pub(super) required_modules: BTreeSet<String>,
     pub(super) lake: Option<PathBuf>,
     pub(super) target_module: Option<String>,
     pub(super) lean: PathBuf,
@@ -132,6 +133,7 @@ impl<'de> Deserialize<'de> for LeanPlan {
             source: wire.source,
             signatures: wire.signatures,
             allowed_imports,
+            required_modules: BTreeSet::new(),
             lake: wire.lake,
             target_module: wire.target_module,
             lean: wire.lean,
@@ -165,6 +167,8 @@ pub(super) struct RemoteLeanPayload {
     pub(super) signatures: Vec<String>,
     #[serde(default)]
     pub(super) allowed_imports: Option<BTreeSet<String>>,
+    #[serde(default)]
+    pub(super) required_modules: BTreeSet<String>,
     #[serde(default)]
     pub(super) target_module: Option<String>,
     #[serde(default)]
@@ -205,6 +209,7 @@ impl LocalLeanConfig {
             source: payload.source,
             signatures: payload.signatures,
             allowed_imports,
+            required_modules: payload.required_modules,
             lake: self.lake.clone(),
             target_module: payload.target_module,
             lean: self.lean.clone(),
@@ -258,7 +263,25 @@ pub(super) fn validate_lean_plan(plan: &LeanPlan, request: &Request, cfg: &Servi
     let Some(lane) = LeanLane::from_scope(&request.capability, &request.environment_id) else {
         return false;
     };
-    plan.request == *request
+    let modules_bound = plan.required_modules.is_empty()
+        || (request.capability == "lean4:l1"
+            && cfg.environment.as_deref() == Some(request.environment_id.as_str())
+            && plan.required_modules.is_subset(&plan.allowed_imports)
+            && plan.required_modules.is_subset(
+                &cfg.verified_modules
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            )
+            && cfg.local_lean.as_ref().is_some_and(|local| {
+                plan.lean == local.lean
+                    && plan.lake == local.lake
+                    && plan.directory == local.directory
+                    && plan.revision == local.revision
+                    && plan.toolchain == local.toolchain
+                    && plan.manifest_sha256 == local.manifest_sha256
+            }));
+    modules_bound
+        && plan.request == *request
         && lane.valid_target(plan.target_module.as_deref(), &plan.signatures)
         && (if lane.is_l1_family() {
             cfg.specialized.is_none() && (lane.is_draft() || !plan.allow_sorry)
@@ -316,11 +339,67 @@ fn detail_from_diagnostic(diag: &str) -> Option<String> {
     Some(trimmed[..end].to_owned())
 }
 
-fn execute_lean(
-    plan: &LeanPlan,
-    cfg: &ServiceConfig,
-    cancel: &AtomicBool,
-) -> (Outcome, Option<FailureClass>, Option<String>) {
+fn check_required(
+    verifier: &Verifier<'_>,
+    required: &[&str],
+    stop: &AtomicBool,
+) -> Result<(), FailureClass> {
+    if required.is_empty() {
+        return Ok(());
+    }
+    let start = Instant::now();
+    for chunk in required.chunks(pm_executor::guard::MAX_COMMUNITY_IMPORTS) {
+        let timeout = verifier.limits.timeout.saturating_sub(start.elapsed());
+        if timeout.is_zero() {
+            return Err(FailureClass::Timeout);
+        }
+        let probe = Verifier {
+            lean: verifier.lean,
+            lake: verifier.lake,
+            directory: verifier.directory,
+            workspace_lock: verifier.workspace_lock,
+            baseline: verifier.baseline,
+            memory_mb: verifier.memory_mb,
+            threads: verifier.threads,
+            limits: Limits {
+                timeout,
+                ..verifier.limits
+            },
+        };
+        probe
+            .check_environment_diagnostic(chunk, stop)
+            .map_err(|(class, diagnostic)| failure_class_for_non_diag(Some(class), &diagnostic))?;
+    }
+    Ok(())
+}
+
+pub(super) struct DispatchOutcome {
+    pub(super) outcome: Outcome,
+    pub(super) failure: Option<FailureClass>,
+    pub(super) detail: Option<String>,
+    pub(super) withdraw_modules: bool,
+}
+
+impl DispatchOutcome {
+    pub(super) fn new(
+        outcome: Outcome,
+        failure: Option<FailureClass>,
+        detail: Option<String>,
+    ) -> Self {
+        Self {
+            outcome,
+            failure,
+            detail,
+            withdraw_modules: false,
+        }
+    }
+
+    pub(super) fn env_fault(detail: Option<String>) -> Self {
+        Self::new(Outcome::InfraFault, Some(FailureClass::Environment), detail)
+    }
+}
+
+fn execute_lean(plan: &LeanPlan, cfg: &ServiceConfig, cancel: &AtomicBool) -> DispatchOutcome {
     let verifier = Verifier {
         lean: &plan.lean,
         lake: plan.lake.as_deref(),
@@ -339,6 +418,15 @@ fn execute_lean(
             address_space_bytes: pm_executor::UNLIMITED_ADDRESS_SPACE,
         },
     };
+    let required: Vec<&str> = plan.required_modules.iter().map(String::as_str).collect();
+    if let Err(class) = check_required(&verifier, &required, cancel) {
+        return DispatchOutcome {
+            outcome: Outcome::InfraFault,
+            failure: Some(class),
+            detail: None,
+            withdraw_modules: class == FailureClass::Environment,
+        };
+    }
     let signatures = plan
         .signatures
         .iter()
@@ -354,14 +442,14 @@ fn execute_lean(
         == Some(LeanLane::Closure)
     {
         let Some(cache_path) = closure_cache_path() else {
-            return (Outcome::InfraFault, Some(FailureClass::Environment), None);
+            return DispatchOutcome::env_fault(None);
         };
         if verifier
             .baseline
             .validate_deployed(verifier.directory)
             .is_err()
         {
-            return (Outcome::InfraFault, Some(FailureClass::Environment), None);
+            return DispatchOutcome::env_fault(None);
         }
         return match pm_executor::closure::verify(&verifier, &module, &cache_path, cancel) {
             Ok(result)
@@ -369,13 +457,13 @@ fn execute_lean(
                     && result.verdict.guard_ok
                     && result.verdict.compiler_checked =>
             {
-                (
+                DispatchOutcome::new(
                     Outcome::Passed,
                     None,
                     Some(format!("sha256:{}", result.artifacts_sha256)),
                 )
             }
-            Ok(result) => (
+            Ok(result) => DispatchOutcome::new(
                 Outcome::InfraFault,
                 Some(failure_class_for_non_diag(
                     result.verdict.execution_class,
@@ -383,33 +471,53 @@ fn execute_lean(
                 )),
                 detail_from_diagnostic(&result.verdict.diagnostic),
             ),
-            Err(_) => (Outcome::InfraFault, Some(FailureClass::Environment), None),
+            Err(_) => DispatchOutcome::env_fault(None),
         };
     }
     if let Some(specialized) = &cfg.specialized {
-        return specialized.execute(verifier, &module, &plan.request, cancel);
+        let (outcome, failure, detail) =
+            specialized.execute(verifier, &module, &plan.request, cancel);
+        return DispatchOutcome::new(outcome, failure, detail);
     }
     if plan.allow_sorry {
         let result = verifier.verify_template(&module, cancel);
         let detail = detail_from_diagnostic(&result.diagnostic);
         if result.elaborated && result.guard_ok && result.compiler_checked {
-            (Outcome::Passed, None, None)
+            DispatchOutcome::new(Outcome::Passed, None, None)
         } else if result.execution_class == Some(ExecutionClass::LeanDiag) {
-            (Outcome::Failed, Some(FailureClass::ProofRejected), detail)
+            DispatchOutcome::new(Outcome::Failed, Some(FailureClass::ProofRejected), detail)
         } else {
             let class = failure_class_for_non_diag(result.execution_class, &result.diagnostic);
-            (Outcome::InfraFault, Some(class), detail)
+            DispatchOutcome::new(Outcome::InfraFault, Some(class), detail)
         }
     } else {
         let result = verifier.verify(&module, cancel);
         let detail = detail_from_diagnostic(&result.diagnostic);
         if result.ok && result.guard_ok && result.compiler_checked {
-            (Outcome::Passed, None, None)
+            DispatchOutcome::new(Outcome::Passed, None, None)
         } else if result.counts_toward_job_outcome() {
-            (Outcome::Failed, Some(FailureClass::ProofRejected), detail)
+            if let Err(class) = check_required(&verifier, &required, cancel) {
+                DispatchOutcome {
+                    outcome: Outcome::InfraFault,
+                    failure: Some(class),
+                    detail: None,
+                    withdraw_modules: class == FailureClass::Environment,
+                }
+            } else {
+                DispatchOutcome::new(Outcome::Failed, Some(FailureClass::ProofRejected), detail)
+            }
         } else {
             let class = failure_class_for_non_diag(result.execution_class, &result.diagnostic);
-            (Outcome::InfraFault, Some(class), detail)
+            let withdraw_modules = class == FailureClass::Environment
+                && result.guard_ok
+                && !required.is_empty()
+                && check_required(&verifier, &required, cancel) == Err(FailureClass::Environment);
+            DispatchOutcome {
+                outcome: Outcome::InfraFault,
+                failure: Some(class),
+                detail,
+                withdraw_modules,
+            }
         }
     }
 }
@@ -765,19 +873,19 @@ pub(super) fn dispatch_plan(
     request: &Request,
     cfg: &ServiceConfig,
     cancel: &AtomicBool,
-) -> (Outcome, Option<FailureClass>, Option<String>) {
+) -> DispatchOutcome {
     if plan.request() != request {
-        return (Outcome::InfraFault, Some(FailureClass::Environment), None);
+        return DispatchOutcome::env_fault(None);
     }
     match plan {
         Plan::Lean(p) if validate_lean_plan(&p, request, cfg) => execute_lean(&p, cfg, cancel),
         Plan::Runner(p) => match validate_runner_plan(&p, request, cfg) {
             Some(program) => {
                 let (o, f) = execute_runner(&p, &program, cfg.runner_max_mem_bytes, cancel);
-                (o, f, None)
+                DispatchOutcome::new(o, f, None)
             }
-            None => (Outcome::InfraFault, Some(FailureClass::Environment), None),
+            None => DispatchOutcome::env_fault(None),
         },
-        _ => (Outcome::InfraFault, Some(FailureClass::Environment), None),
+        _ => DispatchOutcome::env_fault(None),
     }
 }

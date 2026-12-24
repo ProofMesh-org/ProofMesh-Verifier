@@ -112,6 +112,13 @@ pub fn valid_module_name(name: &str) -> bool {
         })
 }
 
+/// Bounds the exact comma-separated module declaration shared by the L1 scheduler.
+pub fn valid_required_modules(modules: &std::collections::BTreeSet<String>) -> bool {
+    modules.len() <= 128
+        && modules.iter().map(String::len).sum::<usize>() + modules.len().saturating_sub(1) <= 8192
+        && modules.iter().all(|m| valid_module_name(m))
+}
+
 #[cfg(test)]
 mod tests {
     use super::LeanLane::*;

@@ -323,6 +323,7 @@ impl WorkerRegistry {
             source,
             signatures: vec![signature],
             allowed_imports: Some(BTreeSet::from(["Mathlib".into()])),
+            required_modules: Default::default(),
             target_module: None,
             allow_sorry: false,
             submitter_member_id: None,

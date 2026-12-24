@@ -4,19 +4,21 @@
 //! Lean lanes consume data-only payloads and ignore any same-host plans.
 //! Periodic `/v1/renew` keeps leases alive during long Lean or Runner jobs.
 mod lanes;
+mod modules;
 mod plan;
 #[cfg(test)]
 mod tests;
 
 use self::plan::{
-    dispatch_plan, is_safe_abs_path, load_plan, LocalLeanConfig, Plan, RemoteLeanPayload,
-    DEFAULT_LEAN_MEMORY_MB, DEFAULT_LEAN_TIMEOUT_SECS, MAX_LEAN_MEMORY_MB, MAX_LEAN_THREADS,
-    MAX_REMOTE_PAYLOAD_BYTES, MIN_LEAN_MEMORY_MB, MIN_LEAN_THREADS,
+    dispatch_plan, is_safe_abs_path, load_plan, DispatchOutcome, LocalLeanConfig, Plan,
+    RemoteLeanPayload, DEFAULT_LEAN_MEMORY_MB, DEFAULT_LEAN_TIMEOUT_SECS, MAX_LEAN_MEMORY_MB,
+    MAX_LEAN_THREADS, MAX_REMOTE_PAYLOAD_BYTES, MIN_LEAN_MEMORY_MB, MIN_LEAN_THREADS,
 };
-use pm_executor::capacity::{MemoryPressure, MemorySample, ReservationLedger, ResourceNeed};
+use pm_executor::capacity::{
+    AdmissionError, MemoryPressure, MemorySample, ReservationLedger, ResourceNeed,
+};
 use pm_verifier_contract::protocol::{
-    is_valid_identifier, is_valid_sha256_hex, ExecutionLease, FailureClass, Outcome, Receipt,
-    Request,
+    is_valid_identifier, is_valid_sha256_hex, ExecutionLease, Outcome, Receipt, Request,
 };
 use reqwest::blocking::Client;
 use serde::Deserialize;
@@ -286,6 +288,9 @@ struct ServiceConfig {
     environment: Option<String>,
     plans: Option<PathBuf>,
     local_lean: Option<LocalLeanConfig>,
+    verified_modules: std::sync::Mutex<BTreeSet<String>>,
+    configured_modules: BTreeSet<String>,
+    modules_measured: AtomicBool,
     specialized: Option<lanes::Specialized>,
     poll_interval: Duration,
     wait_secs: u64,
@@ -382,6 +387,20 @@ impl ServiceConfig {
             }
         }
         let local_lean = parse_local_lean_config(optional_env_var)?;
+        let configured_modules =
+            modules::parse(optional_env_var("PM_VERIFY_LEAN_MODULES")?.as_deref())?;
+        if !configured_modules.is_empty() {
+            if capability.as_deref() != Some("lean4:l1") || environment.is_none() {
+                return Err(ServiceError::Config(
+                    "PM_VERIFY_LEAN_MODULES requires an explicit lean4:l1 environment",
+                ));
+            }
+            if plans.is_some() || local_lean.is_none() {
+                return Err(ServiceError::Config(
+                    "PM_VERIFY_LEAN_MODULES requires a local Lean baseline without plans",
+                ));
+            }
+        }
         let specialized = lanes::Specialized::load(
             capability.as_deref(),
             environment.as_deref(),
@@ -492,6 +511,9 @@ impl ServiceConfig {
             environment,
             plans,
             local_lean,
+            verified_modules: std::sync::Mutex::new(BTreeSet::new()),
+            configured_modules,
+            modules_measured: AtomicBool::new(false),
             specialized,
             poll_interval: Duration::from_millis(poll_ms),
             wait_secs,
@@ -1633,6 +1655,63 @@ fn tick(
             return Ok(TickOutcome::Paused);
         }
     };
+    if !cfg.modules_measured.load(Ordering::Acquire) && !cfg.configured_modules.is_empty() {
+        let local = cfg
+            .local_lean
+            .as_ref()
+            .ok_or(ServiceError::Config("missing Lean baseline"))?;
+        // Reserve the largest probe before launching any compiler. Explicit ceilings remain binding.
+        let mut configured = cfg.configured_modules.clone();
+        let is_mathlib = modules::needs_mathlib;
+        if configured.iter().any(|n| is_mathlib(n)) && !local.memory_explicit {
+            let need = pm_executor::resources::lean_need(
+                local.threads,
+                local.memory_mb.max(plan::MATHLIB_LEAN_MEMORY_MB),
+                budget.cpu_millis,
+            );
+            let exceeds_static = need
+                .memory_bytes
+                .saturating_add(pm_executor::capacity::DEFAULT_SAFETY_MARGIN_BYTES)
+                > budget.memory_bytes;
+            if exceeds_static {
+                configured.retain(|n| !is_mathlib(n));
+            } else if let Err(err) = reservation.adjust(need, sample.available_bytes) {
+                match err {
+                    AdmissionError::Cpu | AdmissionError::Memory => {
+                        configured.retain(|n| !is_mathlib(n));
+                    }
+                    _ => {
+                        drop(reservation);
+                        if announce_capacity(
+                            client,
+                            cfg,
+                            0,
+                            &format!("local resource reservation unavailable: {err:?}"),
+                            shutdown,
+                        )?
+                        .is_none()
+                        {
+                            return Ok(TickOutcome::Stopped);
+                        }
+                        return Ok(TickOutcome::Paused);
+                    }
+                }
+            }
+        }
+        let verified =
+            modules::measure_until_shutdown(local, &configured, shutdown, &cfg.heartbeat_file);
+        if shutdown.phase() != ShutdownPhase::Running {
+            return Ok(TickOutcome::Stopped);
+        }
+        *cfg.verified_modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = verified;
+        cfg.modules_measured.store(true, Ordering::Release);
+        // Re-sample after potentially lengthy compiler probes.
+        touch_heartbeat(&cfg.heartbeat_file);
+        drop(reservation);
+        return tick(client, renew_client, cfg, shutdown, long_poll);
+    }
     let Some(capacity_reply) = announce_capacity(client, cfg, 1, "ready", shutdown)? else {
         return Ok(TickOutcome::Stopped);
     };
@@ -1657,6 +1736,24 @@ fn tick(
         .map_err(|_| ServiceError::Config("invalid complete endpoint"))?;
 
     let mut claim = scoped_request(client.post(claim_url), cfg);
+    let modules_header = modules::header(
+        &cfg.verified_modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    if !modules_header.is_empty() {
+        claim = claim
+            .header(
+                "x-pm-capability",
+                cfg.capability.as_deref().unwrap_or_default(),
+            )
+            .header(
+                "x-pm-environment",
+                cfg.environment.as_deref().unwrap_or_default(),
+            )
+            .header("x-pm-worker-id", &cfg.worker_id)
+            .header("x-pm-lean-modules", modules_header);
+    }
     if let Some(name) = cfg.display_name_header.lock().unwrap().as_ref() {
         claim = claim.header("x-pm-display-name-hex", name);
     }
@@ -1858,14 +1955,11 @@ fn tick(
             }
             reservation
                 .adjust(need, fresh.available_bytes)
-                .map_err(|err| {
-                    use pm_executor::capacity::AdmissionError;
-                    match err {
-                        AdmissionError::Cpu | AdmissionError::Memory => {
-                            (true, "task exceeds static budget")
-                        }
-                        _ => (false, "insufficient dynamic headroom"),
+                .map_err(|err| match err {
+                    AdmissionError::Cpu | AdmissionError::Memory => {
+                        (true, "task exceeds static budget")
                     }
+                    _ => (false, "insufficient dynamic headroom"),
                 })
         });
     if let Err((permanent, why)) = admission {
@@ -1944,10 +2038,25 @@ fn tick(
     }
     // Dispatch is synchronous through process-group termination and wait.
     // No task RSS is attributed from a shared cgroup sample.
-    let (outcome, failure, detail) = match plan {
-        Some(plan) => dispatch_plan(plan, &request, cfg, &control.cancel),
-        None => (Outcome::InfraFault, Some(FailureClass::Environment), None),
+    let used_modules = match &plan {
+        Some(Plan::Lean(p)) => p.required_modules.clone(),
+        _ => BTreeSet::new(),
     };
+    let DispatchOutcome {
+        outcome,
+        failure,
+        detail,
+        withdraw_modules,
+    } = match plan {
+        Some(plan) => dispatch_plan(plan, &request, cfg, &control.cancel),
+        None => DispatchOutcome::env_fault(None),
+    };
+    if withdraw_modules && !used_modules.is_empty() {
+        cfg.verified_modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|name| !used_modules.contains(name));
+    }
     drop(reservation);
 
     // Pre-complete checks run while the renewer stays alive.

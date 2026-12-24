@@ -164,6 +164,11 @@ pub struct AttemptRecord {
     pub recorded_at: u64,
 }
 
+fn valid_requirements(request: &Request, modules: &BTreeSet<String>) -> bool {
+    modules.is_empty()
+        || (request.capability == "lean4:l1" && crate::lean::valid_required_modules(modules))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResourceLease {
@@ -184,6 +189,8 @@ struct Decline {
 pub struct JobRecord {
     pub enqueue_seq: u64,
     pub request: Request,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub required_modules: BTreeSet<String>,
     pub state: JobState,
     pub attempts: u32,
     #[serde(default)]
@@ -276,6 +283,8 @@ pub enum CompleteResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JobStatusView {
     pub request: Request,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub required_modules: BTreeSet<String>,
     pub state: JobState,
     pub attempts: u32,
     pub max_attempts: u32,
@@ -344,6 +353,11 @@ impl QueueState {
             job.request
                 .validate()
                 .map_err(|e| QueueError::CorruptState(format!("job '{key}': {e}")))?;
+            if !valid_requirements(&job.request, &job.required_modules) {
+                return Err(QueueError::CorruptState(format!(
+                    "job '{key}' invalid required_modules"
+                )));
+            }
             if key != &job.request.request_id {
                 return Err(QueueError::CorruptState(format!(
                     "job key '{key}' does not match request_id '{}'",
@@ -512,9 +526,20 @@ impl QueueState {
     }
 
     pub fn enqueue(&mut self, request: Request) -> Result<EnqueueResult, QueueError> {
+        self.enqueue_with_required_modules(request, BTreeSet::new())
+    }
+
+    pub fn enqueue_with_required_modules(
+        &mut self,
+        request: Request,
+        required_modules: BTreeSet<String>,
+    ) -> Result<EnqueueResult, QueueError> {
         request.validate()?;
+        if !valid_requirements(&request, &required_modules) {
+            return Err(QueueError::Protocol("invalid required_modules".into()));
+        }
         if let Some(existing) = self.jobs.get(&request.request_id) {
-            if existing.request == request {
+            if existing.request == request && existing.required_modules == required_modules {
                 return Ok(EnqueueResult::Replayed {
                     request_id: existing.request.request_id.clone(),
                     enqueue_seq: existing.enqueue_seq,
@@ -536,6 +561,7 @@ impl QueueState {
             JobRecord {
                 enqueue_seq: seq,
                 request,
+                required_modules,
                 state: JobState::Queued,
                 attempts: 0,
                 active_lease: None,
@@ -629,7 +655,7 @@ impl QueueState {
     /// expired lease to reap or a queued job matching `capabilities`. Used by
     /// transports to skip a durable rewrite on an empty claim.
     pub fn claim_has_work(&self, capabilities: &[String], now: u64) -> bool {
-        self.claim_has_work_filtered(capabilities, now, |_| true)
+        self.claim_has_work_filtered(capabilities, now, |job| job.required_modules.is_empty())
     }
 
     /// Claim the oldest queued job matching `capabilities` and `allow`.
@@ -719,7 +745,7 @@ impl QueueState {
         lease_ttl: u64,
     ) -> Result<Option<ExecutionLease>, QueueError> {
         self.claim_filtered(worker_id, capabilities, now, lease_ttl, |job| {
-            job.resource_eligible(worker_id, None, now)
+            job.required_modules.is_empty() && job.resource_eligible(worker_id, None, now)
         })
     }
 
@@ -1001,6 +1027,7 @@ impl QueueState {
             .ok_or_else(|| QueueError::UnknownJob(request_id.to_string()))?;
         Ok(JobStatusView {
             request: job.request.clone(),
+            required_modules: job.required_modules.clone(),
             state: job.state,
             attempts: job.attempts,
             max_attempts: self.max_attempts,
@@ -1357,6 +1384,34 @@ impl QueueStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_claim_cannot_lease_declared_jobs() {
+        let mut q = QueueState::default();
+        let req = Request {
+            schema_version: SCHEMA_VERSION,
+            request_id: "declared".into(),
+            project_id: "demo".into(),
+            bench_id: "lean4-proof".into(),
+            manifest_version: "1".into(),
+            work_id: "work".into(),
+            work_version: 1,
+            delivery_id: "delivery".into(),
+            capability: "lean4:l1".into(),
+            environment_id: "lean436".into(),
+            content_sha256: "a".repeat(64),
+        };
+        q.enqueue_with_required_modules(req.clone(), BTreeSet::from(["Mathlib".into()]))
+            .unwrap();
+        let mut q: QueueState = serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
+        assert!(!q.claim_has_work(&[], 100));
+        assert!(q.claim("legacy", &[], 100, 60).unwrap().is_none());
+        assert!(matches!(
+            q.enqueue(req),
+            Err(QueueError::RequestConflict(_))
+        ));
+        assert_eq!(q.jobs["declared"].attempts, 0);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

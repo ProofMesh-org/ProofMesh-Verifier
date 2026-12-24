@@ -487,6 +487,7 @@ mod tests {
             source: source.into(),
             signatures: vec!["theorem goal : True".into()],
             allowed_imports: Some(BTreeSet::from(["Mathlib".into()])),
+            required_modules: Default::default(),
             target_module: None,
             allow_sorry,
             submitter_member_id: Some("alice".into()),

@@ -156,14 +156,30 @@ impl Verifier<'_> {
         imports: &[&str],
         stop: &AtomicBool,
     ) -> Result<String, ExecutionClass> {
+        self.check_environment_diagnostic(imports, stop)
+            .map_err(|(class, _)| class)
+    }
+
+    /// Preserve the probe diagnostic for resource and timeout classification.
+    pub fn check_environment_diagnostic(
+        &self,
+        imports: &[&str],
+        stop: &AtomicBool,
+    ) -> Result<String, (ExecutionClass, String)> {
         if imports.is_empty() || imports.len() > 1024 {
-            return Err(ExecutionClass::EnvFault);
+            return Err((
+                ExecutionClass::EnvFault,
+                "invalid environment imports".into(),
+            ));
         }
         let mut source = String::new();
         let mut allowed = BTreeSet::new();
         for name in imports {
             if !name.is_ascii() || !probe::valid_declaration(name) || name.len() > 1024 {
-                return Err(ExecutionClass::EnvFault);
+                return Err((
+                    ExecutionClass::EnvFault,
+                    "invalid environment imports".into(),
+                ));
             }
             source.push_str(&format!("import {name}\n"));
             allowed.insert((*name).to_owned());
@@ -186,11 +202,12 @@ impl Verifier<'_> {
                 .trim_start_matches("leanprover/lean4:v")
                 .into())
         } else {
-            Err(match result.execution_class {
+            let class = match result.execution_class {
                 Some(ExecutionClass::ResourceLimit) => ExecutionClass::ResourceLimit,
                 Some(ExecutionClass::Transport) => ExecutionClass::Transport,
                 _ => ExecutionClass::EnvFault,
-            })
+            };
+            Err((class, result.diagnostic))
         }
     }
 

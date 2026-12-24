@@ -28,7 +28,7 @@ use axum::{
     Json, Router,
 };
 use pm_verifier_contract::{
-    lean::LeanLane,
+    lean::{valid_module_name, LeanLane},
     protocol::{
         is_valid_identifier, is_valid_lease_id, FailureClass, Outcome, Receipt, Request as Job,
     },
@@ -37,7 +37,7 @@ use pm_verifier_contract::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -178,9 +178,14 @@ fn check_specialized_scope_headers(
         ));
     }
     let specialized = cfg.is_specialized_lane();
-    let scoped = ["x-pm-capability", "x-pm-environment", "x-pm-worker-id"]
-        .iter()
-        .any(|name| headers.contains_key(*name));
+    let scoped = [
+        "x-pm-capability",
+        "x-pm-environment",
+        "x-pm-worker-id",
+        "x-pm-lean-modules",
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name));
     if !specialized && !scoped {
         return Ok(());
     }
@@ -209,6 +214,32 @@ fn parse_wait_secs(headers: &HeaderMap) -> u64 {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(0)
         .min(MAX_LONG_POLL_SECS)
+}
+
+/// Exact installed module names. Invalid declarations fail closed.
+fn worker_lean_modules(headers: &HeaderMap) -> Result<BTreeSet<String>, ApiError> {
+    let mut modules = BTreeSet::new();
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for val in headers.get_all("x-pm-lean-modules").iter() {
+        let text = val
+            .to_str()
+            .map_err(|_| ApiError::new(Code::BAD_REQUEST, "invalid_lean_modules"))?;
+        bytes = bytes
+            .saturating_add(text.len())
+            .saturating_add(usize::from(count > 0));
+        if bytes > 8192 {
+            return Err(ApiError::new(Code::BAD_REQUEST, "invalid_lean_modules"));
+        }
+        for module in text.split(',').map(str::trim) {
+            count += 1;
+            if count > 128 || !valid_module_name(module) {
+                return Err(ApiError::new(Code::BAD_REQUEST, "invalid_lean_modules"));
+            }
+            modules.insert(module.to_owned());
+        }
+    }
+    Ok(modules)
 }
 
 fn worker_supports_allow_sorry(headers: &HeaderMap, identity: &WorkerIdentity) -> bool {
@@ -380,6 +411,7 @@ async fn enqueue_lean(
     if payload.request.capability != cfg.cap {
         return Err(ApiError::new(Code::UNPROCESSABLE_ENTITY, "scope_mismatch"));
     }
+    let declared_modules = !payload.required_modules.is_empty();
     let submitter = payload.submitter_member_id.clone();
     let request_id_for_map = payload.request.request_id.clone();
     let out = run_blocking(cfg.clone(), move |c| {
@@ -393,7 +425,9 @@ async fn enqueue_lean(
             let request_id = payload.request.request_id.clone();
             let val = match q.status(&request_id) {
                 Ok(existing) => {
-                    if existing.request != payload.request {
+                    if existing.request != payload.request
+                        || existing.required_modules != payload.required_modules
+                    {
                         return Err(QueueError::RequestConflict(request_id));
                     }
                     if let Some(stored) = c.payloads.load(&existing.request)? {
@@ -403,12 +437,15 @@ async fn enqueue_lean(
                     } else if matches!(existing.state, JobState::Queued | JobState::Leased) {
                         c.payloads.store(&payload)?;
                     }
-                    serde_json::to_value(q.enqueue(payload.request)?)
-                        .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))?
+                    serde_json::to_value(
+                        q.enqueue_with_required_modules(payload.request, payload.required_modules)?,
+                    )
+                    .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))?
                 }
                 Err(QueueError::UnknownJob(_)) => {
                     c.payloads.store(&payload)?;
-                    match q.enqueue(payload.request) {
+                    match q.enqueue_with_required_modules(payload.request, payload.required_modules)
+                    {
                         Ok(result) => serde_json::to_value(result).map_err(|e| {
                             QueueError::Io(format!("serialize enqueue result: {e}"))
                         })?,
@@ -420,11 +457,16 @@ async fn enqueue_lean(
                 }
                 Err(err) => return Err(err),
             };
+            // Publish submitter metadata while still holding the queue lock so
+            // no concurrent claim can observe a new job without its owner.
+            c.registry
+                .lock()
+                .unwrap()
+                .record_submitter(&request_id_for_map, submitter.as_deref());
             Ok((val, pruned))
         })?;
         {
             let mut reg = c.registry.lock().unwrap();
-            reg.record_submitter(&request_id_for_map, submitter.as_deref());
             for rid in &pruned {
                 c.signer.remove(rid);
                 c.payloads.remove(rid);
@@ -434,7 +476,11 @@ async fn enqueue_lean(
         Ok(val)
     })
     .await?;
-    cfg.notify_trusted.notify_one();
+    if declared_modules {
+        cfg.notify_trusted.notify_waiters();
+    } else {
+        cfg.notify_trusted.notify_one();
+    }
     Ok(Json(out))
 }
 
@@ -465,12 +511,22 @@ async fn status(
                 None => None,
             };
             let kid = signed.as_ref().and_then(|s| s.kid.clone());
-            let body = json!({
+            let mut body = json!({
                 "state": view.state,
                 "request": view.request,
                 "attempts": view.attempts,
                 "signed": signed,
             });
+            if !view.required_modules.is_empty() {
+                let failed_workers: std::collections::BTreeSet<_> = view.attempt_history.iter()
+                    .filter(|a| a.outcome == Outcome::InfraFault && a.failure_class == Some(FailureClass::Environment))
+                    .map(|a| a.worker_id.clone()).collect();
+                body["scheduling"] = json!({
+                    "required_modules": view.required_modules,
+                    "environment_fault_workers": failed_workers,
+                    "reason": if view.state == JobState::Queued { Some("waiting_for_eligible_worker") } else { None },
+                });
+            }
             Ok((body, kid))
         })
     })
@@ -532,6 +588,7 @@ pub async fn claim_once_for_worker(
     if cfg.quarantine.is_quarantined(&identity.worker_id) {
         return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
     }
+    let modules = worker_lean_modules(headers)?;
     // Serialize only a single dispatch attempt for this identity. No lock is
     // held while the long poll sleeps. A fresh report cannot erase a live lease.
     let generation = resource_config.as_ref().map(|(_, _, g)| *g);
@@ -679,37 +736,6 @@ pub async fn claim_once_for_worker(
             let is_static = fresh_id.is_static;
             let trusted_resource_config = resource_config.clone();
             let claimed = run_blocking(cfg.clone(), move |c| {
-                let submitters_snapshot = if !is_static && !c.allow_self_verify {
-                    Some(c.registry.lock().unwrap().submitters.clone())
-                } else {
-                    None
-                };
-                let allow_job = |job: &pm_verifier_contract::queue::JobRecord| -> bool {
-                    if !job.resource_eligible(
-                        &wid,
-                        trusted_resource_config
-                            .as_ref()
-                            .map(|(id, _, _)| id.as_str()),
-                        t,
-                    ) {
-                        return false;
-                    }
-                    if let Some((_, false, _)) = trusted_resource_config {
-                        if let Some(payload) = c.payloads.load(&job.request).ok().flatten() {
-                            if payload.requires_mathlib() {
-                                return false;
-                            }
-                        }
-                    }
-                    let Some(ref map) = submitters_snapshot else {
-                        return true;
-                    };
-                    let Some(ref worker_member) = member else {
-                        return true;
-                    };
-                    map.get(&job.request.request_id)
-                        .is_none_or(|sub| !sub.eq_ignore_ascii_case(worker_member))
-                };
                 c.queue.transact_maybe(|q: &mut QueueState| {
                     let t = now();
                     if generation.is_some_and(|g| {
@@ -722,6 +748,52 @@ pub async fn claim_once_for_worker(
                     }) {
                         return Ok((None, false));
                     }
+                    let submitters = if !is_static && !c.allow_self_verify {
+                        Some(c.registry.lock().unwrap().submitters.clone())
+                    } else {
+                        None
+                    };
+                    let allow_job = |job: &pm_verifier_contract::queue::JobRecord| -> bool {
+                        if !job.resource_eligible(
+                            &wid,
+                            trusted_resource_config
+                                .as_ref()
+                                .map(|(id, _, _)| id.as_str()),
+                            t,
+                        ) {
+                            return false;
+                        }
+                        if !job.required_modules.is_empty()
+                            && (trusted_resource_config.is_none()
+                                || !job.required_modules.is_subset(&modules))
+                        {
+                            return false;
+                        }
+                        if !job.required_modules.is_empty()
+                            && job.attempt_history.iter().any(|a| {
+                                a.worker_id == wid
+                                    && a.outcome == Outcome::InfraFault
+                                    && a.failure_class == Some(FailureClass::Environment)
+                            })
+                        {
+                            return false;
+                        }
+                        if let Some((_, false, _)) = trusted_resource_config {
+                            match c.payloads.load_for_job(job) {
+                                Ok(Some(payload)) if !payload.requires_mathlib() => {}
+                                Ok(None) => {}
+                                _ => return false,
+                            }
+                        }
+                        let Some(ref map) = submitters else {
+                            return true;
+                        };
+                        let Some(ref worker_member) = member else {
+                            return true;
+                        };
+                        map.get(&job.request.request_id)
+                            .is_none_or(|sub| !sub.eq_ignore_ascii_case(worker_member))
+                    };
                     let caps = std::slice::from_ref(&c.cap);
                     if !q.claim_has_work_filtered(caps, t, allow_job) {
                         return Ok((None, false));
@@ -738,7 +810,7 @@ pub async fn claim_once_for_worker(
                     if job.capability != c.cap || job.environment_id != c.environment {
                         return Err(QueueError::BindingMismatch(lease.request_id));
                     }
-                    let payload = c.payloads.load(&job)?;
+                    let payload = c.payloads.load_for_job(&q.jobs[&lease.request_id])?;
                     Ok((Some((job, lease, payload)), true))
                 })
             })
@@ -752,6 +824,7 @@ pub async fn claim_once_for_worker(
                         source: String::new(),
                         signatures: Vec::new(),
                         allowed_imports: Default::default(),
+                        required_modules: Default::default(),
                         target_module: None,
                         allow_sorry: false,
                         submitter_member_id: None,
@@ -986,6 +1059,9 @@ async fn claim_inner(
         } else {
             None
         };
+        // Register before scanning so a module-specific broadcast cannot be
+        // lost between the scan and the long-poll wait.
+        let trusted_notified = cfg.notify_trusted.notified();
         if let Some(dispatch) = claim_once_for_worker(
             &cfg,
             &identity,
@@ -1005,7 +1081,6 @@ async fn claim_inner(
             return Ok(Json(Value::Null));
         }
         let remaining = deadline - now_inst;
-        let trusted_notified = cfg.notify_trusted.notified();
         let draft_notified = cfg.notify_draft.notified();
         let shutdown_notified = cfg.shutdown.notified();
         tokio::select! {
@@ -1183,14 +1258,22 @@ async fn decline_resources(
     let req = r.request_id;
     let lease = r.lease_id;
     let worker = identity.worker_id;
-    run_blocking(cfg.clone(), move |c| {
+    let declared_job = run_blocking(cfg.clone(), move |c| {
         c.queue.transact_maybe(|q| {
+            let declared = q
+                .jobs
+                .get(&req)
+                .is_some_and(|job| !job.required_modules.is_empty());
             q.decline_resources(&req, &lease, &worker, now(), permanent)?;
-            Ok(((), true))
+            Ok((declared, true))
         })
     })
     .await?;
-    cfg.notify_trusted.notify_one();
+    if declared_job {
+        cfg.notify_trusted.notify_waiters();
+    } else {
+        cfg.notify_trusted.notify_one();
+    }
     cfg.notify_draft.notify_one();
     Ok(Json(json!({"status":"declined"})))
 }
@@ -1255,7 +1338,7 @@ async fn fetch_payload(
                 return Err(QueueError::StaleLease(r.request_id));
             }
             c.payloads
-                .load(&view.request)?
+                .load_for_job(&q.jobs[&r.request_id])?
                 .map(|p| p.for_worker())
                 .ok_or(QueueError::UnknownJob(r.request_id))
         })
@@ -1583,13 +1666,32 @@ async fn complete(
     let epoch_for_log = r.epoch;
     let is_static = fresh_id.is_static;
 
-    let (result_json, sample_payload) = match run_blocking(cfg.clone(), move |c| {
+    let (result_json, sample_payload, declared_job) = match run_blocking(cfg.clone(), move |c| {
         let mut stored_sample: Option<LeanPayload> = None;
+        let mut declared_job = false;
         let result = c.queue.transact(|q| {
+            declared_job = q
+                .jobs
+                .get(&r.request_id)
+                .is_some_and(|job| !job.required_modules.is_empty());
+            // A completed replay may have already removed its sidecar.
+            if declared_job {
+                if let Some(job) = q
+                    .jobs
+                    .get(&r.request_id)
+                    .filter(|job| job.state == JobState::Leased)
+                {
+                    c.payloads.load_for_job(job)?;
+                }
+            }
             let policy = TrustPolicy::with_trusted_executor(&worker_id_for_sign)?;
-            if outcome_for_stats == Outcome::Passed && c.is_l1_pool() {
+            if outcome_for_stats == Outcome::Passed && c.is_l1_pool() && !declared_job {
                 if let Ok(view) = q.status(&r.request_id) {
-                    stored_sample = c.payloads.load(&view.request).ok().flatten();
+                    stored_sample = c
+                        .payloads
+                        .load_for_job(&q.jobs[&view.request.request_id])
+                        .ok()
+                        .flatten();
                 }
             }
             let result = q.complete(r, &policy, now())?;
@@ -1618,7 +1720,7 @@ async fn complete(
         }
         let val = serde_json::to_value(&result)
             .map_err(|e| QueueError::Io(format!("serialize complete result: {e}")))?;
-        Ok((val, stored_sample))
+        Ok((val, stored_sample, declared_job))
     })
     .await
     {
@@ -1659,7 +1761,11 @@ async fn complete(
         }
     }
     if result_json["status"] == "requeued" {
-        cfg.notify_trusted.notify_one();
+        if declared_job {
+            cfg.notify_trusted.notify_waiters();
+        } else {
+            cfg.notify_trusted.notify_one();
+        }
     }
     eprintln!(
         "{}",
