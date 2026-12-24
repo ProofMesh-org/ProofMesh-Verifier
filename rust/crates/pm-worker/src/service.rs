@@ -4,6 +4,7 @@
 //! Lean lanes consume data-only payloads and ignore any same-host plans.
 //! Periodic `/v1/renew` keeps leases alive during long Lean or Runner jobs.
 mod lanes;
+mod modules;
 mod plan;
 #[cfg(test)]
 mod tests;
@@ -151,6 +152,7 @@ struct ServiceConfig {
     environment: Option<String>,
     plans: Option<PathBuf>,
     local_lean: Option<LocalLeanConfig>,
+    verified_modules: std::sync::Mutex<BTreeSet<String>>,
     specialized: Option<lanes::Specialized>,
     poll_interval: Duration,
     wait_secs: u64,
@@ -225,6 +227,26 @@ impl ServiceConfig {
             }
         }
         let local_lean = parse_local_lean_config(optional_env_var)?;
+        let configured_modules =
+            modules::parse(optional_env_var("PM_VERIFY_LEAN_MODULES")?.as_deref())?;
+        let verified_modules = if configured_modules.is_empty() {
+            BTreeSet::new()
+        } else {
+            if capability.as_deref() != Some("lean4:l1") || environment.is_none() {
+                return Err(ServiceError::Config(
+                    "PM_VERIFY_LEAN_MODULES requires an explicit lean4:l1 environment",
+                ));
+            }
+            if plans.is_some() {
+                return Err(ServiceError::Config(
+                    "PM_VERIFY_LEAN_MODULES cannot be used with local plans",
+                ));
+            }
+            let local = local_lean.as_ref().ok_or(ServiceError::Config(
+                "PM_VERIFY_LEAN_MODULES requires a local Lean baseline",
+            ))?;
+            modules::measure(local, &configured_modules)
+        };
         let specialized = lanes::Specialized::load(
             capability.as_deref(),
             environment.as_deref(),
@@ -296,6 +318,7 @@ impl ServiceConfig {
             environment,
             plans,
             local_lean,
+            verified_modules: std::sync::Mutex::new(verified_modules),
             specialized,
             poll_interval: Duration::from_millis(poll_ms),
             wait_secs,
@@ -750,6 +773,25 @@ fn tick(
     } else {
         claim = claim.header("x-pm-capabilities", "allow-sorry,probe");
     }
+    let modules_header = modules::header(
+        &cfg.verified_modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    if !modules_header.is_empty() {
+        // Bind the measured modules to the same explicit capability and environment.
+        claim = claim
+            .header(
+                "x-pm-capability",
+                cfg.capability.as_deref().unwrap_or_default(),
+            )
+            .header(
+                "x-pm-environment",
+                cfg.environment.as_deref().unwrap_or_default(),
+            )
+            .header("x-pm-worker-id", &cfg.worker_id)
+            .header("x-pm-lean-modules", modules_header);
+    }
     let wait_enabled = long_poll && cfg.wait_secs > 0;
     if wait_enabled {
         claim = claim.header("x-pm-wait-secs", cfg.wait_secs.to_string());
@@ -846,12 +888,25 @@ fn tick(
         },
     };
 
+    let used_modules = match &plan {
+        Some(Plan::Lean(p)) => p.required_modules.clone(),
+        _ => BTreeSet::new(),
+    };
     let (outcome, failure, detail) = match (&fetch_error, plan) {
         (Some(_), _) => (Outcome::InfraFault, Some(FailureClass::Environment), None),
         (None, Some(plan)) => dispatch_plan(plan, &request, cfg, &control.cancel),
         (None, None) => (Outcome::InfraFault, Some(FailureClass::Environment), None),
     };
 
+    if !used_modules.is_empty()
+        && outcome == Outcome::InfraFault
+        && failure == Some(FailureClass::Environment)
+    {
+        cfg.verified_modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|name| !used_modules.contains(name));
+    }
     control.done.store(true, Ordering::Release);
     let _ = renewer.join();
 

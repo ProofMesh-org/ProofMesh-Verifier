@@ -81,6 +81,8 @@ pub(super) struct LeanPlan {
     #[serde(default)]
     pub(super) allowed_imports: BTreeSet<String>,
     #[serde(default)]
+    pub(super) required_modules: BTreeSet<String>,
+    #[serde(default)]
     pub(super) lake: Option<PathBuf>,
     #[serde(default)]
     pub(super) target_module: Option<String>,
@@ -164,6 +166,8 @@ pub(super) struct RemoteLeanPayload {
     #[serde(default)]
     pub(super) allowed_imports: BTreeSet<String>,
     #[serde(default)]
+    pub(super) required_modules: BTreeSet<String>,
+    #[serde(default)]
     pub(super) target_module: Option<String>,
     #[serde(default)]
     pub(super) allow_sorry: bool,
@@ -184,7 +188,9 @@ pub(super) struct LocalLeanConfig {
 
 impl LocalLeanConfig {
     pub(super) fn build_plan(&self, payload: RemoteLeanPayload) -> LeanPlan {
-        let memory_mb = if requires_mathlib_memory(&payload.allowed_imports) {
+        let memory_mb = if requires_mathlib_memory(&payload.allowed_imports)
+            || requires_mathlib_memory(&payload.required_modules)
+        {
             self.memory_mb.max(MATHLIB_LEAN_MEMORY_MB)
         } else {
             self.memory_mb
@@ -194,6 +200,7 @@ impl LocalLeanConfig {
             source: payload.source,
             signatures: payload.signatures,
             allowed_imports: payload.allowed_imports,
+            required_modules: payload.required_modules,
             lake: self.lake.clone(),
             target_module: payload.target_module,
             lean: self.lean.clone(),
@@ -251,7 +258,24 @@ pub(super) fn validate_lean_plan(plan: &LeanPlan, request: &Request, cfg: &Servi
     let Some(lane) = LeanLane::from_scope(&request.capability, &request.environment_id) else {
         return false;
     };
-    plan.request == *request
+    let modules_bound = plan.required_modules.is_empty()
+        || (request.capability == "lean4:l1"
+            && cfg.environment.as_deref() == Some(request.environment_id.as_str())
+            && plan.required_modules.is_subset(
+                &cfg.verified_modules
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            )
+            && cfg.local_lean.as_ref().is_some_and(|local| {
+                plan.lean == local.lean
+                    && plan.lake == local.lake
+                    && plan.directory == local.directory
+                    && plan.revision == local.revision
+                    && plan.toolchain == local.toolchain
+                    && plan.manifest_sha256 == local.manifest_sha256
+            }));
+    modules_bound
+        && plan.request == *request
         && lane.valid_target(plan.target_module.as_deref(), &plan.signatures)
         && (if lane.is_l1_family() {
             cfg.specialized.is_none() && (lane.is_draft() || !plan.allow_sorry)
@@ -272,7 +296,8 @@ pub(super) fn validate_lean_plan(plan: &LeanPlan, request: &Request, cfg: &Servi
         && (1..=MAX_LEAN_TIMEOUT_SECS).contains(&plan.timeout_secs)
         && (MIN_LEAN_MEMORY_MB..=MAX_LEAN_MEMORY_MB).contains(&plan.memory_mb)
         && (MIN_LEAN_THREADS..=MAX_LEAN_THREADS).contains(&plan.threads)
-        && (!requires_mathlib_memory(&plan.allowed_imports)
+        && (!(requires_mathlib_memory(&plan.allowed_imports)
+            || requires_mathlib_memory(&plan.required_modules))
             || plan.memory_mb >= MATHLIB_LEAN_MEMORY_MB)
         && hex::encode(Sha256::digest(plan.source.as_bytes())) == request.content_sha256
 }
@@ -309,6 +334,20 @@ fn detail_from_diagnostic(diag: &str) -> Option<String> {
     Some(trimmed[..end].to_owned())
 }
 
+fn check_required(
+    verifier: &Verifier<'_>,
+    required: &[&str],
+    stop: &AtomicBool,
+) -> Result<(), FailureClass> {
+    if required.is_empty() {
+        return Ok(());
+    }
+    verifier
+        .check_environment_diagnostic(required, stop)
+        .map(|_| ())
+        .map_err(|(class, diagnostic)| failure_class_for_non_diag(Some(class), &diagnostic))
+}
+
 fn execute_lean(
     plan: &LeanPlan,
     cfg: &ServiceConfig,
@@ -332,6 +371,10 @@ fn execute_lean(
             address_space_bytes: pm_executor::UNLIMITED_ADDRESS_SPACE,
         },
     };
+    let required: Vec<&str> = plan.required_modules.iter().map(String::as_str).collect();
+    if let Err(class) = check_required(&verifier, &required, cancel) {
+        return (Outcome::InfraFault, Some(class), None);
+    }
     let signatures = plan
         .signatures
         .iter()
@@ -363,7 +406,11 @@ fn execute_lean(
         if result.ok && result.guard_ok && result.compiler_checked {
             (Outcome::Passed, None, None)
         } else if result.counts_toward_job_outcome() {
-            (Outcome::Failed, Some(FailureClass::ProofRejected), detail)
+            if let Err(class) = check_required(&verifier, &required, cancel) {
+                (Outcome::InfraFault, Some(class), None)
+            } else {
+                (Outcome::Failed, Some(FailureClass::ProofRejected), detail)
+            }
         } else {
             let class = failure_class_for_non_diag(result.execution_class, &result.diagnostic);
             (Outcome::InfraFault, Some(class), detail)

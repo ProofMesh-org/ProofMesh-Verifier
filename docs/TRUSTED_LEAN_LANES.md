@@ -51,3 +51,17 @@ PM_VERIFY_TOOLKIT_REPO=/srv/goldbach-proofs
 运行仓库回归时使用 `cargo build --workspace --bins --locked`，然后执行 `python3 tests/service_e2e.py target/debug/pm-verifier-server target/debug/pm-worker /opt/lean/bin/lean`。此套件使用真实 Lean 和 Lake，守卫与证书工具使用合成夹具。搭配主仓的 `scripts/e2e_verifier_lanes.py` 可指定真实守卫和证书工作区。
 
 灰度按项目逐档打开。异常时先停止 Host 对该档的派发，排空或冻结该队列，保留状态、载荷目录和用于核对旧回执的密钥。恢复时沿用原环境和请求 ID，重查 `status` 后继续。任何离线、超时或工具不可用的结果都不能替代通过回执。
+
+## 可信 L1 的项目依赖
+
+此配置只用于通过 `/v1/enqueue-lean` 发送源码的 `lean4:l1` 终审。先升级 Server，再升级有对应项目基线的 Worker，最后在 Host 启用要求。不要把同名但不同版本的项目放到同一个环境 ID 下。
+
+- 多节点终审池的 Host 使用既有的 `PM_VERIFY_WORKER_ID=*` 来接收不同合格节点的签名结果。固定单节点配置仍只接受指定 ID。Host 在固定环境中设置 `PM_VERIFY_REQUIRED_MODULES=Project.Core,Project.Facts`。它只把项目白名单中、本次组装出的导入头实际使用的配置项写入 `required_modules`。仅允许导入的模块没有可用性承诺。未配置时省略此字段。
+- Worker 在已有本地 Lean/Lake 基线配置上设置 `PM_VERIFY_CAPABILITY=lean4:l1`、与 Server 相同的 `PM_VERIFY_ENVIRONMENT` 和 `PM_VERIFY_LEAN_MODULES=Project.Core,Project.Facts`。使用容器时要把这些变量传入进程。两份列表均为精确模块名，最多 128 项、8192 字节。启用时不能同时设置本地计划目录 `PM_VERIFY_PLANS`。
+- Worker 启动时逐项运行独立导入检查，通过的模块才随领取请求的 `X-PM-Lean-Modules` 和 `X-PM-Environment` 上报。能力不授予信任，也不豁免防自验证。旧节点和兼容草稿入口只能领取无此要求的任务。常驻 Worker 遇到环境故障后撤回该任务要求的模块。修复缺失产物或 Lake 搜索路径后，重启 Worker 重新探测。
+
+队列在发放租约前检查完整集合。在 `/v1/status` 中，`queued` 且 `scheduling.reason=waiting_for_eligible_worker` 表示仍在等待合格节点。检查 `scheduling.required_modules` 和 `scheduling.environment_fault_workers`。等待本身不消耗尝试次数。
+
+Worker 在执行前及拒证前用相同基线独立复查声明的模块。环境探针失败时返回 `infra_fault/environment`，资源或超时故障保留原有分类。队列沿用尝试上限，当前请求跳过已报告环境故障的节点，重启后仍生效。未声明的错误导入和真正的证明错误不会仅因诊断文本触发环境重试。
+
+声明任务未结清时请保留新版 Server 和队列数据。旧 Server 不识别新增字段，不能用于承接这些请求。草稿、专用通道和旧任务不自动推断依赖。
