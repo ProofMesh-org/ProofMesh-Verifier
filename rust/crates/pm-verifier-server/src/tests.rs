@@ -1290,6 +1290,84 @@ async fn auth_runs_before_body_extraction_and_static_worker_skips_cooldown() {
 }
 
 #[tokio::test]
+async fn pruning_and_reenqueueing_same_id_preserves_fresh_lean_sidecars() {
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = static_test_app(td.path(), KEY_V1, None);
+    Arc::get_mut(&mut cfg).unwrap().max_retained_jobs = 1;
+    let router = build_router(cfg.clone());
+    let old: LeanPayload = serde_json::from_value(sample_lean_payload(
+        "prune-reuse-id",
+        "lean4:l1",
+        "theorem goal : True := by trivial\n",
+        false,
+        Some("old-submitter"),
+    ))
+    .unwrap();
+    let policy = pm_verifier_contract::queue::TrustPolicy::with_trusted_executor("w1").unwrap();
+    cfg.queue
+        .transact(|q| {
+            q.enqueue(old.request.clone())?;
+            let lease = q.claim("w1", &[], 100, 60)?.unwrap();
+            let receipt = pm_verifier_contract::protocol::Receipt::from_request_and_lease(
+                &old.request,
+                &lease,
+                pm_verifier_contract::protocol::Outcome::Passed,
+                None,
+                true,
+                None,
+            );
+            q.complete(receipt, &policy, 101)?;
+            Ok(())
+        })
+        .unwrap();
+    cfg.registry
+        .lock()
+        .unwrap()
+        .record_submitter("prune-reuse-id", Some("old-submitter"));
+
+    let mut fresh_json = sample_lean_payload(
+        "prune-reuse-id",
+        "lean4:l1",
+        "import Mathlib\ntheorem goal : True := by trivial\n",
+        false,
+        Some("fresh-submitter"),
+    );
+    fresh_json["required_modules"] = json!(["Mathlib"]);
+    let fresh_payload: LeanPayload = serde_json::from_value(fresh_json).unwrap();
+    let (code, _, response) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(serde_json::to_value(&fresh_payload).unwrap()),
+    )
+    .await;
+    assert_eq!(code, Code::OK, "{response}");
+
+    let restored_queue = QueueStore::in_state_dir(td.path());
+    let restored_payloads = PayloadStore::new(td.path());
+    restored_queue
+        .read(|q| {
+            let job = q.jobs.get("prune-reuse-id").unwrap();
+            assert_eq!(job.request, fresh_payload.request);
+            assert_eq!(job.state, pm_verifier_contract::queue::JobState::Queued);
+            let payload = restored_payloads.load_for_job(job)?.unwrap();
+            assert_eq!(payload, fresh_payload);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        cfg.registry
+            .lock()
+            .unwrap()
+            .submitters
+            .get("prune-reuse-id")
+            .map(String::as_str),
+        Some("fresh-submitter")
+    );
+}
+
+#[tokio::test]
 async fn long_poll_claim_wakes_immediately_on_shutdown() {
     let td = tempfile::tempdir().unwrap();
     let cfg = static_test_app(td.path(), KEY_V1, Some("k1"));
@@ -2183,6 +2261,70 @@ async fn claim_as(router: &Router, token: &str, headers: &[(&str, &str)], expect
         assert_eq!(code, Code::OK);
     }
     body
+}
+
+#[tokio::test]
+async fn source_environment_fault_retries_same_worker_across_restart_to_limit() {
+    let td = tempfile::tempdir().unwrap();
+    let mut payload = sample_lean_payload(
+        "source-env",
+        "lean4:l1",
+        "import Mathlib\n-- @[simp]\ntheorem goal : True := by trivial\n",
+        false,
+        None,
+    );
+    payload["required_modules"] = json!(["Mathlib"]);
+    let router = build_router(static_test_app(td.path(), KEY_V1, None));
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    drop(router);
+    for attempt in 1..=3 {
+        let router = build_router(static_test_app(td.path(), KEY_V1, None));
+        let claim = claim_as(
+            &router,
+            WORKER_TOKEN,
+            &module_headers("worker-1", "Mathlib"),
+            Code::OK,
+        )
+        .await;
+        assert_eq!(claim["lease"]["attempt"], attempt);
+        let (code, _, body) = send_req(
+            &router,
+            Method::POST,
+            "/v1/complete",
+            Some(WORKER_TOKEN),
+            &[("x-pm-module-fault", "none")],
+            Some(make_receipt(&claim, "infra_fault", Some("environment"))),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(
+            body["status"],
+            if attempt == 3 {
+                "completed"
+            } else {
+                "requeued"
+            }
+        );
+        let (code, _, status) = send_json(
+            &router,
+            Method::POST,
+            "/v1/status",
+            Some(HOST_TOKEN),
+            Some(json!({"request_id":"source-env"})),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(status["scheduling"]["environment_fault_workers"], json!([]));
+        assert_eq!(status["attempts"], attempt);
+    }
 }
 
 #[tokio::test]

@@ -308,23 +308,32 @@ where
     })
 }
 
+fn cleanup_pruned(cfg: &Config, pruned: &[String], new_payload: Option<&str>) {
+    if pruned.is_empty() {
+        return;
+    }
+    let mut reg = cfg.registry.lock().unwrap();
+    for rid in pruned {
+        cfg.signer.remove(rid);
+        reg.remove_submitter(rid);
+        if Some(rid.as_str()) != new_payload {
+            cfg.payloads.remove(rid);
+        }
+    }
+}
+
 pub async fn prune_settled_queue_entries(cfg: &App) {
     let c = cfg.clone();
     let _ = run_blocking(c, move |cfg| {
         let t = now();
-        let pruned = cfg.queue.transact_maybe(|q| {
-            let removed = q.prune_completed(t, cfg.retention_secs, cfg.max_retained_jobs);
-            let changed = !removed.is_empty();
-            Ok((removed, changed))
-        })?;
-        if !pruned.is_empty() {
-            let mut reg = cfg.registry.lock().unwrap();
-            for rid in &pruned {
-                cfg.signer.remove(rid);
-                cfg.payloads.remove(rid);
-                reg.remove_submitter(rid);
-            }
-        }
+        cfg.queue.transact_maybe_then(
+            |q| {
+                let removed = q.prune_completed(t, cfg.retention_secs, cfg.max_retained_jobs);
+                let changed = !removed.is_empty();
+                Ok((removed, changed))
+            },
+            |removed| cleanup_pruned(cfg, removed, None),
+        )?;
         Ok(())
     })
     .await;
@@ -354,20 +363,19 @@ async fn enqueue(
     }
     let out = run_blocking(cfg.clone(), move |c| {
         let t = now();
-        let (val, pruned) = c.queue.transact(|q| {
-            let pruned = if q.jobs.len() >= c.max_retained_jobs {
-                q.prune_completed(t, c.retention_secs, c.max_retained_jobs)
-            } else {
-                Vec::new()
-            };
-            let val = serde_json::to_value(q.enqueue(job)?)
-                .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))?;
-            Ok((val, pruned))
-        })?;
-        for rid in pruned {
-            c.signer.remove(&rid);
-            c.payloads.remove(&rid);
-        }
+        let (val, _) = c.queue.transact_maybe_then(
+            |q| {
+                let pruned = if q.jobs.len() >= c.max_retained_jobs {
+                    q.prune_completed(t, c.retention_secs, c.max_retained_jobs)
+                } else {
+                    Vec::new()
+                };
+                let val = serde_json::to_value(q.enqueue(job)?)
+                    .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))?;
+                Ok(((val, pruned), true))
+            },
+            |(_, pruned)| cleanup_pruned(c, pruned, None),
+        )?;
         Ok(val)
     })
     .await?;
@@ -408,63 +416,61 @@ async fn enqueue_lean(
     let request_id_for_map = payload.request.request_id.clone();
     let out = run_blocking(cfg.clone(), move |c| {
         let t = now();
-        let (val, pruned) = c.queue.transact(|q| {
-            let pruned = if q.jobs.len() >= c.max_retained_jobs {
-                q.prune_completed(t, c.retention_secs, c.max_retained_jobs)
-            } else {
-                Vec::new()
-            };
-            let request_id = payload.request.request_id.clone();
-            let val = match q.status(&request_id) {
-                Ok(existing) => {
-                    if existing.request != payload.request
-                        || existing.required_modules != payload.required_modules
-                    {
-                        return Err(QueueError::RequestConflict(request_id));
-                    }
-                    if let Some(stored) = c.payloads.load(&existing.request)? {
-                        if stored != payload {
+        let (val, _) = c.queue.transact_maybe_then(
+            |q| {
+                let pruned = if q.jobs.len() >= c.max_retained_jobs {
+                    q.prune_completed(t, c.retention_secs, c.max_retained_jobs)
+                } else {
+                    Vec::new()
+                };
+                let request_id = payload.request.request_id.clone();
+                let val = match q.status(&request_id) {
+                    Ok(existing) => {
+                        if existing.request != payload.request
+                            || existing.required_modules != payload.required_modules
+                        {
                             return Err(QueueError::RequestConflict(request_id));
                         }
-                    } else if matches!(existing.state, JobState::Queued | JobState::Leased) {
-                        c.payloads.store(&payload)?;
+                        if let Some(stored) = c.payloads.load(&existing.request)? {
+                            if stored != payload {
+                                return Err(QueueError::RequestConflict(request_id));
+                            }
+                        } else if matches!(existing.state, JobState::Queued | JobState::Leased) {
+                            c.payloads.store(&payload)?;
+                        }
+                        serde_json::to_value(q.enqueue_with_required_modules(
+                            payload.request,
+                            payload.required_modules,
+                        )?)
+                        .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))?
                     }
-                    serde_json::to_value(
-                        q.enqueue_with_required_modules(payload.request, payload.required_modules)?,
-                    )
-                    .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))?
-                }
-                Err(QueueError::UnknownJob(_)) => {
-                    c.payloads.store(&payload)?;
-                    match q.enqueue_with_required_modules(payload.request, payload.required_modules)
-                    {
-                        Ok(result) => serde_json::to_value(result).map_err(|e| {
-                            QueueError::Io(format!("serialize enqueue result: {e}"))
-                        })?,
-                        Err(err) => {
-                            c.payloads.remove(&request_id);
-                            return Err(err);
+                    Err(QueueError::UnknownJob(_)) => {
+                        c.payloads.store(&payload)?;
+                        match q.enqueue_with_required_modules(
+                            payload.request,
+                            payload.required_modules,
+                        ) {
+                            Ok(result) => serde_json::to_value(result).map_err(|e| {
+                                QueueError::Io(format!("serialize enqueue result: {e}"))
+                            })?,
+                            Err(err) => {
+                                c.payloads.remove(&request_id);
+                                return Err(err);
+                            }
                         }
                     }
-                }
-                Err(err) => return Err(err),
-            };
-            // Publish submitter metadata while still holding the queue lock so
-            // no concurrent claim can observe a new job without its owner.
-            c.registry
-                .lock()
-                .unwrap()
-                .record_submitter(&request_id_for_map, submitter.as_deref());
-            Ok((val, pruned))
-        })?;
-        {
-            let mut reg = c.registry.lock().unwrap();
-            for rid in &pruned {
-                c.signer.remove(rid);
-                c.payloads.remove(rid);
-                reg.remove_submitter(rid);
-            }
-        }
+                    Err(err) => return Err(err),
+                };
+                Ok(((val, pruned), true))
+            },
+            |(_, pruned)| {
+                cleanup_pruned(c, pruned, Some(&request_id_for_map));
+                c.registry
+                    .lock()
+                    .unwrap()
+                    .record_submitter(&request_id_for_map, submitter.as_deref());
+            },
+        )?;
         Ok(val)
     })
     .await?;
@@ -511,7 +517,7 @@ async fn status(
             });
             if !view.required_modules.is_empty() {
                 let failed_workers: std::collections::BTreeSet<_> = view.attempt_history.iter()
-                    .filter(|a| a.outcome == Outcome::InfraFault && a.failure_class == Some(FailureClass::Environment))
+                    .filter(|a| !a.retry_same_worker && a.outcome == Outcome::InfraFault && a.failure_class == Some(FailureClass::Environment))
                     .map(|a| a.worker_id.clone()).collect();
                 body["scheduling"] = json!({
                     "required_modules": view.required_modules,
@@ -764,6 +770,7 @@ pub async fn claim_once_for_worker(
                         if !job.required_modules.is_empty()
                             && job.attempt_history.iter().any(|a| {
                                 a.worker_id == wid
+                                    && !a.retry_same_worker
                                     && a.outcome == Outcome::InfraFault
                                     && a.failure_class == Some(FailureClass::Environment)
                             })
@@ -1650,6 +1657,10 @@ async fn complete(
         return Err(ApiError::new(Code::FORBIDDEN, "untrusted_verdict"));
     }
 
+    // No header from legacy workers: preserve their original failover behavior.
+    let retry_same_worker = headers
+        .get("x-pm-module-fault")
+        .is_some_and(|v| v == "none");
     let worker_id_for_sign = fresh_id.worker_id.clone();
     let req_id_for_cleanup = r.request_id.clone();
     let outcome_for_stats = r.outcome;
@@ -1661,54 +1672,62 @@ async fn complete(
     let (result_json, sample_payload, declared_job) = match run_blocking(cfg.clone(), move |c| {
         let mut stored_sample: Option<LeanPayload> = None;
         let mut declared_job = false;
-        let result = c.queue.transact(|q| {
-            declared_job = q
-                .jobs
-                .get(&r.request_id)
-                .is_some_and(|job| !job.required_modules.is_empty());
-            // A completed replay may have already removed its sidecar.
-            if declared_job {
-                if let Some(job) = q
+        let result = c.queue.transact_maybe_then(
+            |q| {
+                declared_job = q
                     .jobs
                     .get(&r.request_id)
-                    .filter(|job| job.state == JobState::Leased)
-                {
-                    c.payloads.load_for_job(job)?;
+                    .is_some_and(|job| !job.required_modules.is_empty());
+                // A completed replay may have already removed its sidecar.
+                if declared_job {
+                    if let Some(job) = q
+                        .jobs
+                        .get(&r.request_id)
+                        .filter(|job| job.state == JobState::Leased)
+                    {
+                        c.payloads.load_for_job(job)?;
+                    }
                 }
-            }
-            let policy = TrustPolicy::with_trusted_executor(&worker_id_for_sign)?;
-            if outcome_for_stats == Outcome::Passed && c.is_l1_pool() && !declared_job {
-                if let Ok(view) = q.status(&r.request_id) {
-                    stored_sample = c
-                        .payloads
-                        .load_for_job(&q.jobs[&view.request.request_id])
-                        .ok()
-                        .flatten();
+                let policy = TrustPolicy::with_trusted_executor(&worker_id_for_sign)?;
+                if outcome_for_stats == Outcome::Passed && c.is_l1_pool() && !declared_job {
+                    if let Ok(view) = q.status(&r.request_id) {
+                        stored_sample = c
+                            .payloads
+                            .load_for_job(&q.jobs[&view.request.request_id])
+                            .ok()
+                            .flatten();
+                    }
                 }
-            }
-            let result = q.complete(r, &policy, now())?;
-            match &result {
-                CompleteResult::Completed { receipt } => {
-                    let signed = c.signer.sign(receipt)?;
-                    c.signer.store_overwrite(&receipt.request_id, &signed)?;
-                }
-                CompleteResult::Replayed { receipt } => {
-                    if c.signer.load(&receipt.request_id, receipt)?.is_none() {
+                let result = q.complete_with_retry_hint(r, &policy, now(), retry_same_worker)?;
+                match &result {
+                    CompleteResult::Completed { receipt } => {
                         let signed = c.signer.sign(receipt)?;
                         c.signer.store_overwrite(&receipt.request_id, &signed)?;
                     }
+                    CompleteResult::Replayed { receipt } => {
+                        if c.signer.load(&receipt.request_id, receipt)?.is_none() {
+                            let signed = c.signer.sign(receipt)?;
+                            c.signer.store_overwrite(&receipt.request_id, &signed)?;
+                        }
+                    }
+                    CompleteResult::Requeued { .. } => {}
                 }
-                CompleteResult::Requeued { .. } => {}
-            }
-            Ok(result)
-        })?;
-        match &result {
-            CompleteResult::Completed { receipt } | CompleteResult::Replayed { receipt } => {
-                c.payloads.remove(&receipt.request_id);
-            }
-            CompleteResult::Requeued { .. } => {
-                stored_sample = None;
-            }
+                Ok((result, true))
+            },
+            |result| {
+                if let CompleteResult::Completed { receipt }
+                | CompleteResult::Replayed { receipt } = result
+                {
+                    c.payloads.remove(&receipt.request_id);
+                    c.registry
+                        .lock()
+                        .unwrap()
+                        .remove_submitter(&receipt.request_id);
+                }
+            },
+        )?;
+        if matches!(result, CompleteResult::Requeued { .. }) {
+            stored_sample = None;
         }
         let val = serde_json::to_value(&result)
             .map_err(|e| QueueError::Io(format!("serialize complete result: {e}")))?;
@@ -1729,9 +1748,6 @@ async fn complete(
         let mut reg = cfg.registry.lock().unwrap();
         if let Some(sample) = sample_payload {
             reg.canary.record_verified_sample(&sample);
-        }
-        if result_json["status"] == "completed" {
-            reg.remove_submitter(&req_id_for_cleanup);
         }
         if let Some(w) = reg.touch(&fresh_id, t) {
             if w.compat

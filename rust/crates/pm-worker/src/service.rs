@@ -18,7 +18,8 @@ use pm_executor::capacity::{
     AdmissionError, MemoryPressure, MemorySample, ReservationLedger, ResourceNeed,
 };
 use pm_verifier_contract::protocol::{
-    is_valid_identifier, is_valid_sha256_hex, ExecutionLease, Outcome, Receipt, Request,
+    is_valid_identifier, is_valid_sha256_hex, ExecutionLease, FailureClass, Outcome, Receipt,
+    Request,
 };
 use reqwest::blocking::Client;
 use serde::Deserialize;
@@ -289,8 +290,7 @@ struct ServiceConfig {
     plans: Option<PathBuf>,
     local_lean: Option<LocalLeanConfig>,
     verified_modules: std::sync::Mutex<BTreeSet<String>>,
-    configured_modules: BTreeSet<String>,
-    modules_measured: AtomicBool,
+    pending_modules: Mutex<Vec<String>>,
     specialized: Option<lanes::Specialized>,
     poll_interval: Duration,
     wait_secs: u64,
@@ -512,8 +512,7 @@ impl ServiceConfig {
             plans,
             local_lean,
             verified_modules: std::sync::Mutex::new(BTreeSet::new()),
-            configured_modules,
-            modules_measured: AtomicBool::new(false),
+            pending_modules: Mutex::new(configured_modules.into_iter().collect()),
             specialized,
             poll_interval: Duration::from_millis(poll_ms),
             wait_secs,
@@ -1570,82 +1569,65 @@ fn tick(
     shutdown: &ShutdownControl,
     long_poll: bool,
 ) -> Result<TickOutcome, ServiceError> {
-    if shutdown.phase() != ShutdownPhase::Running {
-        return Ok(TickOutcome::Stopped);
-    }
-    let sample = match current_capacity(cfg) {
-        Ok(sample) => sample,
-        Err(reason) => {
-            eprintln!("verifier service paused: {reason}");
-            if announce_capacity(client, cfg, 0, reason, shutdown)?.is_none() {
-                return Ok(TickOutcome::Stopped);
-            }
-            return Ok(TickOutcome::Paused);
-        }
-    };
-    let budget = cfg.ledger.budget();
-    if let Some(lean) = &cfg.local_lean {
-        if lean.threads_explicit
-            && pm_executor::settings::resolve_lean_threads(
-                Some(lean.threads),
-                u16::MAX,
-                budget.cpu_millis,
-            )
-            .is_err()
-        {
-            if announce_capacity(
-                client,
-                cfg,
-                0,
-                "configured threads exceed CPU budget",
-                shutdown,
-            )?
-            .is_none()
-            {
-                return Ok(TickOutcome::Stopped);
-            }
-            return Err(ServiceError::Config(
-                "PM_VERIFY_LEAN_THREADS exceeds effective CPU quota",
-            ));
-        }
-    }
-    let minimum = if let Some(lean) = cfg
-        .local_lean
-        .as_ref()
-        .filter(|_| cfg.plans.is_none() || cfg.specialized.is_some())
-    {
-        pm_executor::resources::lean_need(lean.threads, lean.memory_mb, budget.cpu_millis)
-    } else {
-        pm_executor::resources::lean_need(1, DEFAULT_LEAN_MEMORY_MB, budget.cpu_millis)
-    };
-    if minimum
-        .memory_bytes
-        .saturating_add(pm_executor::capacity::DEFAULT_SAFETY_MARGIN_BYTES)
-        > budget.memory_bytes
-    {
-        if announce_capacity(
-            client,
-            cfg,
-            0,
-            "configured minimum exceeds static budget",
-            shutdown,
-        )?
-        .is_none()
-        {
+    // Re-sample after compilation, but probe at most once per tick.
+    let mut measured = false;
+    let (mut reservation, budget, minimum) = loop {
+        if shutdown.phase() != ShutdownPhase::Running {
             return Ok(TickOutcome::Stopped);
         }
-        return Err(ServiceError::Config(
-            "minimum execution budget exceeds memory ceiling",
-        ));
-    }
-    let mut reservation = match cfg.ledger.try_reserve(minimum, sample.available_bytes) {
-        Ok(reservation) => reservation,
-        Err(err) => {
+        let sample = match current_capacity(cfg) {
+            Ok(sample) => sample,
+            Err(reason) => {
+                eprintln!("verifier service paused: {reason}");
+                if announce_capacity(client, cfg, 0, reason, shutdown)?.is_none() {
+                    return Ok(TickOutcome::Stopped);
+                }
+                return Ok(TickOutcome::Paused);
+            }
+        };
+        let budget = cfg.ledger.budget();
+        if let Some(lean) = &cfg.local_lean {
+            if lean.threads_explicit
+                && pm_executor::settings::resolve_lean_threads(
+                    Some(lean.threads),
+                    u16::MAX,
+                    budget.cpu_millis,
+                )
+                .is_err()
+            {
+                if announce_capacity(
+                    client,
+                    cfg,
+                    0,
+                    "configured threads exceed CPU budget",
+                    shutdown,
+                )?
+                .is_none()
+                {
+                    return Ok(TickOutcome::Stopped);
+                }
+                return Ok(TickOutcome::Paused);
+            }
+        }
+        let minimum = if let Some(lean) = cfg
+            .local_lean
+            .as_ref()
+            .filter(|_| cfg.plans.is_none() || cfg.specialized.is_some())
+        {
+            pm_executor::resources::lean_need(lean.threads, lean.memory_mb, budget.cpu_millis)
+        } else {
+            pm_executor::resources::lean_need(1, DEFAULT_LEAN_MEMORY_MB, budget.cpu_millis)
+        };
+        if minimum
+            .memory_bytes
+            .saturating_add(pm_executor::capacity::DEFAULT_SAFETY_MARGIN_BYTES)
+            > budget.memory_bytes
+        {
             if announce_capacity(
                 client,
                 cfg,
                 0,
-                &format!("local resource reservation unavailable: {err:?}"),
+                "configured minimum exceeds static budget",
                 shutdown,
             )?
             .is_none()
@@ -1654,14 +1636,37 @@ fn tick(
             }
             return Ok(TickOutcome::Paused);
         }
-    };
-    if !cfg.modules_measured.load(Ordering::Acquire) && !cfg.configured_modules.is_empty() {
+        let mut reservation = match cfg.ledger.try_reserve(minimum, sample.available_bytes) {
+            Ok(reservation) => reservation,
+            Err(err) => {
+                if announce_capacity(
+                    client,
+                    cfg,
+                    0,
+                    &format!("local resource reservation unavailable: {err:?}"),
+                    shutdown,
+                )?
+                .is_none()
+                {
+                    return Ok(TickOutcome::Stopped);
+                }
+                return Ok(TickOutcome::Paused);
+            }
+        };
+        let mut configured = cfg
+            .pending_modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if measured || configured.is_empty() {
+            break (reservation, budget, minimum);
+        }
         let local = cfg
             .local_lean
             .as_ref()
             .ok_or(ServiceError::Config("missing Lean baseline"))?;
         // Reserve the largest probe before launching any compiler. Explicit ceilings remain binding.
-        let mut configured = cfg.configured_modules.clone();
+        let mut deferred = Vec::new();
         let is_mathlib = modules::needs_mathlib;
         if configured.iter().any(|n| is_mathlib(n)) && !local.memory_explicit {
             let need = pm_executor::resources::lean_need(
@@ -1674,11 +1679,12 @@ fn tick(
                 .saturating_add(pm_executor::capacity::DEFAULT_SAFETY_MARGIN_BYTES)
                 > budget.memory_bytes;
             if exceeds_static {
-                configured.retain(|n| !is_mathlib(n));
+                (deferred, configured) = configured.into_iter().partition(|n| is_mathlib(n));
             } else if let Err(err) = reservation.adjust(need, sample.available_bytes) {
                 match err {
                     AdmissionError::Cpu | AdmissionError::Memory => {
-                        configured.retain(|n| !is_mathlib(n));
+                        (deferred, configured) =
+                            configured.into_iter().partition(|n| is_mathlib(n));
                     }
                     _ => {
                         drop(reservation);
@@ -1698,20 +1704,25 @@ fn tick(
                 }
             }
         }
-        let verified =
+        if configured.is_empty() {
+            break (reservation, budget, minimum);
+        }
+        let result =
             modules::measure_until_shutdown(local, &configured, shutdown, &cfg.heartbeat_file);
         if shutdown.phase() != ShutdownPhase::Running {
             return Ok(TickOutcome::Stopped);
         }
-        *cfg.verified_modules
+        cfg.verified_modules
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = verified;
-        cfg.modules_measured.store(true, Ordering::Release);
-        // Re-sample after potentially lengthy compiler probes.
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(result.verified);
+        deferred.extend(result.retry);
+        *cfg.pending_modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = deferred;
         touch_heartbeat(&cfg.heartbeat_file);
-        drop(reservation);
-        return tick(client, renew_client, cfg, shutdown, long_poll);
-    }
+        measured = true;
+    };
     let Some(capacity_reply) = announce_capacity(client, cfg, 1, "ready", shutdown)? else {
         return Ok(TickOutcome::Stopped);
     };
@@ -2038,10 +2049,7 @@ fn tick(
     }
     // Dispatch is synchronous through process-group termination and wait.
     // No task RSS is attributed from a shared cgroup sample.
-    let used_modules = match &plan {
-        Some(Plan::Lean(p)) => p.required_modules.clone(),
-        _ => BTreeSet::new(),
-    };
+    let declared = matches!(&plan, Some(Plan::Lean(p)) if !p.required_modules.is_empty());
     let DispatchOutcome {
         outcome,
         failure,
@@ -2051,11 +2059,11 @@ fn tick(
         Some(plan) => dispatch_plan(plan, &request, cfg, &control.cancel),
         None => DispatchOutcome::env_fault(None),
     };
-    if withdraw_modules && !used_modules.is_empty() {
+    if !withdraw_modules.is_empty() {
         cfg.verified_modules
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|name| !used_modules.contains(name));
+            .retain(|name| !withdraw_modules.contains(name));
     }
     drop(reservation);
 
@@ -2102,6 +2110,12 @@ fn tick(
         .post(complete_url)
         .bearer_auth(&cfg.token)
         .json(&receipt);
+    let complete_req =
+        if declared && failure == Some(FailureClass::Environment) && withdraw_modules.is_empty() {
+            complete_req.header("x-pm-module-fault", "none")
+        } else {
+            complete_req
+        };
     enum CompleteOutcome {
         Processed,
         LeaseLost,

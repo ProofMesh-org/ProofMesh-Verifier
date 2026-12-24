@@ -161,6 +161,9 @@ pub struct AttemptRecord {
     pub failure_class: Option<FailureClass>,
     #[serde(default)]
     pub detail: Option<String>,
+    /// Legacy workers did not distinguish module outages from source faults.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry_same_worker: bool,
     pub recorded_at: u64,
 }
 
@@ -604,6 +607,7 @@ impl QueueState {
                     outcome: Outcome::InfraFault,
                     failure_class: Some(FailureClass::Timeout),
                     detail: Some("lease_expired".to_string()),
+                    retry_same_worker: false,
                     recorded_at: now,
                 });
             }
@@ -910,6 +914,17 @@ impl QueueState {
         trust_policy: &TrustPolicy,
         now: u64,
     ) -> Result<CompleteResult, QueueError> {
+        self.complete_with_retry_hint(receipt, trust_policy, now, false)
+    }
+
+    /// The hint affects only eligibility, never the attempt limit or verdict.
+    pub fn complete_with_retry_hint(
+        &mut self,
+        receipt: Receipt,
+        trust_policy: &TrustPolicy,
+        now: u64,
+        retry_same_worker: bool,
+    ) -> Result<CompleteResult, QueueError> {
         receipt.validate()?;
         self.check_clock(now)?;
 
@@ -996,6 +1011,10 @@ impl QueueState {
             outcome: receipt.outcome,
             failure_class: receipt.failure_class,
             detail: receipt.detail.clone(),
+            retry_same_worker: retry_same_worker
+                && !job.required_modules.is_empty()
+                && receipt.outcome == Outcome::InfraFault
+                && receipt.failure_class == Some(FailureClass::Environment),
             recorded_at: now,
         });
 
@@ -1371,11 +1390,25 @@ impl QueueStore {
     where
         F: FnOnce(&mut QueueState) -> Result<(T, bool), QueueError>,
     {
+        self.transact_maybe_then(f, |_| {})
+    }
+
+    /// Run infallible sidecar cleanup only after a successful save, before
+    /// another transaction can reuse a removed request ID.
+    pub fn transact_maybe_then<F, T>(
+        &self,
+        f: F,
+        committed: impl FnOnce(&T),
+    ) -> Result<T, QueueError>
+    where
+        F: FnOnce(&mut QueueState) -> Result<(T, bool), QueueError>,
+    {
         let _guard = FileLockGuard::acquire(self.lock_path.clone(), self.stale_lock_age)?;
         let mut state = self.load_unlocked()?;
         let (out, changed) = f(&mut state)?;
         if changed {
             self.save_unlocked(&state)?;
+            committed(&out);
         }
         Ok(out)
     }

@@ -551,3 +551,76 @@ def run_drain_e2e(worker, free_addr, start, stop, post):
 
 
 run_drain_e2e(worker, free_addr, start, stop, post)
+
+
+def run_trusted_module_probe_e2e():
+    """One long-lived worker, with real Lake artifacts and a real retry queue."""
+    lake = Path(lean).with_name("lake")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        state = root / "state"
+        state.mkdir()
+        pin = "leanprover/lean4:v4.36.0"
+        (root / "lean-toolchain").write_text(pin)
+        (root / ".proofmesh-revision").write_text("b" * 40)
+        (root / "lakefile.toml").write_text(
+            'name = "probe"\n[[lean_lib]]\nname = "Gone"\n[[lean_lib]]\nname = "Stay"\n'
+        )
+        for name in ["Gone", "Stay"]:
+            (root / f"{name}.lean").write_text(f"theorem marker{name} : True := True.intro\n")
+        subprocess.run([lake, "build", "Gone", "Stay"], cwd=root, env={}, check=True, timeout=60)
+        manifest = hashlib.sha256((root / "lake-manifest.json").read_bytes()).hexdigest()
+        addr = free_addr()
+        scope = dict(PM_VERIFY_WORKER_ID="lake-worker", PM_VERIFY_WORKER_TOKEN=execute,
+                     PM_VERIFY_CAPABILITY="lean4:l1", PM_VERIFY_ENVIRONMENT="lean436")
+        srv_env = dict(scope, PM_VERIFY_BIND=addr, PM_VERIFY_STATE=str(state),
+                       PM_VERIFY_SUBMIT_TOKEN=submit, PM_VERIFY_RECEIPT_KEY=key)
+        env = dict(scope, PM_VERIFY_URL="http://" + addr, PM_VERIFY_LEAN_BIN=lean,
+                   PM_VERIFY_LAKE_BIN=str(lake), PM_VERIFY_LEAN_DIR=td,
+                   PM_VERIFY_LEAN_TOOLCHAIN=pin, PM_VERIFY_PROJECT_REVISION="b" * 40,
+                   PM_VERIFY_LAKE_MANIFEST_SHA256=manifest, PM_VERIFY_LEAN_MODULES="Gone,Stay",
+                   PM_VERIFY_HEARTBEAT_FILE=str(root / "heartbeat"))
+        proc = start(addr, srv_env)
+        try:
+            daemon = subprocess.Popen([worker, "--service", "--poll-ms", "100"], env=env)
+            try:
+                def run_job(rid, modules, comment="", expect_outage=False):
+                    source = "".join(f"import {name}\n" for name in modules)
+                    source += comment + "theorem goal : True := by trivial\n"
+                    job = dict(schema_version=1, project_id="sample", bench_id="lean4-proof",
+                               manifest_version="1", request_id=rid, work_id=rid, work_version=1,
+                               delivery_id=rid, environment_id="lean436", capability="lean4:l1",
+                               content_sha256=hashlib.sha256(source.encode()).hexdigest())
+                    payload = dict(request=job, source=source, signatures=["theorem goal : True"],
+                                   allowed_imports=modules, required_modules=modules)
+                    assert post(addr, "enqueue-lean", payload, submit)["status"] == "enqueued"
+                    deadline = time.monotonic() + 75
+                    while time.monotonic() < deadline:
+                        assert daemon.poll() is None, daemon.returncode
+                        result = post(addr, "status", {"request_id": rid}, submit)
+                        if expect_outage and result["state"] == "queued" and result["attempts"] == 1:
+                            assert result["scheduling"]["environment_fault_workers"] == ["lake-worker"]
+                            return None
+                        if result["state"] == "completed":
+                            assert not expect_outage, result
+                            return json.loads(result["signed"]["payload"])
+                        time.sleep(.1)
+                    raise AssertionError((rid, result))
+
+                modules = ["Gone", "Stay"]
+                fault = run_job("source-env", modules, "-- @[simp]\n")
+                assert (fault["outcome"], fault["failure_class"], fault["attempt"]) == (
+                    "infra_fault", "environment", 3
+                ), fault
+                assert run_job("healthy", modules)["outcome"] == "passed"
+                (root / ".lake/build/lib/lean/Gone.olean").unlink()
+                run_job("lost", modules, expect_outage=True)
+                assert run_job("sibling", ["Stay"])["outcome"] == "passed"
+                print("trusted L1 source retry and selective module withdrawal OK")
+            finally:
+                stop(daemon)
+        finally:
+            stop(proc)
+
+
+run_trusted_module_probe_e2e()
