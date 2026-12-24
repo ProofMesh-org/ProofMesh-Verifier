@@ -273,6 +273,44 @@ fn display_name_is_sent_on_first_successful_pat_claim_only() {
 }
 
 #[test]
+fn worker_version_header_is_sent_on_capacity_and_resource_claim() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let mut seen = Vec::new();
+        while seen.len() < 2 {
+            let (stream, _) = listener.accept().unwrap();
+            let (path, _, headers, mut stream) = read_http_req_headers(stream);
+            seen.push((path.clone(), headers.get("x-pm-worker-version").cloned()));
+            if path == "/v1/capacity" {
+                write_http_json(&mut stream, "200 OK", &resource_ack());
+            } else {
+                assert_eq!(path, "/v1/resource-claim");
+                write_http_json(&mut stream, "200 OK", &json!(null));
+            }
+        }
+        seen
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_cfg(dir.path().to_path_buf(), None, None, None);
+    cfg.base = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
+    let client = loopback_test_client(Duration::from_secs(5));
+    let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
+    assert_eq!(
+        tick(&client, &client, &cfg, &shutdown, false),
+        Ok(TickOutcome::Idle)
+    );
+    let expected = Some(env!("CARGO_PKG_VERSION").to_owned());
+    assert_eq!(
+        server.join().unwrap(),
+        vec![
+            ("/v1/capacity".into(), expected.clone()),
+            ("/v1/resource-claim".into(), expected),
+        ]
+    );
+}
+
+#[test]
 fn display_name_normalization_truncates_after_trim_and_marks_empty() {
     assert_eq!(encode_display_name_header(" \u{0007}\tAda \n"), "416461");
     assert_eq!(encode_display_name_header("\u{0007}\u{0008}"), "-");

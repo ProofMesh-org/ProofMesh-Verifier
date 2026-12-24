@@ -17,6 +17,7 @@ def digest(data):
 def run_lanes(lean, worker, free_addr, start, stop, post):
     fixtures = Path(__file__).resolve().parents[1] / "rust/crates/pm-executor/tests/fixtures"
     lake = Path(lean).with_name("lake")
+    expected_version = subprocess.check_output([worker, "--version"], text=True, timeout=10).strip()
     for lane, cap in [
         ("AXIOMS", "axioms"), ("L2", "l2"), ("BUILD_L1", "module-build"),
         ("BUILD_L2", "module-build"), ("CERTIFICATE", "certificate"),
@@ -128,6 +129,7 @@ def run_lanes(lean, worker, free_addr, start, stop, post):
                 with urlopen(Request(base + "/v1/stats", headers={"Authorization": "Bearer " + submit}), timeout=5) as r:
                     row = json.load(r)["workers"][0]
                     assert row["effective_kinds"] == [lane] and row["status"] == "ONLINE"
+                    assert row["worker_version"] == expected_version and row["backend"] == "lean", row
 
                 # Negative cases cannot be promoted by a successful L1 compile.
                 if lane == "L2":

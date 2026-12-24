@@ -940,6 +940,7 @@ fn scoped_request(
     mut claim: reqwest::blocking::RequestBuilder,
     cfg: &ServiceConfig,
 ) -> reqwest::blocking::RequestBuilder {
+    claim = claim.header("x-pm-worker-version", env!("CARGO_PKG_VERSION"));
     if cfg.specialized.is_some() {
         claim = claim
             .header(

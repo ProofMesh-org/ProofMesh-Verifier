@@ -48,6 +48,7 @@ use tokio::sync::{Notify, Semaphore};
 
 pub const MAX_BODY_BYTES: usize = 65_536;
 pub const SIGNATURE_KID_HEADER: &str = "x-pm-signature-kid";
+pub const WORKER_VERSION_HEADER: &str = "x-pm-worker-version";
 pub const MAX_LONG_POLL_SECS: u64 = 25;
 pub const DEFAULT_MAX_RETAINED_JOBS: usize = 3_072;
 pub const DEFAULT_RETENTION_SECS: u64 = 86_400;
@@ -278,6 +279,37 @@ fn claim_display_name(
         return Err(ApiError::new(Code::BAD_REQUEST, "invalid_display_name"));
     }
     Ok(Some((!cleaned.is_empty()).then(|| cleaned.to_owned())))
+}
+
+/// Parse the optional worker software version wire header. A missing header
+/// preserves the previously recorded version; duplicate or malformed values
+/// fail closed with `400 invalid_worker_version`.
+pub fn parse_worker_version(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let mut values = headers.get_all(WORKER_VERSION_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_worker_version"));
+    }
+    let Ok(raw) = value.to_str() else {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_worker_version"));
+    };
+    if raw.is_empty()
+        || raw.len() > 64
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_worker_version"));
+    }
+    Ok(Some(raw.to_owned()))
+}
+
+#[derive(Default)]
+pub struct ClaimMetadata {
+    pub display_name: Option<Option<String>>,
+    pub worker_version: Option<String>,
 }
 
 pub async fn run_blocking<T, F>(cfg: App, f: F) -> Result<T, ApiError>
@@ -574,7 +606,7 @@ pub async fn claim_once_for_worker(
     identity: &WorkerIdentity,
     headers: &HeaderMap,
     supports_allow_sorry: bool,
-    display_name: Option<Option<String>>,
+    metadata: ClaimMetadata,
     resource_config: Option<(String, bool, u64)>,
 ) -> Result<Option<ClaimedDispatch>, ApiError> {
     if cfg.quarantine.is_quarantined(&identity.worker_id) {
@@ -642,8 +674,11 @@ pub async fn claim_once_for_worker(
         if generation.is_some_and(|g| !w.accepts_generation(g, t)) {
             return Ok(None);
         }
-        if let Some(name) = display_name {
+        if let Some(name) = metadata.display_name {
             w.display_name = name;
+        }
+        if let Some(version) = metadata.worker_version {
+            w.worker_version = Some(version);
         }
         let excluded = w.synthetic_excluded_config.as_ref().is_some_and(|old| {
             resource_config
@@ -907,12 +942,16 @@ async fn capacity(
     if cfg.quarantine.is_quarantined(&identity.worker_id) {
         return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
     }
+    let worker_version = parse_worker_version(&headers)?;
     let t = now();
     let mut reg = cfg.registry.lock().unwrap();
     reg.reap(t);
     let Some(w) = reg.touch(&identity, t) else {
         return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_workers"));
     };
+    if let Some(version) = worker_version {
+        w.worker_version = Some(version);
+    }
     w.capacity_generation = w.capacity_generation.wrapping_add(1);
     w.capacity_claimed = false;
     w.capacity_config_id = Some(report.config_id);
@@ -954,6 +993,7 @@ async fn claim_inner(
     }
     check_specialized_scope_headers(&cfg, &headers, &identity)?;
     let mut display_name = claim_display_name(&headers, &identity)?;
+    let mut worker_version = parse_worker_version(&headers)?;
 
     if !resource_mode {
         let reg = cfg.registry.lock().unwrap();
@@ -979,6 +1019,9 @@ async fn claim_inner(
                 if let Some(name) = display_name.take() {
                     w.display_name = name;
                 }
+                if let Some(version) = worker_version.take() {
+                    w.worker_version = Some(version);
+                }
                 return Ok(Json(json!({
                     "request": binding.wire_request(),
                     "lease": binding.wire_lease(),
@@ -996,9 +1039,12 @@ async fn claim_inner(
             .get_mut(&identity.worker_id)
             .filter(|w| w.capacity_expires_at > now() && w.capacity_available_slots > 0)
             .ok_or_else(|| ApiError::new(Code::CONFLICT, "capacity_required"))?;
-        // Even a busy dispatch returns a successful idle poll. Apply the one-shot name first.
+        // Even a busy dispatch returns a successful idle poll. Apply metadata first.
         if let Some(name) = display_name.take() {
             w.display_name = name;
+        }
+        if let Some(version) = worker_version.take() {
+            w.worker_version = Some(version);
         }
         if w.capacity_claimed {
             return Ok(Json(Value::Null));
@@ -1059,7 +1105,10 @@ async fn claim_inner(
             &identity,
             &headers,
             supports_allow_sorry,
-            display_name.take(),
+            ClaimMetadata {
+                display_name: display_name.take(),
+                worker_version: worker_version.take(),
+            },
             resource_config,
         )
         .await?
