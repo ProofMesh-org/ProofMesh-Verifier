@@ -1,8 +1,8 @@
 use super::plan::{failure_class_for_non_diag, DEFAULT_LEAN_MEMORY_MB, DEFAULT_LEAN_TIMEOUT_SECS};
 use super::{
-    build_renew_client, compute_renew_interval, handle_pre_start_drain, load_worker_token_from,
-    parse_drain_timeout_secs, parse_local_lean_config, parse_runner_allowlist_env,
-    parse_runner_max_mem_bytes,
+    announce_draining_best_effort, build_renew_client, compute_renew_interval,
+    handle_pre_start_drain, is_loopback_url, load_worker_token_from, parse_drain_timeout_secs,
+    parse_local_lean_config, parse_runner_allowlist_env, parse_runner_max_mem_bytes,
     plan::{
         dispatch_plan, execute_runner, parse_runner_result, validate_lean_plan,
         validate_runner_plan, LeanPlan, LocalLeanConfig, Plan, RemoteLeanPayload, RunnerPlan,
@@ -45,6 +45,15 @@ fn sample_req(capability: &str, content: &[u8]) -> Request {
         environment_id: "runner-v1".into(),
         content_sha256: hex::encode(Sha256::digest(content)),
     }
+}
+
+fn loopback_test_client(timeout: Duration) -> Client {
+    Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .unwrap()
 }
 
 fn test_cfg(
@@ -691,10 +700,7 @@ fn lease_renewer_renews_during_slow_runner_job() {
     );
     cfg.base = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
     cfg.renew_interval = Some(Duration::from_secs(1));
-    let client = Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
+    let client = loopback_test_client(Duration::from_secs(5));
     let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
     let outcome = tick(&client, &client, &cfg, &shutdown, false).unwrap();
     assert_eq!(outcome, TickOutcome::Processed);
@@ -785,10 +791,7 @@ fn daemon_survives_409_conflict_on_complete_and_continues_polling() {
         None,
     );
     cfg.base = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
-    let client = Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
+    let client = loopback_test_client(Duration::from_secs(5));
     run_loop(&client, &client, &cfg, &shutdown).unwrap();
     let completes = server.join().unwrap();
     assert_eq!(completes, vec!["stale-job-1", "good-job-2"]);
@@ -986,10 +989,7 @@ fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
         threads_explicit: false,
     });
     cfg.base = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
-    let client = Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
+    let client = loopback_test_client(Duration::from_secs(5));
     let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
     assert_eq!(
         tick(&client, &client, &cfg, &shutdown, false),
@@ -1138,10 +1138,7 @@ fn long_poll_claim_stops_promptly_when_stop_requested() {
     let mut cfg = test_cfg(dir.path().to_path_buf(), None, None, None);
     cfg.base = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
     cfg.wait_secs = 20;
-    let client = Client::builder()
-        .timeout(Duration::from_secs(35))
-        .build()
-        .unwrap();
+    let client = loopback_test_client(Duration::from_secs(35));
     let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
     let stop_trigger = shutdown.clone();
     let stopper = thread::spawn(move || {
@@ -1435,6 +1432,28 @@ fn drain_state_machine_transitions_and_timeout_escalation() {
     assert!(matches!(manual.phase(), ShutdownPhase::Draining { .. }));
     manual.request_force_stop();
     assert_eq!(manual.phase(), ShutdownPhase::ForceStop);
+}
+
+#[test]
+fn is_loopback_url_only_matches_loopback_hosts() {
+    for url in [
+        "http://127.0.0.1:8791/",
+        "http://127.0.0.2:8791/",
+        "http://[::1]:8791/",
+        "http://localhost:8791/",
+        "http://LOCALHOST:8791/",
+    ] {
+        let parsed = reqwest::Url::parse(url).unwrap();
+        assert!(is_loopback_url(&parsed), "expected loopback for {url}");
+    }
+    for url in [
+        "https://verifier.proofmesh.org/",
+        "https://10.0.0.1:8791/",
+        "https://example.com/",
+    ] {
+        let parsed = reqwest::Url::parse(url).unwrap();
+        assert!(!is_loopback_url(&parsed), "expected non-loopback for {url}");
+    }
 }
 
 #[path = "resource_http_tests.rs"]

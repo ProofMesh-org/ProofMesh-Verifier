@@ -50,12 +50,14 @@ impl Host {
         let mut authorization =
             HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| Error::Configuration)?;
         authorization.set_sensitive(true);
-        let client = Client::builder()
+        let mut builder = Client::builder()
             .timeout(timeout)
             .redirect(redirect::Policy::none())
-            .retry(retry::never())
-            .build()
-            .map_err(|_| Error::Configuration)?;
+            .retry(retry::never());
+        if loopback {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().map_err(|_| Error::Configuration)?;
         Ok(Self {
             client,
             base,

@@ -938,14 +938,21 @@ fn announce_capacity(
     cfg: &ServiceConfig,
     available_slots: u8,
     reason: &str,
-) -> Result<CapacityReply, ServiceError> {
+    shutdown: &ShutdownControl,
+) -> Result<Option<CapacityReply>, ServiceError> {
     let body = capacity_payload(cfg, available_slots, reason);
-    let response = scoped_request(client.post(capacity_url(cfg)?), cfg)
+    let req = scoped_request(client.post(capacity_url(cfg)?), cfg)
         .bearer_auth(&cfg.token)
-        .json(&body)
-        .send()
-        .map_err(|_| ServiceError::Transport)?;
-    parse_capacity_response(response)
+        .json(&body);
+    match run_until_force_stop(shutdown, move || {
+        let response = req.send().map_err(|_| ServiceError::Transport)?;
+        parse_capacity_response(response)
+    }) {
+        InterruptibleOp::Completed(Ok(reply)) => Ok(Some(reply)),
+        InterruptibleOp::Completed(Err(err)) => Err(err),
+        InterruptibleOp::ForceStopped => Ok(None),
+        InterruptibleOp::Disconnected => Err(ServiceError::Transport),
+    }
 }
 
 fn parse_capacity_response(
@@ -970,8 +977,8 @@ fn parse_capacity_response(
     ))
 }
 
-enum InterruptibleSend {
-    Response(Result<reqwest::blocking::Response, reqwest::Error>),
+enum InterruptibleOp<T> {
+    Completed(T),
     ForceStopped,
     Disconnected,
 }
@@ -988,32 +995,32 @@ fn wait_step_for_phase(phase: ShutdownPhase) -> Option<Duration> {
     }
 }
 
-fn send_until_force_stop(
-    req: reqwest::blocking::RequestBuilder,
+fn run_until_force_stop<T: Send + 'static>(
     shutdown: &ShutdownControl,
-) -> InterruptibleSend {
+    op: impl FnOnce() -> T + Send + 'static,
+) -> InterruptibleOp<T> {
     if shutdown.phase() == ShutdownPhase::ForceStop {
-        return InterruptibleSend::ForceStopped;
+        return InterruptibleOp::ForceStopped;
     }
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let _ = tx.send(req.send());
+        let _ = tx.send(op());
     });
     loop {
-        // Reap an already-ready response before checking ForceStop so a completed
-        // request is not misreported as having an unknown outcome.
+        // Reap an already-ready result before checking ForceStop so a completed
+        // operation is not misreported as having an unknown outcome.
         match rx.try_recv() {
-            Ok(result) => return InterruptibleSend::Response(result),
-            Err(mpsc::TryRecvError::Disconnected) => return InterruptibleSend::Disconnected,
+            Ok(result) => return InterruptibleOp::Completed(result),
+            Err(mpsc::TryRecvError::Disconnected) => return InterruptibleOp::Disconnected,
             Err(mpsc::TryRecvError::Empty) => {}
         }
         let Some(step) = wait_step_for_phase(shutdown.phase()) else {
-            return InterruptibleSend::ForceStopped;
+            return InterruptibleOp::ForceStopped;
         };
         match rx.recv_timeout(step) {
-            Ok(result) => return InterruptibleSend::Response(result),
+            Ok(result) => return InterruptibleOp::Completed(result),
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return InterruptibleSend::Disconnected,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return InterruptibleOp::Disconnected,
         }
     }
 }
@@ -1035,10 +1042,14 @@ fn announce_draining_best_effort(
     let req = scoped_request(short_client.post(url), cfg)
         .bearer_auth(&cfg.token)
         .json(&capacity_payload(cfg, 0, "draining"));
-    if let InterruptibleSend::Response(Ok(resp)) = send_until_force_stop(req, shutdown) {
-        if parse_capacity_response(resp).is_ok() {
-            shutdown.mark_draining_delivered();
-        }
+    if matches!(
+        run_until_force_stop(shutdown, move || {
+            let resp = req.send().map_err(|_| ServiceError::Transport)?;
+            parse_capacity_response(resp)
+        }),
+        InterruptibleOp::Completed(Ok(_))
+    ) {
+        shutdown.mark_draining_delivered();
     }
 }
 
@@ -1066,12 +1077,31 @@ fn spawn_draining_announcement(
     });
 }
 
-fn build_renew_client() -> Result<Client, ServiceError> {
-    Client::builder()
-        .timeout(Duration::from_secs(RENEW_HTTP_TIMEOUT_SECS))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| ServiceError::Transport)
+fn is_loopback_url(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn build_http_client(base: &reqwest::Url, timeout: Duration) -> Result<Client, ServiceError> {
+    let mut builder = Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    if is_loopback_url(base) {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|_| ServiceError::Transport)
+}
+
+fn build_renew_client(base: &reqwest::Url) -> Result<Client, ServiceError> {
+    build_http_client(base, Duration::from_secs(RENEW_HTTP_TIMEOUT_SECS))
 }
 
 fn post_lease_action(
@@ -1091,30 +1121,32 @@ fn post_lease_action(
         dst.extend(src.clone());
     }
     let req = client.post(url).bearer_auth(&cfg.token).json(&body);
-    let response = match send_until_force_stop(req, shutdown) {
-        InterruptibleSend::Response(Ok(resp)) => resp,
-        InterruptibleSend::Response(Err(_))
-        | InterruptibleSend::ForceStopped
-        | InterruptibleSend::Disconnected => return Err(ServiceError::Transport),
-    };
-    if response.status().as_u16() == 409 {
-        return Err(ServiceError::LeaseLost);
-    }
-    let response = check_status(response)?;
-    let status = if endpoint == "v1/start" {
+    let expected_status = if endpoint == "v1/start" {
         "started"
     } else {
         "declined"
     };
-    if response.status().as_u16() != 200
-        || response
-            .json::<serde_json::Value>()
-            .ok()
-            .is_none_or(|v| v["status"] != status)
-    {
-        return Err(ServiceError::Decode("lease transition"));
+    match run_until_force_stop(shutdown, move || {
+        let response = req.send().map_err(|_| ServiceError::Transport)?;
+        if response.status().as_u16() == 409 {
+            return Err(ServiceError::LeaseLost);
+        }
+        let response = check_status(response)?;
+        if response.status().as_u16() != 200
+            || response
+                .json::<serde_json::Value>()
+                .ok()
+                .is_none_or(|v| v["status"] != expected_status)
+        {
+            return Err(ServiceError::Decode("lease transition"));
+        }
+        Ok(())
+    }) {
+        InterruptibleOp::Completed(result) => result,
+        InterruptibleOp::ForceStopped | InterruptibleOp::Disconnected => {
+            Err(ServiceError::Transport)
+        }
     }
-    Ok(())
 }
 
 fn compute_renew_interval(lease: &ExecutionLease, override_interval: Option<Duration>) -> Duration {
@@ -1194,30 +1226,48 @@ fn spawn_lease_renewer(
                     .post(renew_url.clone())
                     .bearer_auth(&token)
                     .json(&json!({ "request_id": request_id, "lease_id": lease_id }));
-                let res = match send_until_force_stop(req, &shutdown) {
-                    InterruptibleSend::ForceStopped => {
-                        cancel.store(true, Ordering::Release);
-                        break;
-                    }
-                    InterruptibleSend::Response(res) => res,
-                    InterruptibleSend::Disconnected => {
-                        eprintln!("verifier service warning: transient lease renewal failure");
-                        next_renew = Instant::now()
-                            + interval.min(Duration::from_secs(RENEW_RETRY_CAP_SECS));
-                        continue;
-                    }
-                };
-                let mut retry_delay = interval;
-                match res {
-                    Ok(resp) if resp.status().is_success() => {
+                enum RenewOutcome {
+                    Renewed(bool),
+                    Unauthorized,
+                    Lost,
+                    Transient,
+                }
+                let req_lease_id = lease_id.clone();
+                let req_request_id = request_id.clone();
+                let req_worker_id = worker_id.clone();
+                let outcome = match run_until_force_stop(&shutdown, move || {
+                    let Ok(resp) = req.send() else {
+                        return RenewOutcome::Transient;
+                    };
+                    let code = resp.status().as_u16();
+                    if resp.status().is_success() {
                         let valid = resp.json::<ExecutionLease>().ok().is_some_and(|renewed| {
                             renewed.validate().is_ok()
-                                && renewed.lease_id == lease_id
-                                && renewed.request_id == request_id
-                                && renewed.worker_id == worker_id
+                                && renewed.lease_id == req_lease_id
+                                && renewed.request_id == req_request_id
+                                && renewed.worker_id == req_worker_id
                                 && renewed.epoch == epoch
                                 && renewed.attempt == attempt
                         });
+                        RenewOutcome::Renewed(valid)
+                    } else if matches!(code, 401 | 403) {
+                        RenewOutcome::Unauthorized
+                    } else if matches!(code, 404 | 409) {
+                        RenewOutcome::Lost
+                    } else {
+                        RenewOutcome::Transient
+                    }
+                }) {
+                    InterruptibleOp::ForceStopped => {
+                        cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                    InterruptibleOp::Completed(outcome) => outcome,
+                    InterruptibleOp::Disconnected => RenewOutcome::Transient,
+                };
+                let mut retry_delay = interval;
+                match outcome {
+                    RenewOutcome::Renewed(valid) => {
                         if !valid {
                             if completing.load(Ordering::Acquire) {
                                 state.store(RENEW_CONFLICT_DURING_COMPLETE, Ordering::Release);
@@ -1229,12 +1279,12 @@ fn spawn_lease_renewer(
                         }
                         touch_heartbeat(&heartbeat_file);
                     }
-                    Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) => {
+                    RenewOutcome::Unauthorized => {
                         state.store(RENEW_UNAUTHORIZED, Ordering::Release);
                         cancel.store(true, Ordering::Release);
                         break;
                     }
-                    Ok(resp) if matches!(resp.status().as_u16(), 404 | 409) => {
+                    RenewOutcome::Lost => {
                         if completing.load(Ordering::Acquire) {
                             // A concurrent POST /v1/complete may have already consumed the lease.
                             state.store(RENEW_CONFLICT_DURING_COMPLETE, Ordering::Release);
@@ -1244,7 +1294,7 @@ fn spawn_lease_renewer(
                         }
                         break;
                     }
-                    Ok(_) | Err(_) => {
+                    RenewOutcome::Transient => {
                         eprintln!("verifier service warning: transient lease renewal failure");
                         retry_delay = interval.min(Duration::from_secs(RENEW_RETRY_CAP_SECS));
                     }
@@ -1382,37 +1432,66 @@ fn fetch_remote_lean_payload(
         "request_id": lease.request_id,
         "lease_id": lease.lease_id,
     }));
-    let resp = match send_until_force_stop(req, shutdown) {
-        InterruptibleSend::Response(Ok(resp)) => resp,
-        InterruptibleSend::Response(Err(_))
-        | InterruptibleSend::ForceStopped
-        | InterruptibleSend::Disconnected => {
+    enum RemotePayloadRaw {
+        Found(Box<RemoteLeanPayload>),
+        MissingOrInvalid,
+        Error(ServiceError),
+    }
+    let payload = match run_until_force_stop(shutdown, move || {
+        let Ok(resp) = req.send() else {
+            return RemotePayloadRaw::Error(ServiceError::Transport);
+        };
+        match resp.status().as_u16() {
+            200 => {}
+            401 | 403 => return RemotePayloadRaw::Error(ServiceError::Unauthorized),
+            409 => return RemotePayloadRaw::Error(ServiceError::LeaseLost),
+            404 => return RemotePayloadRaw::MissingOrInvalid,
+            code => return RemotePayloadRaw::Error(ServiceError::HttpStatus(code)),
+        }
+        let mut raw = Vec::new();
+        if resp
+            .take(MAX_REMOTE_PAYLOAD_BYTES + 1)
+            .read_to_end(&mut raw)
+            .is_err()
+            || raw.len() as u64 > MAX_REMOTE_PAYLOAD_BYTES
+        {
+            return RemotePayloadRaw::MissingOrInvalid;
+        }
+        match serde_json::from_slice::<RemoteLeanPayload>(&raw) {
+            Ok(payload) => RemotePayloadRaw::Found(Box::new(payload)),
+            Err(_) => RemotePayloadRaw::MissingOrInvalid,
+        }
+    }) {
+        InterruptibleOp::Completed(RemotePayloadRaw::Found(payload)) => payload,
+        InterruptibleOp::Completed(RemotePayloadRaw::MissingOrInvalid) => {
+            return RemotePayloadFetch::MissingOrInvalid;
+        }
+        InterruptibleOp::Completed(RemotePayloadRaw::Error(err)) => {
+            return RemotePayloadFetch::Error(err);
+        }
+        InterruptibleOp::ForceStopped | InterruptibleOp::Disconnected => {
             return RemotePayloadFetch::Error(ServiceError::Transport);
         }
-    };
-    match resp.status().as_u16() {
-        200 => {}
-        401 | 403 => return RemotePayloadFetch::Error(ServiceError::Unauthorized),
-        409 => return RemotePayloadFetch::Error(ServiceError::LeaseLost),
-        404 => return RemotePayloadFetch::MissingOrInvalid,
-        code => return RemotePayloadFetch::Error(ServiceError::HttpStatus(code)),
-    }
-    let mut raw = Vec::new();
-    if resp
-        .take(MAX_REMOTE_PAYLOAD_BYTES + 1)
-        .read_to_end(&mut raw)
-        .is_err()
-        || raw.len() as u64 > MAX_REMOTE_PAYLOAD_BYTES
-    {
-        return RemotePayloadFetch::MissingOrInvalid;
-    }
-    let Ok(payload) = serde_json::from_slice::<RemoteLeanPayload>(&raw) else {
-        return RemotePayloadFetch::MissingOrInvalid;
     };
     if payload.request != *request {
         return RemotePayloadFetch::MissingOrInvalid;
     }
-    RemotePayloadFetch::Found(Box::new(Plan::Lean(local_lean.build_plan(payload))))
+    RemotePayloadFetch::Found(Box::new(Plan::Lean(local_lean.build_plan(*payload))))
+}
+
+fn execute_claim_request(
+    claim_req: reqwest::blocking::RequestBuilder,
+) -> Result<Option<Claim>, ServiceError> {
+    let claim_resp = claim_req.send().map_err(|_| ServiceError::Transport)?;
+    if claim_resp.status().as_u16() == 422 {
+        return Err(ServiceError::Config(
+            "server scope or mandatory Mathlib challenge incompatible with Worker budget",
+        ));
+    }
+    let claim_resp = check_status(claim_resp)?;
+    claim_resp
+        .json::<Option<Claim>>()
+        .map_err(|_| ServiceError::Decode("claim"))
 }
 
 fn tick(
@@ -1429,7 +1508,9 @@ fn tick(
         Ok(sample) => sample,
         Err(reason) => {
             eprintln!("verifier service paused: {reason}");
-            announce_capacity(client, cfg, 0, reason)?;
+            if announce_capacity(client, cfg, 0, reason, shutdown)?.is_none() {
+                return Ok(TickOutcome::Stopped);
+            }
             return Ok(TickOutcome::Paused);
         }
     };
@@ -1443,7 +1524,17 @@ fn tick(
             )
             .is_err()
         {
-            announce_capacity(client, cfg, 0, "configured threads exceed CPU budget")?;
+            if announce_capacity(
+                client,
+                cfg,
+                0,
+                "configured threads exceed CPU budget",
+                shutdown,
+            )?
+            .is_none()
+            {
+                return Ok(TickOutcome::Stopped);
+            }
             return Err(ServiceError::Config(
                 "PM_VERIFY_LEAN_THREADS exceeds effective CPU quota",
             ));
@@ -1463,7 +1554,17 @@ fn tick(
         .saturating_add(pm_executor::capacity::DEFAULT_SAFETY_MARGIN_BYTES)
         > budget.memory_bytes
     {
-        announce_capacity(client, cfg, 0, "configured minimum exceeds static budget")?;
+        if announce_capacity(
+            client,
+            cfg,
+            0,
+            "configured minimum exceeds static budget",
+            shutdown,
+        )?
+        .is_none()
+        {
+            return Ok(TickOutcome::Stopped);
+        }
         return Err(ServiceError::Config(
             "minimum execution budget exceeds memory ceiling",
         ));
@@ -1471,16 +1572,23 @@ fn tick(
     let mut reservation = match cfg.ledger.try_reserve(minimum, sample.available_bytes) {
         Ok(reservation) => reservation,
         Err(err) => {
-            announce_capacity(
+            if announce_capacity(
                 client,
                 cfg,
                 0,
                 &format!("local resource reservation unavailable: {err:?}"),
-            )?;
+                shutdown,
+            )?
+            .is_none()
+            {
+                return Ok(TickOutcome::Stopped);
+            }
             return Ok(TickOutcome::Paused);
         }
     };
-    let capacity_reply = announce_capacity(client, cfg, 1, "ready")?;
+    let Some(capacity_reply) = announce_capacity(client, cfg, 1, "ready", shutdown)? else {
+        return Ok(TickOutcome::Stopped);
+    };
     let negotiated_decline = capacity_reply.resource_decline;
     if shutdown.phase() != ShutdownPhase::Running {
         if matches!(shutdown.phase(), ShutdownPhase::Draining { .. }) {
@@ -1507,14 +1615,19 @@ fn tick(
         claim = claim.header("x-pm-wait-secs", cfg.wait_secs.to_string());
     }
     let claim_req = claim.bearer_auth(&cfg.token);
-    let claim_resp = if wait_enabled {
+    let claim_result = if wait_enabled {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let _ = tx.send(claim_req.send());
+            let _ = tx.send(execute_claim_request(claim_req));
         });
         let mut draining_announced = false;
         let mut claim_wait_deadline: Option<Instant> = None;
         loop {
+            match rx.try_recv() {
+                Ok(result) => break result,
+                Err(mpsc::TryRecvError::Disconnected) => break Err(ServiceError::Transport),
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
             match shutdown.phase() {
                 ShutdownPhase::ForceStop => {
                     eprintln!(
@@ -1539,42 +1652,41 @@ fn tick(
                 }
                 ShutdownPhase::Running => {}
             }
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Ok(resp)) => break resp,
-                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if shutdown.phase() != ShutdownPhase::Running {
-                        eprintln!(
-                            "verifier service: claim HTTP outcome unknown during drain; letting lease protocol reclaim if assigned"
-                        );
-                        return Ok(TickOutcome::Stopped);
-                    }
-                    return Err(ServiceError::Transport);
-                }
+            let step = match claim_wait_deadline {
+                Some(d) => d
+                    .saturating_duration_since(Instant::now())
+                    .min(SHUTDOWN_POLL_STEP),
+                None => SHUTDOWN_POLL_STEP,
+            };
+            match rx.recv_timeout(step) {
+                Ok(result) => break result,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break Err(ServiceError::Transport),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
             }
         }
     } else {
-        match claim_req.send() {
-            Ok(resp) => resp,
-            Err(_) if shutdown.phase() != ShutdownPhase::Running => {
+        match run_until_force_stop(shutdown, move || execute_claim_request(claim_req)) {
+            InterruptibleOp::Completed(result) => result,
+            InterruptibleOp::ForceStopped => {
                 eprintln!(
-                    "verifier service: claim HTTP outcome unknown during drain; letting lease protocol reclaim if assigned"
+                    "verifier service: force stop while claim in flight; releasing local reservation and letting lease protocol reclaim if assigned"
                 );
                 return Ok(TickOutcome::Stopped);
             }
-            Err(_) => return Err(ServiceError::Transport),
+            InterruptibleOp::Disconnected => Err(ServiceError::Transport),
         }
     };
-    if claim_resp.status().as_u16() == 422 {
-        return Err(ServiceError::Config(
-            "server scope or mandatory Mathlib challenge incompatible with Worker budget",
-        ));
-    }
-    let claim_resp = check_status(claim_resp)?;
-    let Some(Claim { lease, request }) = claim_resp
-        .json::<Option<Claim>>()
-        .map_err(|_| ServiceError::Decode("claim"))?
-    else {
+    let maybe_claim = match claim_result {
+        Ok(claim) => claim,
+        Err(ServiceError::Transport) if shutdown.phase() != ShutdownPhase::Running => {
+            eprintln!(
+                "verifier service: claim HTTP outcome unknown during drain; letting lease protocol reclaim if assigned"
+            );
+            return Ok(TickOutcome::Stopped);
+        }
+        Err(err) => return Err(err),
+    };
+    let Some(Claim { lease, request }) = maybe_claim else {
         return if shutdown.phase() != ShutdownPhase::Running {
             Ok(TickOutcome::Stopped)
         } else {
@@ -1729,16 +1841,25 @@ fn tick(
             "temporary"
         };
         eprintln!("verifier service decline ({reason}): {why}");
-        post_lease_action(
+        if let Err(err) = post_lease_action(
             client,
             cfg,
             "v1/decline",
             &lease,
             json!({ "reason": reason }),
             shutdown,
-        )?;
+        ) {
+            if !matches!(err, ServiceError::Unauthorized | ServiceError::Config(_))
+                && shutdown.phase() != ShutdownPhase::Running
+            {
+                return Ok(TickOutcome::Stopped);
+            }
+            return Err(err);
+        }
         drop(reservation);
-        announce_capacity(client, cfg, 0, why)?;
+        if announce_capacity(client, cfg, 0, why, shutdown)?.is_none() {
+            return Ok(TickOutcome::Stopped);
+        }
         if static_error && !long_poll {
             return Err(ServiceError::Config(why));
         }
@@ -1820,28 +1941,42 @@ fn tick(
         .post(complete_url)
         .bearer_auth(&cfg.token)
         .json(&receipt);
-    let complete_outcome = send_until_force_stop(complete_req, shutdown);
+    enum CompleteOutcome {
+        Processed,
+        LeaseLost,
+        HttpError(ServiceError),
+        TransportError,
+    }
+    let complete_outcome = run_until_force_stop(shutdown, move || {
+        let Ok(resp) = complete_req.send() else {
+            return CompleteOutcome::TransportError;
+        };
+        if resp.status().is_success() {
+            CompleteOutcome::Processed
+        } else if resp.status().as_u16() == 409 {
+            CompleteOutcome::LeaseLost
+        } else {
+            match check_status(resp) {
+                Ok(_) => unreachable!("non-success response handled by check_status"),
+                Err(err) => CompleteOutcome::HttpError(err),
+            }
+        }
+    });
     stop_lease_renewer(&control, &mut renewer);
 
     match complete_outcome {
-        InterruptibleSend::ForceStopped => {
+        InterruptibleOp::ForceStopped => {
             eprintln!(
                 "verifier service warning: complete HTTP wait interrupted by drain deadline or force stop for request_id={} lease_id={}; completion outcome unknown, letting lease protocol reconcile",
                 lease.request_id, lease.lease_id
             );
             Ok(TickOutcome::Stopped)
         }
-        InterruptibleSend::Response(Ok(resp)) if resp.status().is_success() => {
-            Ok(TickOutcome::Processed)
-        }
-        InterruptibleSend::Response(Ok(resp)) if resp.status().as_u16() == 409 => {
-            Err(ServiceError::LeaseLost)
-        }
-        InterruptibleSend::Response(Ok(resp)) => {
-            let _ = check_status(resp)?;
-            unreachable!("non-success response handled by check_status")
-        }
-        InterruptibleSend::Response(Err(_)) | InterruptibleSend::Disconnected => {
+        InterruptibleOp::Completed(CompleteOutcome::Processed) => Ok(TickOutcome::Processed),
+        InterruptibleOp::Completed(CompleteOutcome::LeaseLost) => Err(ServiceError::LeaseLost),
+        InterruptibleOp::Completed(CompleteOutcome::HttpError(err)) => Err(err),
+        InterruptibleOp::Completed(CompleteOutcome::TransportError)
+        | InterruptibleOp::Disconnected => {
             eprintln!(
                 "verifier service warning: complete HTTP outcome unknown for request_id={} lease_id={}; letting lease protocol reconcile",
                 lease.request_id, lease.lease_id
@@ -1949,12 +2084,8 @@ fn run_loop(
 pub fn run(options: Options, continuous: bool) -> Result<(), ServiceError> {
     let cfg = ServiceConfig::load(options)?;
     install_signal_handlers()?;
-    let client = Client::builder()
-        .timeout(Duration::from_secs(35))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| ServiceError::Transport)?;
-    let renew_client = build_renew_client()?;
+    let client = build_http_client(&cfg.base, Duration::from_secs(35))?;
+    let renew_client = build_renew_client(&cfg.base)?;
     let shutdown = ShutdownControl::new(cfg.drain_timeout, true);
 
     if !continuous {
