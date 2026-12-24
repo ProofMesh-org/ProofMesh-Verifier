@@ -2,6 +2,14 @@
 
 For Linux `--personal`, opt-in `--shared-drafts`, native bundle selection, the isolated node image and rollback, see the [personal Worker guide](../../../docs/RUST_PERSONAL_WORKER.md).
 
+### PAT service display names
+
+Use `pm-worker --service --display-name home-lean-01` or set `PM_VERIFY_DISPLAY_NAME`. Both service modes prefer the CLI value. Omit both settings to leave the current name alone. Use `--display-name ""` or an empty environment value to clear it and show the original ID. The worker removes control characters, trims whitespace and sends at most 64 Unicode characters.
+
+Leave `--worker-id` unset for PATs. It checks the expected lease identity locally and cannot rename the server's PAT-derived worker. Different workers may have identical names. Machines sharing a PAT also share one ID and one name. The last explicit update wins. Use separate PATs to identify machines independently.
+
+The worker sends the update on claim until the first successful response, including an idle response. Later polls leave the name alone. The verifier keeps it in the in-memory worker registry. Restart the configured worker to reapply the name after a verifier restart or registry eviction.
+
 The default registration is personal. `Personal::shared_drafts` requires the pinned Mathlib checkout, explicit Host acknowledgement and confirmed L1 and L1_MATHLIB checks. Both modes use one basic L1/SHORT draft slot. Use `transport::Host` on a dedicated blocking thread with an HTTPS base URL, a device credential and a nonzero timeout. Only loopback addresses may use HTTP. The client keeps the base path, rejects URL credentials, does not follow redirects and never automatically retries a POST.
 
 `Registration::heartbeat` sends protocol 1 inventory pages, stopping at the first missing acknowledgement or retired response. Before claiming, supply a passing L1 self-check. The final heartbeat must report a healthy instance and L1 support and must accept or confirm that same check ID. Later heartbeats may omit the result while the Host continues confirming it. A new failed L1 check stops claims immediately, including during the Host’s health grace period. Keep the same registration for the lifetime of the process. Do not reuse it across Hosts.
@@ -43,3 +51,15 @@ The current Host has no verifier-authorized readback of a specific attempt's com
 Build with `cargo build --locked --manifest-path rust/Cargo.toml -p pm-worker --bin pm-worker`. `pm-worker --version` prints the package version (0.1.0 on this branch). To probe a controlled fixture Host, set `PROOFMESH_TOKEN` to its disposable device credential and run `pm-worker --probe-host --url http://127.0.0.1:8000 --worker-id fixture-probe`. Use a dedicated fixture Worker ID: this registers a heartbeat and can acquire a lease. The probe accepts literal loopback endpoints and uses the same transport configuration as the library, including its redirect and retry policy.
 
 Like the Python probe, it emits one `host_compatibility` JSON report for heartbeat, admission policy read, and personal zero-wait claim. Exit status is 0 when all three answer successfully, 1 for a failed probe, and 2 for invalid arguments or configuration. A retired heartbeat suppresses the claim. The Rust diagnostic advertises only the basic personal L1/SHORT lane and submits no self-check attestation. A returned job is reported by ID and left for the Host to reclaim; it is never compiled, renewed, or completed. Error reports include HTTP status but omit arbitrary Host error bodies. A green probe checks protocol reachability, not verification readiness or admission.
+
+## 资源准入
+
+见[预算配置与 Personal 兼容性](../../../docs/RESOURCE_BUDGET.md)及[原生协议、升级顺序和退出码](../../../deploy/README.md#resource-protocol-v1)。
+
+## 优雅排空（Bounded Drain）
+
+`--service` / `--service-once` 支持通过 `--drain-timeout-secs SECS` 或环境变量 `PM_VERIFY_DRAIN_TIMEOUT_SECS` 配置有界排空超时（默认 `750` 秒，允许范围 `[0, 3600]`，设为 `0` 时收到首个 `SIGTERM` 即立即强制取消）：
+
+- 第 1 次 `SIGTERM` 进入有界排空：停止新认领；若正在等待 `/v1/resource-claim` 长轮询，会尽力发送 `POST /v1/capacity {available_slots: 0, reason: "draining"}` 立即唤醒服务端并等待响应，若竞态获得未启动的租约则通过 `POST /v1/decline {reason: "temporary"}` 退回；若已有活跃任务则保持 `/v1/renew` 心跳并等待其正常完成与提交回执。
+- 第 2 次 `SIGTERM`、`SIGINT` 或达到排空超时后升级为强制取消：置位取消标志、终止并回收子进程组、释放本地资源预留，并且绝不提交虚假的 `InfraFault` 回执。
+- `POST /v1/complete` 期间保持 `10s` 独立超时续约客户端活跃以保护短 TTL 租约；一旦 `complete` 返回 `2xx` 即以 `complete` 结果为准（忽略并发/迟到的 `renew 409`）。

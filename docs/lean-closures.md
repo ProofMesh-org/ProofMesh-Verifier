@@ -34,11 +34,14 @@ the private cache while the worker is stopped, then requeue through the Host.
 Run the following from this repository, using absolute binary paths and Lean
 4.36.0. Set PM_CLOSURE_FIXTURE to a Host-exported diamond to substitute it
 for the built-in fixture. The Rust test counts successful dependency compiler
-invocations and checks branch invalidation, stale baseline and corruption.
+invocations and checks branch invalidation, cache reversion, stale baseline
+and corruption. The test is guarded by the `closure-e2e` feature, so the
+default workspace suite runs without Lean; enabling the feature requires
+`PM_EXECUTOR_LEAN_BIN` and fails if it is missing.
 
 ```sh
 cargo build -p pm-verifier-server -p pm-worker
-PM_EXECUTOR_LEAN_BIN="$LEAN_BIN" PM_CLOSURE_BENCH=1 cargo test -p pm-executor --test closure -- --ignored --nocapture
+PM_EXECUTOR_LEAN_BIN="$LEAN_BIN" PM_CLOSURE_BENCH=1 cargo test -p pm-executor --features closure-e2e --test closure -- --nocapture
 python3 tests/service_e2e.py "$BIN/pm-verifier-server" "$BIN/pm-worker" "$LEAN_BIN/lean"
 ```
 

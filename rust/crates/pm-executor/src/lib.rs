@@ -18,9 +18,21 @@ pub mod overlay;
 #[cfg(target_os = "linux")]
 pub mod preflight;
 mod probe;
+pub mod resources;
 mod scope;
 pub mod settings;
 pub use probe::{run_trusted_probe, LeanProbe, ProbeOutcome};
+
+/// Sentinel for `Limits::address_space_bytes` meaning "inherit the process's
+/// existing `RLIMIT_AS` without lowering it".
+///
+/// Lean 4 reserves ~1 GiB of virtual stack space per OS thread plus multi-GiB
+/// `.olean` memory mappings, so even a proof using <8 GiB physical RSS can
+/// exceed 800 GiB of virtual address space (`VmSize`). Enforcing a low
+/// `RLIMIT_AS` causes `pthread_create()` to fail with `EAGAIN` ("failed to
+/// create thread: Resource temporarily unavailable"). Physical memory for Lean
+/// is enforced via `-M <memory_mb>` and container cgroup `memory.max`.
+pub const UNLIMITED_ADDRESS_SPACE: u64 = u64::MAX;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -28,6 +40,7 @@ pub struct Limits {
     /// Maximum bytes retained from stdout and stderr combined. Overflow stops the job.
     pub output_bytes: usize,
     /// Per-process virtual address-space hard ceiling, inherited by children.
+    /// Pass `UNLIMITED_ADDRESS_SPACE` to inherit the caller's existing `RLIMIT_AS`.
     pub address_space_bytes: u64,
 }
 

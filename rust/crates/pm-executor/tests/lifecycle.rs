@@ -291,3 +291,73 @@ fn successful_launcher_stops_redirected_child() {
     files.sort();
     assert_eq!(files, ["child.pid", "leader"]);
 }
+
+#[test]
+fn unlimited_address_space_inherits_caller_rlimit_as() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut parent_limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut parent_limit) },
+        0
+    );
+    let expected = if parent_limit.rlim_cur == libc::RLIM_INFINITY {
+        "unlimited\n".to_owned()
+    } else {
+        format!("{}\n", parent_limit.rlim_cur / 1024)
+    };
+    let output = run(
+        Path::new("/bin/sh"),
+        &shell("ulimit -v"),
+        dir.path(),
+        b"",
+        Limits {
+            address_space_bytes: pm_executor::UNLIMITED_ADDRESS_SPACE,
+            ..limits()
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(matches!(output.termination, Termination::Exited(s) if s.success()));
+    assert_eq!(String::from_utf8(output.diagnostic).unwrap(), expected);
+}
+
+#[test]
+fn bad_alloc_abort_is_classified_as_resource_limit() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let stub = dir.path().join("bad-alloc-lean.sh");
+    fs::write(
+        &stub,
+        "#!/bin/sh\necho 'libc++abi: terminating due to uncaught exception of type std::bad_alloc: std::bad_alloc' >&2\nexit 134\n",
+    )
+    .unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let outcome = run_trusted_probe(
+        &LeanProbe {
+            lean: &stub,
+            directory: dir.path(),
+            source: "theorem goal : True := by trivial",
+            declaration: "goal",
+            memory_mb: 512,
+            threads: 1,
+        },
+        Limits {
+            address_space_bytes: pm_executor::UNLIMITED_ADDRESS_SPACE,
+            ..limits()
+        },
+        &AtomicBool::new(false),
+    );
+    assert!(
+        matches!(
+            &outcome,
+            ProbeOutcome::Failed {
+                class: ExecutionClass::ResourceLimit,
+                diagnostic,
+            } if diagnostic.contains("std::bad_alloc")
+        ),
+        "expected ResourceLimit for std::bad_alloc exit 134, got {outcome:?}"
+    );
+}

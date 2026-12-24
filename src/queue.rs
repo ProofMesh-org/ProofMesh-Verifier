@@ -166,6 +166,21 @@ pub struct AttemptRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ResourceLease {
+    config_id: String,
+    started: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Decline {
+    lease_id: String,
+    retry_at: u64,
+    excluded_config: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobRecord {
     pub enqueue_seq: u64,
     pub request: Request,
@@ -175,6 +190,36 @@ pub struct JobRecord {
     pub active_lease: Option<ExecutionLease>,
     #[serde(default)]
     pub attempt_history: Vec<AttemptRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resource: Option<ResourceLease>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    declines: BTreeMap<String, Decline>,
+}
+
+impl JobRecord {
+    /// An unversioned retry cannot establish that an incompatible configuration changed.
+    pub fn resource_eligible(&self, worker: &str, config: Option<&str>, now: u64) -> bool {
+        self.declines.get(worker).is_none_or(|d| {
+            now >= d.retry_at
+                && d.excluded_config
+                    .as_deref()
+                    .is_none_or(|old| config.is_some_and(|current| old != current))
+        })
+    }
+
+    fn active_resource(
+        &mut self,
+        lease_id: &str,
+        worker: &str,
+        now: u64,
+    ) -> Result<&mut ResourceLease, QueueError> {
+        let stale = || QueueError::StaleLease(lease_id.into());
+        let lease = self.active_lease.as_ref().ok_or_else(stale)?;
+        if lease.lease_id != lease_id || lease.worker_id != worker || lease.expires_at <= now {
+            return Err(stale());
+        }
+        self.resource.as_mut().ok_or_else(stale)
+    }
 }
 
 /// On-disk state of the verification queue. Contains zero trust configuration
@@ -328,6 +373,31 @@ impl QueueState {
                     "completed job '{key}' is missing its receipt"
                 )));
             }
+            if job.declines.iter().any(|(worker, d)| {
+                !is_valid_identifier(worker)
+                    || parse_lease_id_seq(&d.lease_id)
+                        .is_none_or(|seq| seq == 0 || seq >= self.next_lease_seq)
+                    || job
+                        .active_lease
+                        .as_ref()
+                        .is_some_and(|lease| lease.lease_id == d.lease_id)
+                    || d.excluded_config
+                        .as_deref()
+                        .is_some_and(|id| !is_valid_identifier(id))
+            }) || job
+                .resource
+                .as_ref()
+                .is_some_and(|r| !is_valid_identifier(&r.config_id))
+            {
+                return Err(QueueError::CorruptState(format!(
+                    "job '{key}' has invalid resource binding"
+                )));
+            }
+            if job.resource.is_some() && job.active_lease.is_none() {
+                return Err(QueueError::CorruptState(format!(
+                    "job '{key}' has orphan resource state"
+                )));
+            }
             match (job.state, &job.active_lease) {
                 (JobState::Leased, Some(lease)) => {
                     lease
@@ -470,6 +540,8 @@ impl QueueState {
                 attempts: 0,
                 active_lease: None,
                 attempt_history: Vec::new(),
+                resource: None,
+                declines: BTreeMap::new(),
             },
         );
         Ok(EnqueueResult::Enqueued {
@@ -496,6 +568,7 @@ impl QueueState {
             if !expired {
                 continue;
             }
+            job.resource = None;
             if let Some(lease) = job.active_lease.take() {
                 job.attempt_history.push(AttemptRecord {
                     attempt: lease.attempt,
@@ -645,7 +718,101 @@ impl QueueState {
         now: u64,
         lease_ttl: u64,
     ) -> Result<Option<ExecutionLease>, QueueError> {
-        self.claim_filtered(worker_id, capabilities, now, lease_ttl, |_| true)
+        self.claim_filtered(worker_id, capabilities, now, lease_ttl, |job| {
+            job.resource_eligible(worker_id, None, now)
+        })
+    }
+
+    /// Called inside the same store transaction as claim_filtered.
+    pub fn enable_resources(
+        &mut self,
+        lease: &ExecutionLease,
+        config_id: &str,
+    ) -> Result<(), QueueError> {
+        let job = self
+            .jobs
+            .get_mut(&lease.request_id)
+            .ok_or_else(|| QueueError::UnknownJob(lease.request_id.clone()))?;
+        if job.active_lease.as_ref() != Some(lease)
+            || job.resource.is_some()
+            || config_id.is_empty()
+        {
+            return Err(QueueError::StaleLease(lease.lease_id.clone()));
+        }
+        job.resource = Some(ResourceLease {
+            config_id: config_id.into(),
+            started: false,
+        });
+        Ok(())
+    }
+
+    pub fn start_execution(
+        &mut self,
+        request: &str,
+        lease: &str,
+        worker: &str,
+        now: u64,
+    ) -> Result<(), QueueError> {
+        self.check_clock(now)?;
+        let job = self
+            .jobs
+            .get_mut(request)
+            .ok_or_else(|| QueueError::StaleLease(lease.into()))?;
+        let resource = job.active_resource(lease, worker, now)?;
+        if resource.started {
+            return Err(QueueError::StaleLease(lease.into()));
+        }
+        resource.started = true;
+        self.last_clock = now;
+        Ok(())
+    }
+
+    /// Return a pre-execution lease without spending an attempt or rolling back
+    /// lease/epoch watermarks. A replay never touches the current lease.
+    pub fn decline_resources(
+        &mut self,
+        request: &str,
+        lease: &str,
+        worker: &str,
+        now: u64,
+        permanent: bool,
+    ) -> Result<(), QueueError> {
+        self.check_clock(now)?;
+        let job = self
+            .jobs
+            .get_mut(request)
+            .ok_or_else(|| QueueError::StaleLease(lease.into()))?;
+        if job
+            .declines
+            .get(worker)
+            .is_some_and(|d| d.lease_id == lease)
+        {
+            return Ok(());
+        }
+        let resource = job.active_resource(lease, worker, now)?;
+        if resource.started {
+            return Err(QueueError::StaleLease(lease.into()));
+        }
+        let excluded_config = permanent.then(|| resource.config_id.clone());
+        let retry_at = if permanent {
+            now
+        } else {
+            now.saturating_add(30)
+        };
+        job.declines.insert(
+            worker.into(),
+            Decline {
+                lease_id: lease.into(),
+                retry_at,
+                excluded_config,
+            },
+        );
+        job.resource = None;
+        job.active_lease = None;
+        job.attempts -= 1;
+        job.state = JobState::Queued;
+        self.last_clock = now;
+        Ok(())
     }
 
     /// Renew an active lease for the exact `(request_id, lease_id, worker_id)`.
@@ -778,6 +945,9 @@ impl QueueState {
             )));
         }
 
+        if job.resource.as_ref().is_some_and(|r| !r.started) {
+            return Err(QueueError::StaleLease(receipt.lease_id.clone()));
+        }
         let will_requeue =
             receipt.outcome == Outcome::InfraFault && job.attempts < self.max_attempts;
         if !will_requeue && self.receipts.len() >= MAX_QUEUE_RECEIPTS {
@@ -791,6 +961,7 @@ impl QueueState {
             .get_mut(&receipt.request_id)
             .expect("job verified above");
         job.active_lease = None;
+        job.resource = None;
         job.attempt_history.push(AttemptRecord {
             attempt: receipt.attempt,
             epoch: receipt.epoch,

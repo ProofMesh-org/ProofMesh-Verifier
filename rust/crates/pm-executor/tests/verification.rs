@@ -731,3 +731,60 @@ fn qualified_proof_and_template_preserve_the_same_frozen_target() {
         assert!(!template.elaborated && !template.compiler_checked);
     }
 }
+
+#[test]
+fn wrapped_long_node_axiom_report_and_frozen_check_order() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let lock = dir.join("workspace.lock");
+    fs::write(dir.join("lean-toolchain"), PIN).unwrap();
+    fs::write(dir.join("lake-manifest.json"), "{}").unwrap();
+    let sha = format!("{:x}", Sha256::digest(b"{}"));
+    let lean = dir.join("stub-lean");
+    let ns = "ProofMesh.Node_p375_exclude_two_smooth_divisors_60_61_hi_no37_no41_div43_div47_div31_div53";
+    let target = format!("{ns}.goal");
+    fs::write(
+        &lean,
+        format!(
+            "#!/bin/sh\nset -eu\n/bin/cat > captured_stdin.lean\n\
+             printf '%s\\n' 'ProofMeshSelfcheckLean:4.36.0'\n\
+             printf '%s\\n' \"'{target}' depends on axioms: [Classical.choice,\"\n\
+             printf '%s\\n' ' Quot.sound,'\n\
+             printf '%s\\n' ' propext]'\n\
+             printf '%s\\n' '<stdin>:12:0: warning: trailing linter output'\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&lean, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let v = verifier(dir, &lean, &lock, &sha);
+    let source =
+        format!("section\nnamespace {ns}\ntheorem goal : True := by trivial\nend {ns}\nend\n");
+    let result = v.verify(
+        &Module {
+            source: &source,
+            signatures: &["theorem goal : True"],
+            allowed_imports: &BTreeSet::new(),
+            target_module: None,
+        },
+        &AtomicBool::new(false),
+    );
+    assert!(result.ok && result.compiler_checked, "{result:?}");
+
+    let captured = fs::read_to_string(dir.join("captured_stdin.lean")).unwrap();
+    let frozen_pos = captured
+        .find(&format!(
+            "example : proofMeshExecutorExpectedType_0 := @{target}"
+        ))
+        .expect("missing frozen check example");
+    let axiom_pos = captured
+        .find(&format!("#print axioms {target}"))
+        .expect("missing #print axioms");
+    assert!(
+        frozen_pos < axiom_pos,
+        "frozen_checks must precede #print axioms:\n{captured}"
+    );
+    assert!(captured.contains("set_option linter.deprecated false"));
+}

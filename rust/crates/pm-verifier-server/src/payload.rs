@@ -35,8 +35,8 @@ pub struct LeanPayload {
     pub request: Request,
     pub source: String,
     pub signatures: Vec<String>,
-    #[serde(default)]
-    pub allowed_imports: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_imports: Option<BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_module: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -46,6 +46,15 @@ pub struct LeanPayload {
 }
 
 impl LeanPayload {
+    pub fn requires_mathlib(&self) -> bool {
+        self.allowed_imports
+            .as_ref()
+            .is_none_or(pm_verifier_contract::protocol::needs_mathlib)
+            || (LeanLane::from_scope(&self.request.capability, &self.request.environment_id)
+                == Some(LeanLane::Closure)
+                && pm_verifier_contract::protocol::closure_needs_mathlib(&self.source))
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         self.request.validate().map_err(|_| "invalid request")?;
         let lane = LeanLane::from_scope(&self.request.capability, &self.request.environment_id)
@@ -83,11 +92,15 @@ impl LeanPayload {
         {
             return Err("invalid signatures");
         }
-        if self.allowed_imports.len() > MAX_ALLOWED_IMPORTS
-            || !self.allowed_imports.iter().all(|m| valid_module_name(m))
-            || (lane.is_build() && !self.allowed_imports.is_empty())
-        {
+        if self.allowed_imports.as_ref().is_some_and(|imports| {
+            imports.len() > MAX_ALLOWED_IMPORTS
+                || !imports.iter().all(|m| valid_module_name(m))
+                || (lane.is_build() && !imports.is_empty())
+        }) {
             return Err("invalid allowed_imports");
+        }
+        if lane == LeanLane::Closure && self.allowed_imports.is_none() {
+            return Err("closure requires explicit allowed_imports");
         }
         Ok(())
     }
@@ -280,7 +293,7 @@ mod tests {
             },
             source: source.into(),
             signatures: vec!["theorem goal : True".into()],
-            allowed_imports: BTreeSet::from(["Init".into(), "Mathlib".into()]),
+            allowed_imports: Some(BTreeSet::from(["Init".into(), "Mathlib".into()])),
             target_module: None,
             allow_sorry: false,
             submitter_member_id: None,
@@ -336,8 +349,14 @@ mod tests {
         let mut payload = sample_payload("closure-job", source);
         payload.request.capability = "lean4:closure-v1".into();
         payload.signatures = vec!["theorem exported : True".into()];
-        payload.allowed_imports.clear();
+        payload.allowed_imports = Some(BTreeSet::new());
         payload.validate().unwrap();
+        payload.source = r#"{"policy":"closure-v1","modules":[{"source":"import Mathlib.Data.Nat.Basic\ntheorem x : True := by trivial"}],"consumer":"import PmClosureA"}"#.into();
+        assert!(payload.requires_mathlib());
+        payload.source = source.into();
+        payload.allowed_imports = None;
+        assert!(payload.validate().is_err());
+        payload.allowed_imports = Some(BTreeSet::new());
 
         payload.allow_sorry = true;
         assert!(payload.validate().is_err());

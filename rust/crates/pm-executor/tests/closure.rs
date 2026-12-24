@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "closure-e2e"))]
 
 use pm_executor::{
     closure::verify,
@@ -13,9 +13,11 @@ use std::{
 };
 const PIN: &str = "leanprover/lean4:v4.36.0";
 #[test]
-#[ignore = "requires Lean/Lake 4.36"]
 fn real_closure() {
-    let bin = PathBuf::from(env::var_os("PM_EXECUTOR_LEAN_BIN").unwrap());
+    let bin = PathBuf::from(
+        env::var_os("PM_EXECUTOR_LEAN_BIN")
+            .expect("closure-e2e requires PM_EXECUTOR_LEAN_BIN pointing to Lean 4.36.0 binaries"),
+    );
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("project");
     let cache = root.path().join("cache");
@@ -147,12 +149,22 @@ fn real_closure() {
     let incremental = run(&changed).unwrap();
     assert!(incremental.verdict.ok);
     assert_eq!(incremental.compiled, 2);
-    assert_eq!(run(&plan).unwrap().compiled, 0);
+    assert_ne!(incremental.artifacts_sha256, cold.artifacts_sha256);
+    let reverted = run(&plan).unwrap();
+    assert!(reverted.verdict.ok);
+    assert_eq!(reverted.compiled, 0);
+    assert_eq!(reverted.artifacts_sha256, cold.artifacts_sha256);
     let mut bad = plan.clone();
     bad["modules"][0]["dependencies"] = json!(["PmClosureD"]);
     assert!(run(&bad).is_err());
     bad = plan.clone();
     bad["revision"] = json!("bad");
+    assert!(run(&bad).is_err());
+    bad = plan.clone();
+    bad["toolchain"] = json!("leanprover/lean4:v4.35.0");
+    assert!(run(&bad).is_err());
+    bad = plan.clone();
+    bad["manifest"] = json!("c".repeat(64));
     assert!(run(&bad).is_err());
     fs::write(before.keys().next().unwrap(), "damaged").unwrap();
     assert!(run(&plan).is_err());

@@ -46,7 +46,7 @@ PM_VERIFY_TOOLKIT_REPO=/srv/goldbach-proofs
 
 使用 `POST /v1/enqueue-lean` 发送 11 字段 `request`、`source`、`signatures`、`target_module` 和 `allowed_imports`。证明类仅一个冻结签名，构建类的签名和导入列表均为空。每次重试保持请求 ID、摘要、目标和全部载荷一致。专用档位拒绝无正文的 `/v1/enqueue`，不接收命令、工具路径或草稿标志。
 
-`POST /v1/claim` 使用 Worker 令牌，专用档位还核对 `X-PM-Capability`、`X-PM-Environment`、`X-PM-Worker-Id`。不匹配返回 422，保留原任务的尝试次数。先核对鉴权后的 `GET /v1/stats` 中 `effective_kinds` 和在线时间，再用合成输入验证 `/v1/status` 的签名回执。只有真实工具完成正反例才开放正式流量。
+先按[部署说明](../deploy/README.md#resource-protocol-v1)升级 Server 和反向代理。新 Worker 经容量协商后使用 `POST /v1/resource-claim`，旧 Worker 使用 `POST /v1/claim`。两者均使用 Worker 令牌，专用档位还核对 `X-PM-Capability`、`X-PM-Environment`、`X-PM-Worker-Id`。不匹配返回 422，保留原任务的尝试次数。先核对鉴权后的 `GET /v1/stats` 中 `effective_kinds` 和在线时间，再用合成输入验证 `/v1/status` 的签名回执。只有真实工具完成正反例才开放正式流量。
 
 运行仓库回归时使用 `cargo build --workspace --bins --locked`，然后执行 `python3 tests/service_e2e.py target/debug/pm-verifier-server target/debug/pm-worker /opt/lean/bin/lean`。此套件使用真实 Lean 和 Lake，守卫与证书工具使用合成夹具。搭配主仓的 `scripts/e2e_verifier_lanes.py` 可指定真实守卫和证书工作区。
 

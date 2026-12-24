@@ -30,7 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DEFAULT_LEAN_TIMEOUT_SECS: u64 = 60;
+pub(super) const DEFAULT_LEAN_TIMEOUT_SECS: u64 = 180;
 const MAX_LEAN_TIMEOUT_SECS: u64 = 600;
 // Ordinary Lean tasks retain a small default. Mathlib imports are promoted to
 // the larger budget in build_plan and rejected below if an explicit plan
@@ -39,6 +39,8 @@ pub(super) const DEFAULT_LEAN_MEMORY_MB: u32 = 1024;
 pub(super) const MATHLIB_LEAN_MEMORY_MB: u32 = 8192;
 pub(super) const MIN_LEAN_MEMORY_MB: u32 = 256;
 pub(super) const MAX_LEAN_MEMORY_MB: u32 = 32_768;
+pub(super) const MIN_LEAN_THREADS: u16 = 1;
+pub(super) const MAX_LEAN_THREADS: u16 = 64;
 pub(super) const MAX_REMOTE_PAYLOAD_BYTES: u64 = 2_621_440;
 const DEFAULT_RUNNER_TIMEOUT_SECS: u64 = 60;
 const MAX_RUNNER_TIMEOUT_SECS: u64 = 120;
@@ -69,37 +71,90 @@ impl Plan {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct LeanPlan {
     pub(super) request: Request,
     pub(super) source: String,
     pub(super) signatures: Vec<String>,
-    #[serde(default)]
     pub(super) allowed_imports: BTreeSet<String>,
-    #[serde(default)]
     pub(super) lake: Option<PathBuf>,
-    #[serde(default)]
     pub(super) target_module: Option<String>,
     pub(super) lean: PathBuf,
     pub(super) directory: PathBuf,
     pub(super) revision: String,
     pub(super) toolchain: String,
     pub(super) manifest_sha256: String,
-    #[serde(default = "default_lean_timeout")]
     pub(super) timeout_secs: u64,
-    #[serde(default = "default_lean_memory_mb")]
     pub(super) memory_mb: u32,
-    #[serde(default)]
+    pub(super) threads: u16,
+    pub(super) threads_explicit: bool,
+    pub(super) mathlib_required: bool,
     pub(super) allow_sorry: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LeanPlanWire {
+    request: Request,
+    source: String,
+    signatures: Vec<String>,
+    #[serde(default)]
+    allowed_imports: Option<BTreeSet<String>>,
+    #[serde(default)]
+    lake: Option<PathBuf>,
+    #[serde(default)]
+    target_module: Option<String>,
+    lean: PathBuf,
+    directory: PathBuf,
+    revision: String,
+    toolchain: String,
+    manifest_sha256: String,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    memory_mb: Option<u32>,
+    #[serde(default)]
+    threads: Option<u16>,
+    #[serde(default)]
+    allow_sorry: bool,
+}
+
+impl<'de> Deserialize<'de> for LeanPlan {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = LeanPlanWire::deserialize(deserializer)?;
+        let imports_known = wire.allowed_imports.is_some();
+        let allowed_imports = wire.allowed_imports.unwrap_or_default();
+        let imports = allowed_imports.iter().cloned().collect::<Vec<_>>();
+        let mathlib_required =
+            pm_executor::settings::needs_mathlib(&wire.source, &imports, imports_known);
+        let threads_explicit = wire.threads.is_some();
+        Ok(Self {
+            request: wire.request,
+            source: wire.source,
+            signatures: wire.signatures,
+            allowed_imports,
+            lake: wire.lake,
+            target_module: wire.target_module,
+            lean: wire.lean,
+            directory: wire.directory,
+            revision: wire.revision,
+            toolchain: wire.toolchain,
+            manifest_sha256: wire.manifest_sha256,
+            timeout_secs: wire.timeout_secs.unwrap_or_else(default_lean_timeout),
+            memory_mb: wire.memory_mb.unwrap_or(if mathlib_required {
+                MATHLIB_LEAN_MEMORY_MB
+            } else {
+                DEFAULT_LEAN_MEMORY_MB
+            }),
+            threads: wire.threads.unwrap_or(1),
+            threads_explicit,
+            mathlib_required,
+            allow_sorry: wire.allow_sorry,
+        })
+    }
 }
 
 fn default_lean_timeout() -> u64 {
     DEFAULT_LEAN_TIMEOUT_SECS
-}
-
-fn default_lean_memory_mb() -> u32 {
-    DEFAULT_LEAN_MEMORY_MB
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -109,7 +164,7 @@ pub(super) struct RemoteLeanPayload {
     pub(super) source: String,
     pub(super) signatures: Vec<String>,
     #[serde(default)]
-    pub(super) allowed_imports: BTreeSet<String>,
+    pub(super) allowed_imports: Option<BTreeSet<String>>,
     #[serde(default)]
     pub(super) target_module: Option<String>,
     #[serde(default)]
@@ -126,11 +181,21 @@ pub(super) struct LocalLeanConfig {
     pub(super) manifest_sha256: String,
     pub(super) timeout_secs: u64,
     pub(super) memory_mb: u32,
+    pub(super) memory_explicit: bool,
+    pub(super) threads: u16,
+    pub(super) threads_explicit: bool,
 }
 
 impl LocalLeanConfig {
     pub(super) fn build_plan(&self, payload: RemoteLeanPayload) -> LeanPlan {
-        let memory_mb = if requires_mathlib_memory(&payload.allowed_imports) {
+        let imports_known = payload.allowed_imports.is_some();
+        let allowed_imports = payload.allowed_imports.unwrap_or_default();
+        let requires_mathlib = pm_executor::settings::needs_mathlib(
+            &payload.source,
+            &allowed_imports.iter().cloned().collect::<Vec<_>>(),
+            imports_known,
+        );
+        let memory_mb = if requires_mathlib && !self.memory_explicit {
             self.memory_mb.max(MATHLIB_LEAN_MEMORY_MB)
         } else {
             self.memory_mb
@@ -139,7 +204,7 @@ impl LocalLeanConfig {
             request: payload.request,
             source: payload.source,
             signatures: payload.signatures,
-            allowed_imports: payload.allowed_imports,
+            allowed_imports,
             lake: self.lake.clone(),
             target_module: payload.target_module,
             lean: self.lean.clone(),
@@ -149,15 +214,12 @@ impl LocalLeanConfig {
             manifest_sha256: self.manifest_sha256.clone(),
             timeout_secs: self.timeout_secs,
             memory_mb,
+            threads: self.threads,
+            threads_explicit: self.threads_explicit,
+            mathlib_required: requires_mathlib,
             allow_sorry: payload.allow_sorry,
         }
     }
-}
-
-pub(super) fn requires_mathlib_memory(imports: &BTreeSet<String>) -> bool {
-    imports
-        .iter()
-        .any(|name| name == "Mathlib" || name.starts_with("Mathlib."))
 }
 
 #[derive(Deserialize)]
@@ -217,9 +279,26 @@ pub(super) fn validate_lean_plan(plan: &LeanPlan, request: &Request, cfg: &Servi
         && plan.lake.as_deref().is_none_or(is_safe_abs_path)
         && (1..=MAX_LEAN_TIMEOUT_SECS).contains(&plan.timeout_secs)
         && (MIN_LEAN_MEMORY_MB..=MAX_LEAN_MEMORY_MB).contains(&plan.memory_mb)
-        && (!requires_mathlib_memory(&plan.allowed_imports)
-            || plan.memory_mb >= MATHLIB_LEAN_MEMORY_MB)
+        && (MIN_LEAN_THREADS..=MAX_LEAN_THREADS).contains(&plan.threads)
+        && (!plan.mathlib_required || plan.memory_mb >= MATHLIB_LEAN_MEMORY_MB)
         && hex::encode(Sha256::digest(plan.source.as_bytes())) == request.content_sha256
+}
+
+pub(super) fn failure_class_for_non_diag(
+    class: Option<ExecutionClass>,
+    diagnostic: &str,
+) -> FailureClass {
+    match class {
+        Some(ExecutionClass::ResourceLimit) => {
+            if diagnostic.contains("time budget") || diagnostic.contains("deadline exceeded") {
+                FailureClass::Timeout
+            } else {
+                FailureClass::ResourceLimit
+            }
+        }
+        Some(ExecutionClass::Transport) => FailureClass::Timeout,
+        _ => FailureClass::Environment,
+    }
 }
 
 fn detail_from_diagnostic(diag: &str) -> Option<String> {
@@ -253,11 +332,11 @@ fn execute_lean(
             project_revision: &plan.revision,
         },
         memory_mb: plan.memory_mb,
-        threads: 1,
+        threads: plan.threads,
         limits: Limits {
             timeout: Duration::from_secs(plan.timeout_secs),
             output_bytes: 65_536,
-            address_space_bytes: 16 << 30,
+            address_space_bytes: pm_executor::UNLIMITED_ADDRESS_SPACE,
         },
     };
     let signatures = plan
@@ -296,10 +375,15 @@ fn execute_lean(
                     Some(format!("sha256:{}", result.artifacts_sha256)),
                 )
             }
-            Ok(result) if result.verdict.execution_class == Some(ExecutionClass::ResourceLimit) => {
-                (Outcome::InfraFault, Some(FailureClass::ResourceLimit), None)
-            }
-            Ok(_) | Err(_) => (Outcome::InfraFault, Some(FailureClass::Environment), None),
+            Ok(result) => (
+                Outcome::InfraFault,
+                Some(failure_class_for_non_diag(
+                    result.verdict.execution_class,
+                    &result.verdict.diagnostic,
+                )),
+                detail_from_diagnostic(&result.verdict.diagnostic),
+            ),
+            Err(_) => (Outcome::InfraFault, Some(FailureClass::Environment), None),
         };
     }
     if let Some(specialized) = &cfg.specialized {
@@ -313,7 +397,8 @@ fn execute_lean(
         } else if result.execution_class == Some(ExecutionClass::LeanDiag) {
             (Outcome::Failed, Some(FailureClass::ProofRejected), detail)
         } else {
-            (Outcome::InfraFault, Some(FailureClass::Environment), detail)
+            let class = failure_class_for_non_diag(result.execution_class, &result.diagnostic);
+            (Outcome::InfraFault, Some(class), detail)
         }
     } else {
         let result = verifier.verify(&module, cancel);
@@ -323,7 +408,8 @@ fn execute_lean(
         } else if result.counts_toward_job_outcome() {
             (Outcome::Failed, Some(FailureClass::ProofRejected), detail)
         } else {
-            (Outcome::InfraFault, Some(FailureClass::Environment), detail)
+            let class = failure_class_for_non_diag(result.execution_class, &result.diagnostic);
+            (Outcome::InfraFault, Some(class), detail)
         }
     }
 }
