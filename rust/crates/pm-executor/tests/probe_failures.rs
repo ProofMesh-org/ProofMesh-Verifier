@@ -143,9 +143,28 @@ fn concurrent_probe_cancellation_is_isolated_and_reusable() {
                 let probe = fixture_probe(dir);
                 let run = || {
                     let outcome = run_trusted_probe(&probe, LIMITS, cancel);
-                    // Inspect only this dedicated thread's children, including zombies.
-                    let children = fs::read_to_string("/proc/thread-self/children").unwrap();
-                    assert!(children.trim().is_empty(), "unreaped children: {children}");
+                    // Some kernels omit /proc/thread-self/children. ECHILD excludes
+                    // both live children and zombies without inspecting sibling probes.
+                    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+                    // SAFETY: waitid writes to a valid siginfo_t buffer. We only
+                    // inspect the return code and errno, never the buffer.
+                    let result = unsafe {
+                        libc::waitid(
+                            libc::P_ALL,
+                            0,
+                            info.as_mut_ptr(),
+                            libc::WEXITED
+                                | libc::WNOHANG
+                                | libc::WNOWAIT
+                                | libc::__WNOTHREAD
+                                | libc::__WALL,
+                        )
+                    };
+                    assert_eq!(result, -1, "probe left a live or unreaped child");
+                    assert_eq!(
+                        io::Error::last_os_error().raw_os_error(),
+                        Some(libc::ECHILD)
+                    );
                     outcome
                 };
                 assert_failure(run(), ExecutionClass::Transport, "probe cancelled");
