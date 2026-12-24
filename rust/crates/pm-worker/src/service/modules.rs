@@ -47,24 +47,30 @@ pub(super) fn header(modules: &BTreeSet<String>) -> String {
         .join(",")
 }
 
+#[derive(Default)]
+pub(super) struct Measurement {
+    pub(super) verified: BTreeSet<String>,
+    pub(super) retry: Vec<String>,
+}
+
 pub(super) fn measure(
     local: &LocalLeanConfig,
-    configured: &BTreeSet<String>,
+    configured: &[String],
     stop: &AtomicBool,
-) -> BTreeSet<String> {
+) -> Measurement {
     let baseline = TrustedBaseline {
         lean_toolchain: &local.toolchain,
         lake_manifest_sha256: &local.manifest_sha256,
         project_revision: &local.revision,
     };
     if baseline.validate_deployed(&local.directory).is_err() {
-        return BTreeSet::new();
+        return Measurement::default();
     }
     let start = Instant::now();
 
     let lock = local.directory.join(".workspace.lock");
-    let mut verified = BTreeSet::new();
-    for name in configured {
+    let mut result = Measurement::default();
+    for (index, name) in configured.iter().enumerate() {
         if stop.load(std::sync::atomic::Ordering::Acquire) {
             break;
         }
@@ -74,6 +80,11 @@ pub(super) fn measure(
         }
         let timeout = PROBE_TIME.min(TOTAL_PROBE_TIME.saturating_sub(start.elapsed()));
         if timeout.is_zero() {
+            // Untested names go first next tick, even if earlier imports
+            // repeatedly consume their entire individual deadline.
+            result
+                .retry
+                .splice(..0, configured[index..].iter().cloned());
             break;
         }
         let verifier = Verifier {
@@ -94,19 +105,27 @@ pub(super) fn measure(
                 address_space_bytes: pm_executor::UNLIMITED_ADDRESS_SPACE,
             },
         };
-        if verifier.check_environment(&[name.as_str()], stop).is_ok() {
-            verified.insert(name.clone());
+        match verifier.check_environment(&[name.as_str()], stop) {
+            Ok(_) => {
+                result.verified.insert(name.clone());
+            }
+            Err(
+                pm_domain::ExecutionClass::ResourceLimit | pm_domain::ExecutionClass::Transport,
+            ) => {
+                result.retry.push(name.clone());
+            }
+            Err(_) => (),
         }
     }
-    verified
+    result
 }
 
 pub(super) fn measure_until_shutdown(
     local: &LocalLeanConfig,
-    configured: &BTreeSet<String>,
+    configured: &[String],
     shutdown: &super::ShutdownControl,
     heartbeat: &std::path::Path,
-) -> BTreeSet<String> {
+) -> Measurement {
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let task = scope.spawn(|| measure(local, configured, &stop));

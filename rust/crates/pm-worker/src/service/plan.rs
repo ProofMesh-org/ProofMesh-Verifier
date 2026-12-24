@@ -342,12 +342,9 @@ fn check_required(
     verifier: &Verifier<'_>,
     required: &[&str],
     stop: &AtomicBool,
-) -> Result<(), FailureClass> {
-    if required.is_empty() {
-        return Ok(());
-    }
+) -> Result<(), (FailureClass, BTreeSet<String>)> {
     let start = Instant::now();
-    for chunk in required.chunks(pm_executor::guard::MAX_COMMUNITY_IMPORTS) {
+    let probe_imports = |chunk: &[&str]| {
         let timeout = verifier.limits.timeout.saturating_sub(start.elapsed());
         if timeout.is_zero() {
             return Err(FailureClass::Timeout);
@@ -367,7 +364,28 @@ fn check_required(
         };
         probe
             .check_environment_diagnostic(chunk, stop)
-            .map_err(|(class, diagnostic)| failure_class_for_non_diag(Some(class), &diagnostic))?;
+            .map(|_| ())
+            .map_err(|(class, diagnostic)| failure_class_for_non_diag(Some(class), &diagnostic))
+    };
+    for chunk in required.chunks(pm_executor::guard::MAX_COMMUNITY_IMPORTS) {
+        if let Err(class) = probe_imports(chunk) {
+            let mut missing = BTreeSet::new();
+            if class == FailureClass::Environment {
+                // A broken combination is not evidence against any one import.
+                // Isolate only the failed chunk within the original deadline.
+                for &name in chunk {
+                    if chunk.len() > 1 {
+                        match probe_imports(&[name]) {
+                            Ok(()) => continue,
+                            Err(FailureClass::Environment) => (),
+                            Err(_) => break,
+                        }
+                    }
+                    missing.insert(name.to_owned());
+                }
+            }
+            return Err((class, missing));
+        }
     }
     Ok(())
 }
@@ -376,7 +394,7 @@ pub(super) struct DispatchOutcome {
     pub(super) outcome: Outcome,
     pub(super) failure: Option<FailureClass>,
     pub(super) detail: Option<String>,
-    pub(super) withdraw_modules: bool,
+    pub(super) withdraw_modules: BTreeSet<String>,
 }
 
 impl DispatchOutcome {
@@ -389,7 +407,7 @@ impl DispatchOutcome {
             outcome,
             failure,
             detail,
-            withdraw_modules: false,
+            withdraw_modules: BTreeSet::new(),
         }
     }
 
@@ -418,12 +436,12 @@ fn execute_lean(plan: &LeanPlan, cfg: &ServiceConfig, cancel: &AtomicBool) -> Di
         },
     };
     let required: Vec<&str> = plan.required_modules.iter().map(String::as_str).collect();
-    if let Err(class) = check_required(&verifier, &required, cancel) {
+    if let Err((class, withdraw_modules)) = check_required(&verifier, &required, cancel) {
         return DispatchOutcome {
             outcome: Outcome::InfraFault,
             failure: Some(class),
             detail: None,
-            withdraw_modules: class == FailureClass::Environment,
+            withdraw_modules,
         };
     }
     let signatures = plan
@@ -459,22 +477,26 @@ fn execute_lean(plan: &LeanPlan, cfg: &ServiceConfig, cancel: &AtomicBool) -> Di
         if result.ok && result.guard_ok && result.compiler_checked {
             DispatchOutcome::new(Outcome::Passed, None, None)
         } else if result.counts_toward_job_outcome() {
-            if let Err(class) = check_required(&verifier, &required, cancel) {
+            if let Err((class, withdraw_modules)) = check_required(&verifier, &required, cancel) {
                 DispatchOutcome {
                     outcome: Outcome::InfraFault,
                     failure: Some(class),
                     detail: None,
-                    withdraw_modules: class == FailureClass::Environment,
+                    withdraw_modules,
                 }
             } else {
                 DispatchOutcome::new(Outcome::Failed, Some(FailureClass::ProofRejected), detail)
             }
         } else {
             let class = failure_class_for_non_diag(result.execution_class, &result.diagnostic);
-            let withdraw_modules = class == FailureClass::Environment
-                && result.guard_ok
-                && !required.is_empty()
-                && check_required(&verifier, &required, cancel) == Err(FailureClass::Environment);
+            let withdraw_modules = if class == FailureClass::Environment && result.guard_ok {
+                check_required(&verifier, &required, cancel)
+                    .err()
+                    .map(|(_, missing)| missing)
+                    .unwrap_or_default()
+            } else {
+                BTreeSet::new()
+            };
             DispatchOutcome {
                 outcome: Outcome::InfraFault,
                 failure: Some(class),

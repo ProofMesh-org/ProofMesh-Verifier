@@ -58,10 +58,10 @@ PM_VERIFY_TOOLKIT_REPO=/srv/goldbach-proofs
 
 - 多节点终审池的 Host 使用既有的 `PM_VERIFY_WORKER_ID=*` 来接收不同合格节点的签名结果。固定单节点配置仍只接受指定 ID。Host 在固定环境中设置 `PM_VERIFY_REQUIRED_MODULES=Project.Core,Project.Facts`。它只把项目白名单中、本次组装出的导入头实际使用的配置项写入 `required_modules`。仅允许导入的模块没有可用性承诺。未配置时省略此字段。
 - Worker 在已有本地 Lean/Lake 基线配置上设置 `PM_VERIFY_CAPABILITY=lean4:l1`、与 Server 相同的 `PM_VERIFY_ENVIRONMENT` 和 `PM_VERIFY_LEAN_MODULES=Project.Core,Project.Facts`。使用容器时要把这些变量传入进程。两份列表均为精确模块名，最多 128 项、8192 字节。启用时不能同时设置本地计划目录 `PM_VERIFY_PLANS`。
-- Worker 在首次领取前预留本地资源，逐项运行独立导入检查。只把通过检查的模块放入 `/v1/resource-claim` 的 `X-PM-Lean-Modules` 请求头，并同时发送通道、环境和节点 ID。能力不授予信任，也不豁免防自验证。旧版 `/v1/claim` 和兼容草稿入口即使带模块头也只能领取无此要求的任务。常驻 Worker 遇到环境故障后撤回该任务要求的模块。修复缺失产物或 Lake 搜索路径后，重启 Worker 重新探测。
+- Worker 在首次领取前预留本地资源，逐项运行独立导入检查。只把通过检查的模块放入 `/v1/resource-claim` 的 `X-PM-Lean-Modules` 请求头，并同时发送通道、环境和节点 ID。能力不授予信任，也不豁免防自验证。旧版 `/v1/claim` 和兼容草稿入口即使带模块头也只能领取无此要求的任务。常驻 Worker 只撤回独立导入检查确认不可用的模块。组合导入失败时，在原探测时限内逐项复查。源码错误不会撤回健康模块。临时 CPU 或内存不足时暂停领取或推迟高内存探测，资源恢复后重试待测模块。修复缺失产物或 Lake 搜索路径后，重启 Worker 重新探测。
 
 队列在发放租约前同时检查资源资格和模块集合。资源不足时沿用 [资源准入协议](../deploy/README.md#resource-protocol-v1)，在 `/v1/start` 之前拒领不消耗尝试次数。在 `/v1/status` 中，`queued` 且 `scheduling.reason=waiting_for_eligible_worker` 表示仍在等待合格节点。检查 `scheduling.required_modules` 和 `scheduling.environment_fault_workers`。等待本身不消耗尝试次数。
 
-Worker 在执行前及拒证前用相同基线独立复查声明的模块。环境探针失败时返回 `infra_fault/environment`，资源或超时故障保留原有分类。队列沿用尝试上限，当前请求跳过已报告环境故障的节点，重启后仍生效。未声明的错误导入和真正的证明错误不会仅因诊断文本触发环境重试。
+Worker 在执行前及拒证前用相同基线独立复查声明的模块。环境探针失败时返回 `infra_fault/environment`，资源或超时故障保留原有分类。队列沿用尝试上限。未确认模块故障时，新 Worker 在环境错误回执上附带 `X-PM-Module-Fault: none`，允许同一节点重试。已确认模块故障或旧版未区分故障原因时，当前请求跳过该节点，重启后仍生效。未声明的错误导入和真正的证明错误不会仅因诊断文本触发环境重试。
 
 声明任务未结清时请保留新版 Server 和队列数据。旧 Server 不识别新增字段，不能用于承接这些请求。草稿、专用通道和旧任务不自动推断依赖。

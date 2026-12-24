@@ -1967,7 +1967,7 @@ case "$source" in
     echo "'goal' does not depend on any axioms"
     ;;
   *)
-    if [ -e lost ]; then echo '<stdin>:1:1: error: missing module'; exit 1; fi
+    if [ -e lost ] && echo "$source" | grep -q "import Toy.Base"; then echo '<stdin>:1:1: error: missing module'; exit 1; fi
     echo "'proofMeshSelfcheck' does not depend on any axioms"
     ;;
 esac
@@ -2008,7 +2008,7 @@ fn source_env_fault_preserves_verified_modules_while_probe_failure_withdraws() {
     req1.environment_id = "lean436".into();
     let lease1 = sample_lease(&req1, 220);
 
-    let ok_source = "import Toy.Base\ntheorem goal : True := by trivial\n";
+    let ok_source = "import Other.Base\nimport Toy.Base\ntheorem goal : True := by trivial\n";
     let mut req2 = sample_req("lean4:l1", ok_source.as_bytes());
     req2.request_id = "req-lost-module".into();
     req2.environment_id = "lean436".into();
@@ -2042,6 +2042,11 @@ fn source_env_fault_preserves_verified_modules_while_probe_failure_withdraws() {
                 "200 OK",
                 &json!({"request": req, "lease": lease}),
             );
+            let modules = if source == ok_source {
+                vec!["Other.Base", "Toy.Base"]
+            } else {
+                vec!["Toy.Base"]
+            };
             let mut stream = expect_http(&listener, "/v1/payload");
             write_http_json(
                 &mut stream,
@@ -2050,8 +2055,8 @@ fn source_env_fault_preserves_verified_modules_while_probe_failure_withdraws() {
                     "request": req,
                     "source": source,
                     "signatures": ["theorem goal : True"],
-                    "allowed_imports": ["Toy.Base"],
-                    "required_modules": ["Toy.Base"]
+                    "allowed_imports": modules,
+                    "required_modules": modules
                 }),
             );
             let mut stream = expect_http(&listener, "/v1/start");
@@ -2110,23 +2115,38 @@ fn source_env_fault_preserves_verified_modules_while_probe_failure_withdraws() {
 
 #[test]
 fn module_measurement_retries_after_temporary_dynamic_memory_shortage() {
+    assert_measurement_recovers(false);
+}
+
+#[test]
+fn module_measurement_retries_after_temporary_cpu_quota_shortage() {
+    assert_measurement_recovers(true);
+}
+
+fn assert_measurement_recovers(cpu: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let local = setup_stub_lean_workspace(root);
     let mut cfg = test_cfg(root.to_owned(), Some("lean4:l1"), Some("lean436"), None);
     cfg.plans = None;
     cfg.local_lean = Some(local);
-    cfg.configured_modules = BTreeSet::from(["Init".into(), "Mathlib".into()]);
-    cfg.modules_measured = AtomicBool::new(false);
+    cfg.pending_modules = std::sync::Mutex::new(vec!["Init".into(), "Mathlib".into()]);
     // 4 GiB available passes the 3 GiB floor & 1 GiB minimum reservation, but fails Mathlib probe.
-    set_available(root, 4);
+    if cpu {
+        let lean = cfg.local_lean.as_mut().unwrap();
+        lean.threads = 2;
+        lean.threads_explicit = true;
+        fs::write(root.join("groups/cpu.max"), "100000 100000").unwrap();
+    } else {
+        set_available(root, 4);
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     cfg.base = format!("http://{}/", listener.local_addr().unwrap())
         .parse()
         .unwrap();
     let server = thread::spawn(move || {
-        // Tick 1: dynamic memory shortage pauses without claiming or completing measurement.
+        // Tick 1: resource shortage pauses without claiming or completing measurement.
         let (path, body, mut stream) = accept_test_request_until(
             &listener,
             Instant::now() + TEST_HTTP_LIMIT,
@@ -2137,7 +2157,7 @@ fn module_measurement_retries_after_temporary_dynamic_memory_shortage() {
         assert_eq!(report["available_slots"], 0);
         write_http_json(&mut stream, "200 OK", &resource_ack());
 
-        // Tick 2: memory recovers, both Init and Mathlib are measured and advertised.
+        // Tick 2: capacity recovers, both Init and Mathlib are measured and advertised.
         let (path, body, mut stream) = accept_test_request_until(
             &listener,
             Instant::now() + TEST_HTTP_LIMIT,
@@ -2168,16 +2188,17 @@ fn module_measurement_retries_after_temporary_dynamic_memory_shortage() {
         tick(&client, &renew_client, &cfg, &shutdown, false),
         Ok(TickOutcome::Paused)
     );
-    assert!(!cfg.modules_measured.load(Ordering::Acquire));
+    assert!(!cfg.pending_modules.lock().unwrap().is_empty());
     assert!(cfg.verified_modules.lock().unwrap().is_empty());
     assert_eq!(cfg.ledger.used(), (0, 0, 0));
 
+    fs::write(root.join("groups/cpu.max"), "max 100000").unwrap();
     set_available(root, 24);
     assert_eq!(
         tick(&client, &renew_client, &cfg, &shutdown, false),
         Ok(TickOutcome::Idle)
     );
-    assert!(cfg.modules_measured.load(Ordering::Acquire));
+    assert!(cfg.pending_modules.lock().unwrap().is_empty());
     assert_eq!(
         *cfg.verified_modules.lock().unwrap(),
         BTreeSet::from(["Init".into(), "Mathlib".into()])
@@ -2187,15 +2208,14 @@ fn module_measurement_retries_after_temporary_dynamic_memory_shortage() {
 }
 
 #[test]
-fn module_measurement_skips_mathlib_when_static_budget_is_too_small() {
+fn module_measurement_retries_mathlib_when_cgroup_ceiling_increases() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let local = setup_stub_lean_workspace(root);
     let mut cfg = test_cfg(root.to_owned(), Some("lean4:l1"), Some("lean436"), None);
     cfg.plans = None;
     cfg.local_lean = Some(local);
-    cfg.configured_modules = BTreeSet::from(["Init".into(), "Mathlib".into()]);
-    cfg.modules_measured = AtomicBool::new(false);
+    cfg.pending_modules = std::sync::Mutex::new(vec!["Init".into(), "Mathlib".into()]);
     // 6 GiB static cgroup ceiling cannot fit Mathlib (8 GiB), but can fit Init.
     fs::write(root.join("groups/memory.max"), format!("{}", 6u64 << 30)).unwrap();
     fs::write(
@@ -2211,19 +2231,21 @@ fn module_measurement_skips_mathlib_when_static_budget_is_too_small() {
         .parse()
         .unwrap();
     let server = thread::spawn(move || {
-        let mut stream = expect_http(&listener, "/v1/capacity");
-        write_http_json(&mut stream, "200 OK", &resource_ack());
-        let (path, _, headers, mut stream) = accept_test_request_headers_until(
-            &listener,
-            Instant::now() + TEST_HTTP_LIMIT,
-            "static-budget resource-claim",
-        );
-        assert_eq!(path, "/v1/resource-claim");
-        assert_eq!(
-            headers.get("x-pm-lean-modules").map(String::as_str),
-            Some("Init")
-        );
-        write_http_json(&mut stream, "200 OK", &json!(null));
+        for expected in ["Init", "Init,Mathlib"] {
+            let mut stream = expect_http(&listener, "/v1/capacity");
+            write_http_json(&mut stream, "200 OK", &resource_ack());
+            let (path, _, headers, mut stream) = accept_test_request_headers_until(
+                &listener,
+                Instant::now() + TEST_HTTP_LIMIT,
+                "static-budget resource-claim",
+            );
+            assert_eq!(path, "/v1/resource-claim");
+            assert_eq!(
+                headers.get("x-pm-lean-modules").map(String::as_str),
+                Some(expected)
+            );
+            write_http_json(&mut stream, "200 OK", &json!(null));
+        }
     });
 
     let client = loopback_test_client(Duration::from_secs(5));
@@ -2233,11 +2255,21 @@ fn module_measurement_skips_mathlib_when_static_budget_is_too_small() {
         tick(&client, &renew_client, &cfg, &shutdown, false),
         Ok(TickOutcome::Idle)
     );
-    assert!(cfg.modules_measured.load(Ordering::Acquire));
+    assert_eq!(
+        *cfg.pending_modules.lock().unwrap(),
+        vec!["Mathlib".to_owned()]
+    );
     assert_eq!(
         *cfg.verified_modules.lock().unwrap(),
         BTreeSet::from(["Init".into()])
     );
+    assert_eq!(cfg.ledger.used(), (0, 0, 0));
+    fs::write(root.join("groups/memory.max"), "max").unwrap();
+    assert_eq!(
+        tick(&client, &renew_client, &cfg, &shutdown, false),
+        Ok(TickOutcome::Idle)
+    );
+    assert!(cfg.pending_modules.lock().unwrap().is_empty());
     assert_eq!(cfg.ledger.used(), (0, 0, 0));
     join_test_http(server);
 }

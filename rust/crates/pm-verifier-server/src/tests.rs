@@ -1290,6 +1290,84 @@ async fn auth_runs_before_body_extraction_and_static_worker_skips_cooldown() {
 }
 
 #[tokio::test]
+async fn pruning_and_reenqueueing_same_id_preserves_fresh_lean_sidecars() {
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = static_test_app(td.path(), KEY_V1, None);
+    Arc::get_mut(&mut cfg).unwrap().max_retained_jobs = 1;
+    let router = build_router(cfg.clone());
+    let old: LeanPayload = serde_json::from_value(sample_lean_payload(
+        "prune-reuse-id",
+        "lean4:l1",
+        "theorem goal : True := by trivial\n",
+        false,
+        Some("old-submitter"),
+    ))
+    .unwrap();
+    let policy = pm_verifier_contract::queue::TrustPolicy::with_trusted_executor("w1").unwrap();
+    cfg.queue
+        .transact(|q| {
+            q.enqueue(old.request.clone())?;
+            let lease = q.claim("w1", &[], 100, 60)?.unwrap();
+            let receipt = pm_verifier_contract::protocol::Receipt::from_request_and_lease(
+                &old.request,
+                &lease,
+                pm_verifier_contract::protocol::Outcome::Passed,
+                None,
+                true,
+                None,
+            );
+            q.complete(receipt, &policy, 101)?;
+            Ok(())
+        })
+        .unwrap();
+    cfg.registry
+        .lock()
+        .unwrap()
+        .record_submitter("prune-reuse-id", Some("old-submitter"));
+
+    let mut fresh_json = sample_lean_payload(
+        "prune-reuse-id",
+        "lean4:l1",
+        "import Mathlib\ntheorem goal : True := by trivial\n",
+        false,
+        Some("fresh-submitter"),
+    );
+    fresh_json["required_modules"] = json!(["Mathlib"]);
+    let fresh_payload: LeanPayload = serde_json::from_value(fresh_json).unwrap();
+    let (code, _, response) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(serde_json::to_value(&fresh_payload).unwrap()),
+    )
+    .await;
+    assert_eq!(code, Code::OK, "{response}");
+
+    let restored_queue = QueueStore::in_state_dir(td.path());
+    let restored_payloads = PayloadStore::new(td.path());
+    restored_queue
+        .read(|q| {
+            let job = q.jobs.get("prune-reuse-id").unwrap();
+            assert_eq!(job.request, fresh_payload.request);
+            assert_eq!(job.state, pm_verifier_contract::queue::JobState::Queued);
+            let payload = restored_payloads.load_for_job(job)?.unwrap();
+            assert_eq!(payload, fresh_payload);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        cfg.registry
+            .lock()
+            .unwrap()
+            .submitters
+            .get("prune-reuse-id")
+            .map(String::as_str),
+        Some("fresh-submitter")
+    );
+}
+
+#[tokio::test]
 async fn long_poll_claim_wakes_immediately_on_shutdown() {
     let td = tempfile::tempdir().unwrap();
     let cfg = static_test_app(td.path(), KEY_V1, Some("k1"));
@@ -2186,6 +2264,70 @@ async fn claim_as(router: &Router, token: &str, headers: &[(&str, &str)], expect
 }
 
 #[tokio::test]
+async fn source_environment_fault_retries_same_worker_across_restart_to_limit() {
+    let td = tempfile::tempdir().unwrap();
+    let mut payload = sample_lean_payload(
+        "source-env",
+        "lean4:l1",
+        "import Mathlib\n-- @[simp]\ntheorem goal : True := by trivial\n",
+        false,
+        None,
+    );
+    payload["required_modules"] = json!(["Mathlib"]);
+    let router = build_router(static_test_app(td.path(), KEY_V1, None));
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    drop(router);
+    for attempt in 1..=3 {
+        let router = build_router(static_test_app(td.path(), KEY_V1, None));
+        let claim = claim_as(
+            &router,
+            WORKER_TOKEN,
+            &module_headers("worker-1", "Mathlib"),
+            Code::OK,
+        )
+        .await;
+        assert_eq!(claim["lease"]["attempt"], attempt);
+        let (code, _, body) = send_req(
+            &router,
+            Method::POST,
+            "/v1/complete",
+            Some(WORKER_TOKEN),
+            &[("x-pm-module-fault", "none")],
+            Some(make_receipt(&claim, "infra_fault", Some("environment"))),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(
+            body["status"],
+            if attempt == 3 {
+                "completed"
+            } else {
+                "requeued"
+            }
+        );
+        let (code, _, status) = send_json(
+            &router,
+            Method::POST,
+            "/v1/status",
+            Some(HOST_TOKEN),
+            Some(json!({"request_id":"source-env"})),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(status["scheduling"]["environment_fault_workers"], json!([]));
+        assert_eq!(status["attempts"], attempt);
+    }
+}
+
+#[tokio::test]
 async fn declared_modules_filter_before_lease_and_survive_restart() {
     fn app_for(dir: &Path, id: &str) -> App {
         let mut cfg = static_test_app(dir, KEY_V1, None);
@@ -3041,4 +3183,134 @@ async fn worker_version_and_backend_surface_in_stats_with_validation() {
     );
     assert_eq!(crate::registry::capability_backend(""), None);
     assert_eq!(crate::registry::capability_backend("界"), Some("界"));
+}
+
+#[tokio::test]
+async fn draft_infra_fault_requeue_wakes_healthy_long_poll_worker_and_backs_off_failed_worker() {
+    let td = tempfile::tempdir().unwrap();
+    let host = Arc::new(Mutex::new(MockHostState::default()));
+    let tok_a = "pmt_draft-worker-a";
+    let tok_b = "pmt_draft-worker-b";
+    host.lock().unwrap().tokens.insert(
+        tok_a.into(),
+        ("member-a".into(), vec!["draft_verifier".into()]),
+    );
+    host.lock().unwrap().tokens.insert(
+        tok_b.into(),
+        ("member-b".into(), vec!["draft_verifier".into()]),
+    );
+    let host_url = spawn_mock_host(host).await;
+    let cfg = unified_test_app(td.path(), host_url, 0, false);
+    let internal = build_internal_router(cfg.clone());
+    let worker = build_worker_router(cfg.clone());
+    let caps = &[("x-pm-capabilities", "allow-sorry,probe")];
+
+    // Complete initial probe for both workers so both are ready.
+    for tok in [tok_a, tok_b] {
+        let (code, _, probe) =
+            send_req(&worker, Method::POST, "/v1/claim", Some(tok), caps, None).await;
+        assert_eq!(code, Code::OK);
+        let (code, _, _) = send_req(
+            &worker,
+            Method::POST,
+            "/v1/complete",
+            Some(tok),
+            caps,
+            Some(make_receipt(&probe, "passed", None)),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
+
+    // Enqueue draft job and let worker A claim attempt 1.
+    let (code, _, _) = send_json(
+        &internal,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(sample_lean_payload(
+            "draft-requeue-wake-1",
+            "lean4:l1-draft",
+            "theorem goal : True := by trivial\n",
+            false,
+            Some("submitter"),
+        )),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, claimed1) =
+        send_req(&worker, Method::POST, "/v1/claim", Some(tok_a), caps, None).await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(claimed1["request"]["request_id"], "draft-requeue-wake-1");
+    assert_eq!(claimed1["lease"]["attempt"], 1);
+
+    // Worker B enters a 15s long-poll waiting for draft work.
+    let worker_b = worker.clone();
+    let poll_b = tokio::spawn(async move {
+        send_req(
+            &worker_b,
+            Method::POST,
+            "/v1/claim",
+            Some(tok_b),
+            &[
+                ("x-pm-capabilities", "allow-sorry,probe"),
+                ("x-pm-wait-secs", "15"),
+            ],
+            None,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Worker A reports Timeout infra_fault -> requeued and immediately wakes worker B.
+    let (code, _, comp) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(tok_a),
+        caps,
+        Some(make_receipt(&claimed1, "infra_fault", Some("timeout"))),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(comp["status"], "requeued");
+
+    // Worker B wakes promptly and claims attempt 2 (rather than waiting out the 15s poll).
+    let (code_b, _, claimed2) = timeout(Duration::from_secs(2), poll_b)
+        .await
+        .expect("worker B long-poll must wake promptly on draft requeue")
+        .unwrap();
+    assert_eq!(code_b, Code::OK);
+    assert_eq!(claimed2["request"]["request_id"], "draft-requeue-wake-1");
+    assert_eq!(claimed2["lease"]["attempt"], 2);
+
+    // Worker A immediately polling again gets null (job is already leased to B and A is backed off).
+    let (code_a, _, idle_a) =
+        send_req(&worker, Method::POST, "/v1/claim", Some(tok_a), caps, None).await;
+    assert_eq!(code_a, Code::OK);
+    assert!(idle_a.is_null());
+
+    // If worker B also hits resource_limit, both A and B are within their failure-time
+    // backoff window, so neither immediately burns attempt 3.
+    let (code_b2, _, comp_b) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(tok_b),
+        caps,
+        Some(make_receipt(
+            &claimed2,
+            "infra_fault",
+            Some("resource_limit"),
+        )),
+    )
+    .await;
+    assert_eq!(code_b2, Code::OK);
+    assert_eq!(comp_b["status"], "requeued");
+    for tok in [tok_a, tok_b] {
+        let (code, _, idle) =
+            send_req(&worker, Method::POST, "/v1/claim", Some(tok), caps, None).await;
+        assert_eq!(code, Code::OK);
+        assert!(idle.is_null());
+    }
 }
