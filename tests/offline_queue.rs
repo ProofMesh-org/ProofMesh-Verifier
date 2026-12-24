@@ -192,6 +192,9 @@ fn infra_fault_requeues_until_max_attempts_then_completes() {
     assert!(s3.active_lease.is_none());
     assert_eq!(s3.attempt_history.len(), 3);
     assert_eq!(s3.receipt, Some(r3));
+
+    // A terminal InfraFault must not be requeued or claimable again.
+    assert!(queue.claim("w4", &[], 40, 20).unwrap().is_none());
 }
 
 #[test]

@@ -683,4 +683,82 @@ mod tests {
         assert_eq!(req2.request_id, "draft-expire");
         assert_eq!(lease2.attempt, 2);
     }
+
+    #[test]
+    fn replaced_draft_lease_cannot_renew_or_complete_over_new_lease() {
+        let mut q = DraftQueue::default();
+        let request = sample_draft("draft-stale", "theorem goal : True := by trivial\n", false);
+        q.enqueue(request, 100).unwrap();
+
+        let (req1, lease1, _) = q.claim("w1", true, 101, 120).unwrap();
+        let (req2, lease2, _) = q.claim("w2", true, 221, 120).unwrap();
+        assert_eq!(req1.request_id, req2.request_id);
+        assert_ne!(lease1.lease_id, lease2.lease_id);
+        assert_eq!(lease2.attempt, 2);
+
+        assert!(q
+            .renew(&req1.request_id, &lease1.lease_id, "w1", 221, 120,)
+            .is_err());
+        let stale = Receipt::from_request_and_lease(
+            &req1,
+            &lease1,
+            Outcome::InfraFault,
+            Some(FailureClass::Timeout),
+            false,
+            Some("late worker".into()),
+        );
+        assert!(q.complete("w1", &stale, 221).is_err());
+
+        let status = q.status("draft-stale", 221).unwrap();
+        assert_eq!(status["state"], "leased");
+        assert_eq!(status["attempts"], 2);
+        assert_eq!(status["draft_result"], Value::Null);
+
+        let done = Receipt::from_request_and_lease(
+            &req2,
+            &lease2,
+            Outcome::Passed,
+            None,
+            true,
+            Some("new worker".into()),
+        );
+        assert_eq!(
+            q.complete("w2", &done, 222).unwrap(),
+            DraftCompleteOutcome::Completed { passed: true }
+        );
+    }
+
+    #[test]
+    fn infra_fault_reaches_draft_attempt_limit_without_unbounded_requeue() {
+        let mut q = DraftQueue::default();
+        q.enqueue(
+            sample_draft("draft-limit", "theorem goal : True := by trivial\n", false),
+            100,
+        )
+        .unwrap();
+
+        for (worker, now) in [("w1", 101), ("w2", 102), ("w3", 103)] {
+            let (request, lease, _) = q.claim(worker, true, now, 120).unwrap();
+            let fault = Receipt::from_request_and_lease(
+                &request,
+                &lease,
+                Outcome::InfraFault,
+                Some(FailureClass::Environment),
+                false,
+                Some("fixture fault".into()),
+            );
+            let result = q.complete(worker, &fault, now + 1).unwrap();
+            if worker == "w3" {
+                assert_eq!(result, DraftCompleteOutcome::Completed { passed: false });
+            } else {
+                assert_eq!(result, DraftCompleteOutcome::Requeued);
+            }
+        }
+
+        assert!(q.claim("w4", true, 105, 120).is_none());
+        let status = q.status("draft-limit", 105).unwrap();
+        assert_eq!(status["state"], "completed");
+        assert_eq!(status["attempts"], 3);
+        assert_eq!(status["draft_result"]["outcome"], "infra_fault");
+    }
 }

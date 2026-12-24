@@ -603,6 +603,8 @@ fn drain_1st_sigterm_finishes_active_job_and_submits_receipt() {
         let mut renew_count = 0usize;
         let mut completed = None;
         let mut saw_draining = false;
+        let mut claim_count = 0usize;
+        let mut complete_seen = false;
         listener.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
@@ -614,12 +616,11 @@ fn drain_1st_sigterm_finishes_active_job_and_submits_receipt() {
                             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                             if body["available_slots"] == 0 && body["reason"] == "draining" {
                                 saw_draining = true;
-                                write_http_json(&mut stream, "200 OK", &resource_ack());
-                                break;
                             }
                             write_http_json(&mut stream, "200 OK", &resource_ack());
                         }
                         "/v1/resource-claim" => {
+                            claim_count += 1;
                             write_http_json(
                                 &mut stream,
                                 "200 OK",
@@ -649,6 +650,7 @@ fn drain_1st_sigterm_finishes_active_job_and_submits_receipt() {
                                 "200 OK",
                                 &json!({"status": "completed", "receipt": receipt}),
                             );
+                            complete_seen = true;
                         }
                         other => panic!("unexpected {other}"),
                     }
@@ -658,16 +660,23 @@ fn drain_1st_sigterm_finishes_active_job_and_submits_receipt() {
                 }
                 Err(e) => panic!("{e}"),
             }
+            if saw_draining && complete_seen {
+                break;
+            }
         }
         assert!(saw_draining, "missing draining capacity report");
-        (renew_count, completed)
+        (renew_count, completed, claim_count)
     });
     let client = loopback_test_client(Duration::from_secs(5));
     let renew_client = build_renew_client(&cfg.base).unwrap();
     assert_eq!(run_loop(&client, &renew_client, &cfg, &shutdown), Ok(()));
-    let (renew_count, completed) = join_test_http(server);
+    let (renew_count, completed, claim_count) = join_test_http(server);
     assert!(renew_count >= 1, "renewer must keep renewing during drain");
     assert_eq!(completed, Some(Outcome::Passed));
+    assert_eq!(
+        claim_count, 1,
+        "draining worker must never claim a second job"
+    );
     assert_eq!(cfg.ledger.used(), (0, 0, 0));
 }
 

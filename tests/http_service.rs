@@ -841,6 +841,32 @@ fn http_requeues_expired_leases_and_retries_infra_faults() {
     assert_eq!(lease2["attempt"], 2);
     assert_ne!(lease2["lease_id"], lease1["lease_id"]);
 
+    // The expired worker must not renew or complete after a replacement lease
+    // has already taken ownership of the same request.
+    let (status, stale_renew) = post_at(
+        addr,
+        "/v1/leases/renew",
+        &json!({
+            "request_id": "job-t",
+            "lease_id": lease_id1,
+            "worker_id": "w1",
+            "ttl": 10
+        }),
+        120,
+    );
+    assert_eq!(status, 409);
+    assert_eq!(stale_renew["code"], "stale_lease");
+
+    let stale_receipt = receipt_for(&request, &lease1, "not_run", false);
+    let (status, stale_complete) = post_at(addr, "/v1/receipts", &stale_receipt, 120);
+    assert_eq!(status, 409);
+    assert_eq!(stale_complete["code"], "stale_lease");
+
+    let (status, active) = get(addr, "/v1/jobs/job-t");
+    assert_eq!(status, 200);
+    assert_eq!(active["state"], "leased");
+    assert_eq!(active["active_lease"], lease2);
+
     let mut fault = receipt_for(&request, &lease2, "infra_fault", false);
     fault["failure_class"] = json!("environment");
     fault["detail"] = json!("worker image unavailable");
