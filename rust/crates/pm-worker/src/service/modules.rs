@@ -16,6 +16,10 @@ const MAX_HEADER_BYTES: usize = 8192;
 const TOTAL_PROBE_TIME: Duration = Duration::from_secs(120);
 const PROBE_TIME: Duration = Duration::from_secs(30);
 
+pub(super) fn needs_mathlib(name: &str) -> bool {
+    pm_executor::settings::needs_mathlib("", &[name.to_owned()], true)
+}
+
 pub(super) fn parse(raw: Option<&str>) -> Result<BTreeSet<String>, ServiceError> {
     let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(BTreeSet::new());
@@ -43,7 +47,11 @@ pub(super) fn header(modules: &BTreeSet<String>) -> String {
         .join(",")
 }
 
-pub(super) fn measure(local: &LocalLeanConfig, configured: &BTreeSet<String>) -> BTreeSet<String> {
+pub(super) fn measure(
+    local: &LocalLeanConfig,
+    configured: &BTreeSet<String>,
+    stop: &AtomicBool,
+) -> BTreeSet<String> {
     let baseline = TrustedBaseline {
         lean_toolchain: &local.toolchain,
         lake_manifest_sha256: &local.manifest_sha256,
@@ -53,10 +61,17 @@ pub(super) fn measure(local: &LocalLeanConfig, configured: &BTreeSet<String>) ->
         return BTreeSet::new();
     }
     let start = Instant::now();
-    let stop = AtomicBool::new(false);
+
     let lock = local.directory.join(".workspace.lock");
     let mut verified = BTreeSet::new();
     for name in configured {
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
+        if local.memory_explicit && local.memory_mb < MATHLIB_LEAN_MEMORY_MB && needs_mathlib(name)
+        {
+            continue;
+        }
         let timeout = PROBE_TIME.min(TOTAL_PROBE_TIME.saturating_sub(start.elapsed()));
         if timeout.is_zero() {
             break;
@@ -67,7 +82,7 @@ pub(super) fn measure(local: &LocalLeanConfig, configured: &BTreeSet<String>) ->
             directory: &local.directory,
             workspace_lock: &lock,
             baseline,
-            memory_mb: if name == "Mathlib" || name.starts_with("Mathlib.") {
+            memory_mb: if needs_mathlib(name) {
                 local.memory_mb.max(MATHLIB_LEAN_MEMORY_MB)
             } else {
                 local.memory_mb
@@ -79,11 +94,36 @@ pub(super) fn measure(local: &LocalLeanConfig, configured: &BTreeSet<String>) ->
                 address_space_bytes: pm_executor::UNLIMITED_ADDRESS_SPACE,
             },
         };
-        if verifier.check_environment(&[name.as_str()], &stop).is_ok() {
+        if verifier.check_environment(&[name.as_str()], stop).is_ok() {
             verified.insert(name.clone());
         }
     }
     verified
+}
+
+pub(super) fn measure_until_shutdown(
+    local: &LocalLeanConfig,
+    configured: &BTreeSet<String>,
+    shutdown: &super::ShutdownControl,
+    heartbeat: &std::path::Path,
+) -> BTreeSet<String> {
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let task = scope.spawn(|| measure(local, configured, &stop));
+        let mut last_heartbeat = Instant::now();
+        while !task.is_finished() {
+            if last_heartbeat.elapsed() >= Duration::from_secs(15) {
+                super::touch_heartbeat(heartbeat);
+                last_heartbeat = Instant::now();
+            }
+            if shutdown.phase() != super::ShutdownPhase::Running {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        task.join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
 
 #[cfg(test)]

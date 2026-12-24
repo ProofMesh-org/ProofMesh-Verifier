@@ -43,3 +43,15 @@ The current Host has no verifier-authorized readback of a specific attempt's com
 Build with `cargo build --locked --manifest-path rust/Cargo.toml -p pm-worker --bin pm-worker`. `pm-worker --version` prints the package version (0.1.0 on this branch). To probe a controlled fixture Host, set `PROOFMESH_TOKEN` to its disposable device credential and run `pm-worker --probe-host --url http://127.0.0.1:8000 --worker-id fixture-probe`. Use a dedicated fixture Worker ID: this registers a heartbeat and can acquire a lease. The probe accepts literal loopback endpoints and uses the same transport configuration as the library, including its redirect and retry policy.
 
 Like the Python probe, it emits one `host_compatibility` JSON report for heartbeat, admission policy read, and personal zero-wait claim. Exit status is 0 when all three answer successfully, 1 for a failed probe, and 2 for invalid arguments or configuration. A retired heartbeat suppresses the claim. The Rust diagnostic advertises only the basic personal L1/SHORT lane and submits no self-check attestation. A returned job is reported by ID and left for the Host to reclaim; it is never compiled, renewed, or completed. Error reports include HTTP status but omit arbitrary Host error bodies. A green probe checks protocol reachability, not verification readiness or admission.
+
+## 资源准入
+
+见[预算配置与 Personal 兼容性](../../../docs/RESOURCE_BUDGET.md)及[原生协议、升级顺序和退出码](../../../deploy/README.md#resource-protocol-v1)。
+
+## 优雅排空（Bounded Drain）
+
+`--service` / `--service-once` 支持通过 `--drain-timeout-secs SECS` 或环境变量 `PM_VERIFY_DRAIN_TIMEOUT_SECS` 配置有界排空超时（默认 `750` 秒，允许范围 `[0, 3600]`，设为 `0` 时收到首个 `SIGTERM` 即立即强制取消）：
+
+- 第 1 次 `SIGTERM` 进入有界排空：停止新认领；若正在等待 `/v1/resource-claim` 长轮询，会尽力发送 `POST /v1/capacity {available_slots: 0, reason: "draining"}` 立即唤醒服务端并等待响应，若竞态获得未启动的租约则通过 `POST /v1/decline {reason: "temporary"}` 退回；若已有活跃任务则保持 `/v1/renew` 心跳并等待其正常完成与提交回执。
+- 第 2 次 `SIGTERM`、`SIGINT` 或达到排空超时后升级为强制取消：置位取消标志、终止并回收子进程组、释放本地资源预留，并且绝不提交虚假的 `InfraFault` 回执。
+- `POST /v1/complete` 期间保持 `10s` 独立超时续约客户端活跃以保护短 TTL 租约；一旦 `complete` 返回 `2xx` 即以 `complete` 结果为准（忽略并发/迟到的 `renew 409`）。

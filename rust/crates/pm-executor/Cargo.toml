@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 pm-domain.workspace = true
+pm-verifier-contract = { path = "../../.." }
 sha2.workspace = true
 serde_json.workspace = true
 

@@ -7,6 +7,14 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// Admission depends on permitted imports even when the submitted text does
+/// not currently use them. Callers with missing metadata must assume Mathlib.
+pub fn needs_mathlib<'a>(imports: impl IntoIterator<Item = &'a String>) -> bool {
+    imports
+        .into_iter()
+        .any(|name| name == "Mathlib" || name.starts_with("Mathlib."))
+}
+
 pub const SCHEMA_VERSION: u8 = 1;
 pub const MAX_IDENTIFIER_LEN: usize = 128;
 pub const MAX_PREVIEW_BYTES: usize = 16_384;

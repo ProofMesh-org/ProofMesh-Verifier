@@ -178,7 +178,7 @@ impl CanaryEngine {
         let sample = VerifiedSample {
             source: payload.source.clone(),
             signatures: payload.signatures.clone(),
-            allowed_imports: payload.allowed_imports.clone(),
+            allowed_imports: payload.allowed_imports.clone().unwrap_or_default(),
         };
         if mutate_sample(&sample, CanaryKind::SorryInjection, "deadbeef").is_none() {
             return;
@@ -247,7 +247,7 @@ impl CanaryEngine {
             request: request.clone(),
             source,
             signatures,
-            allowed_imports: sample.allowed_imports,
+            allowed_imports: Some(sample.allowed_imports),
             required_modules: Default::default(),
             target_module: None,
             allow_sorry: false,
@@ -302,7 +302,7 @@ mod tests {
             },
             source: src.into(),
             signatures: vec!["theorem goal (x : Nat) : x = x".into()],
-            allowed_imports: BTreeSet::from(["Mathlib".into()]),
+            allowed_imports: Some(BTreeSet::from(["Mathlib".into()])),
             required_modules: Default::default(),
             target_module: None,
             allow_sorry: false,
