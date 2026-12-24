@@ -1081,7 +1081,7 @@ fn is_loopback_url(url: &reqwest::Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
-    if host.eq_ignore_ascii_case("localhost") {
+    if host.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
         return true;
     }
     host.trim_start_matches('[')

@@ -1442,6 +1442,7 @@ fn is_loopback_url_only_matches_loopback_hosts() {
         "http://[::1]:8791/",
         "http://localhost:8791/",
         "http://LOCALHOST:8791/",
+        "http://localhost.:8791/",
     ] {
         let parsed = reqwest::Url::parse(url).unwrap();
         assert!(is_loopback_url(&parsed), "expected loopback for {url}");

@@ -1927,6 +1927,7 @@ fn stalled_renew_body_interrupts_and_cancels_active_job_on_force_stop() {
     let (force_at_tx, force_at_rx) = mpsc::channel::<Instant>();
     let stopper = thread::spawn(move || {
         stalled_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(50));
         let _ = force_at_tx.send(Instant::now());
         stop_trigger.request_force_stop();
     });
