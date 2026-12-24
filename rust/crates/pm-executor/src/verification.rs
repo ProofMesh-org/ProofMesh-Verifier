@@ -474,7 +474,7 @@ impl Verifier<'_> {
                 );
             }
         }
-        limits.timeout = limits.timeout.saturating_sub(start.elapsed());
+        limits.timeout = self.limits.timeout.saturating_sub(start.elapsed());
         if limits.timeout.is_zero() {
             return finish(
                 true,
@@ -483,6 +483,44 @@ impl Verifier<'_> {
                 "verification deadline exceeded",
             );
         }
+        let cached_lean_path = if lean_path.is_none() {
+            if let Some(lake) = self.lake {
+                match crate::lean_path::resolve(self, lake, limits, stop) {
+                    crate::lean_path::Resolution::Cached(path) => Some(path),
+                    crate::lean_path::Resolution::Fallback => None,
+                    crate::lean_path::Resolution::Cancelled => {
+                        return finish(true, false, Some(Transport), "verification cancelled")
+                    }
+                    crate::lean_path::Resolution::TimedOut => {
+                        return finish(
+                            true,
+                            false,
+                            Some(ResourceLimit),
+                            "verification deadline exceeded",
+                        )
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        limits.timeout = self.limits.timeout.saturating_sub(start.elapsed());
+        if limits.timeout.is_zero() {
+            return finish(
+                true,
+                false,
+                Some(ResourceLimit),
+                "verification deadline exceeded",
+            );
+        }
+        let effective_lean_path = lean_path.or(cached_lean_path.as_deref());
+        let effective_lake = if effective_lean_path.is_some() {
+            None
+        } else {
+            self.lake
+        };
         let request = LeanProbe {
             lean: self.lean,
             directory: self.directory,
@@ -503,8 +541,8 @@ impl Verifier<'_> {
             Some(version),
             audit,
             &frozen_checks,
-            if lean_path.is_some() { None } else { self.lake },
-            lean_path,
+            effective_lake,
+            effective_lean_path,
         );
         if stop.load(Ordering::Acquire) {
             return finish(true, false, Some(Transport), "verification cancelled");
@@ -634,6 +672,7 @@ impl Verifier<'_> {
                 return fail(EnvFault, "Lake toolchain mismatch");
             }
         }
+        crate::lean_path::invalidate_directory(self.directory);
         let object = self
             .directory
             .join(".lake/build/lib/lean")
