@@ -82,7 +82,6 @@ fn static_test_app(dir: &Path, key: &str, kid: Option<&str>) -> App {
         quarantine: QuarantineStore::load(dir).unwrap(),
         notify_trusted: Notify::new(),
         notify_draft: Notify::new(),
-        notify_capacity: Notify::new(),
         shutdown: Arc::new(Notify::new()),
         shutting_down: AtomicBool::new(false),
     })
@@ -185,7 +184,6 @@ fn unified_test_app(
         quarantine: QuarantineStore::load(dir).unwrap(),
         notify_trusted: Notify::new(),
         notify_draft: Notify::new(),
-        notify_capacity: Notify::new(),
         shutdown: Arc::new(Notify::new()),
         shutting_down: AtomicBool::new(false),
     })
@@ -2003,4 +2001,122 @@ async fn resource_claim_long_poll_wakes_on_capacity_generation_change_with_null(
         body.is_null(),
         "expected 200 null for fenced long-poll, got {body}"
     );
+}
+
+#[tokio::test]
+async fn capacity_wakeup_is_isolated_per_worker() {
+    let td = tempfile::tempdir().unwrap();
+    let pat_alice = "pmt_alice_wakeup_0123456789abcdef01";
+    let pat_bob = "pmt_bob___wakeup_0123456789abcdef01";
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    {
+        let mut st = host_state.lock().unwrap();
+        st.tokens.insert(
+            pat_alice.into(),
+            ("alice".into(), vec!["draft_verifier".into()]),
+        );
+        st.tokens.insert(
+            pat_bob.into(),
+            ("bob".into(), vec!["draft_verifier".into()]),
+        );
+    }
+    let host_url = spawn_mock_host(host_state).await;
+    let cfg = unified_test_app(td.path(), host_url, 0, false);
+    let worker = build_worker_router(cfg.clone());
+
+    let ready = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"config-1","mathlib":true});
+    let draining = json!({"protocol":1,"available_slots":0,"reason":"draining","config_id":"config-1","mathlib":true});
+    for pat in [pat_alice, pat_bob] {
+        let (code, _, _) = send_json(
+            &worker,
+            Method::POST,
+            "/v1/capacity",
+            Some(pat),
+            Some(ready.clone()),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
+    {
+        let mut reg = cfg.registry.lock().unwrap();
+        assert_eq!(reg.workers.len(), 2);
+        let notifies: Vec<_> = reg
+            .workers
+            .values()
+            .map(|w| Arc::clone(&w.capacity_notify))
+            .collect();
+        assert!(
+            !Arc::ptr_eq(&notifies[0], &notifies[1]),
+            "each worker must have its own capacity_notify"
+        );
+        for w in reg.workers.values_mut() {
+            w.ready = true;
+            w.canary_verified = true;
+        }
+    }
+
+    let alice_router = worker.clone();
+    let alice_task = tokio::spawn(async move {
+        send_req(
+            &alice_router,
+            Method::POST,
+            "/v1/resource-claim",
+            Some(pat_alice),
+            &[("x-pm-wait-secs", "20")],
+            None,
+        )
+        .await
+    });
+    let bob_router = worker.clone();
+    let bob_task = tokio::spawn(async move {
+        send_req(
+            &bob_router,
+            Method::POST,
+            "/v1/resource-claim",
+            Some(pat_bob),
+            &[("x-pm-wait-secs", "20")],
+            None,
+        )
+        .await
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let (code, _, _) = send_json(
+        &worker,
+        Method::POST,
+        "/v1/capacity",
+        Some(pat_alice),
+        Some(draining.clone()),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, body) = tokio::time::timeout(std::time::Duration::from_secs(2), alice_task)
+        .await
+        .expect("worker A long-poll must wake on its own capacity(0)")
+        .unwrap();
+    assert_eq!(code, Code::OK);
+    assert!(body.is_null(), "expected 200 null for worker A, got {body}");
+
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert!(
+        !bob_task.is_finished(),
+        "worker B long-poll must NOT be woken by worker A's POST /v1/capacity"
+    );
+
+    let (code, _, _) = send_json(
+        &worker,
+        Method::POST,
+        "/v1/capacity",
+        Some(pat_bob),
+        Some(draining),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, body) = tokio::time::timeout(std::time::Duration::from_secs(2), bob_task)
+        .await
+        .expect("worker B long-poll must wake on its own capacity(0)")
+        .unwrap();
+    assert_eq!(code, Code::OK);
+    assert!(body.is_null(), "expected 200 null for worker B, got {body}");
 }

@@ -88,7 +88,8 @@ struct ShutdownControl {
     drain_deadline: Arc<Mutex<Option<Instant>>>,
     drain_logged: Arc<AtomicBool>,
     timeout_logged: Arc<AtomicBool>,
-    draining_announced: Arc<AtomicBool>,
+    draining_delivered: Arc<AtomicBool>,
+    draining_sync_attempted: Arc<AtomicBool>,
     drain_timeout: Duration,
     use_process_signals: bool,
 }
@@ -101,7 +102,8 @@ impl ShutdownControl {
             drain_deadline: Arc::new(Mutex::new(None)),
             drain_logged: Arc::new(AtomicBool::new(false)),
             timeout_logged: Arc::new(AtomicBool::new(false)),
-            draining_announced: Arc::new(AtomicBool::new(false)),
+            draining_delivered: Arc::new(AtomicBool::new(false)),
+            draining_sync_attempted: Arc::new(AtomicBool::new(false)),
             drain_timeout,
             use_process_signals,
         }
@@ -148,8 +150,16 @@ impl ShutdownControl {
         ShutdownPhase::Running
     }
 
-    fn mark_draining_announced(&self) -> bool {
-        !self.draining_announced.swap(true, Ordering::AcqRel)
+    fn is_draining_delivered(&self) -> bool {
+        self.draining_delivered.load(Ordering::Acquire)
+    }
+
+    fn mark_draining_delivered(&self) {
+        self.draining_delivered.store(true, Ordering::Release);
+    }
+
+    fn mark_draining_sync_attempted(&self) -> bool {
+        !self.draining_sync_attempted.swap(true, Ordering::AcqRel)
     }
 
     #[cfg(test)]
@@ -933,6 +943,12 @@ fn announce_capacity(
         .json(&body)
         .send()
         .map_err(|_| ServiceError::Transport)?;
+    parse_capacity_response(response)
+}
+
+fn parse_capacity_response(
+    response: reqwest::blocking::Response,
+) -> Result<CapacityReply, ServiceError> {
     if matches!(response.status().as_u16(), 404 | 405 | 501) {
         return Err(ServiceError::Config(
             "Server lacks Worker capacity protocol; upgrade Server before starting Worker",
@@ -957,10 +973,12 @@ fn announce_draining_best_effort(
     cfg: &ServiceConfig,
     shutdown: &ShutdownControl,
 ) {
-    if !shutdown.mark_draining_announced() {
+    if shutdown.is_draining_delivered() || !shutdown.mark_draining_sync_attempted() {
         return;
     }
-    let _ = announce_capacity(short_client, cfg, 0, "draining");
+    if announce_capacity(short_client, cfg, 0, "draining").is_ok() {
+        shutdown.mark_draining_delivered();
+    }
 }
 
 fn spawn_draining_announcement(
@@ -968,7 +986,7 @@ fn spawn_draining_announcement(
     cfg: &ServiceConfig,
     shutdown: &ShutdownControl,
 ) {
-    if !shutdown.mark_draining_announced() {
+    if shutdown.is_draining_delivered() {
         return;
     }
     let Ok(url) = capacity_url(cfg) else {
@@ -977,8 +995,13 @@ fn spawn_draining_announcement(
     let req = scoped_request(short_client.post(url), cfg)
         .bearer_auth(&cfg.token)
         .json(&capacity_payload(cfg, 0, "draining"));
+    let delivered = Arc::clone(&shutdown.draining_delivered);
     thread::spawn(move || {
-        let _ = req.send();
+        if let Ok(resp) = req.send() {
+            if parse_capacity_response(resp).is_ok() {
+                delivered.store(true, Ordering::Release);
+            }
+        }
     });
 }
 
@@ -1144,7 +1167,6 @@ fn spawn_lease_renewer(
 }
 
 fn handle_pre_start_drain(
-    client: &Client,
     short_client: &Client,
     cfg: &ServiceConfig,
     shutdown: &ShutdownControl,
@@ -1162,13 +1184,8 @@ fn handle_pre_start_drain(
             ShutdownPhase::Running => None,
         };
     }
-    let decline_client = if phase == ShutdownPhase::ForceStop {
-        short_client
-    } else {
-        client
-    };
     match post_lease_action(
-        decline_client,
+        short_client,
         cfg,
         "v1/decline",
         lease,
@@ -1446,14 +1463,9 @@ fn tick(
         return Err(ServiceError::LeaseBinding);
     }
 
-    if let Some(outcome) = handle_pre_start_drain(
-        client,
-        renew_client,
-        cfg,
-        shutdown,
-        &lease,
-        negotiated_decline,
-    ) {
+    if let Some(outcome) =
+        handle_pre_start_drain(renew_client, cfg, shutdown, &lease, negotiated_decline)
+    {
         return Ok(outcome);
     }
 
@@ -1504,7 +1516,9 @@ fn tick(
 
     if let Some(err) = fetch_error {
         stop_lease_renewer(&control, &mut renewer);
-        if shutdown.phase() != ShutdownPhase::Running {
+        if !matches!(err, ServiceError::Unauthorized | ServiceError::Config(_))
+            && shutdown.phase() != ShutdownPhase::Running
+        {
             eprintln!(
                 "verifier service warning: payload fetch aborted or outcome unknown during drain (request_id={}, lease_id={}): {err}; letting lease protocol reclaim",
                 lease.request_id, lease.lease_id
@@ -1517,14 +1531,9 @@ fn tick(
         && (negotiated_decline || shutdown.phase() == ShutdownPhase::ForceStop)
     {
         stop_lease_renewer(&control, &mut renewer);
-        if let Some(outcome) = handle_pre_start_drain(
-            client,
-            renew_client,
-            cfg,
-            shutdown,
-            &lease,
-            negotiated_decline,
-        ) {
+        if let Some(outcome) =
+            handle_pre_start_drain(renew_client, cfg, shutdown, &lease, negotiated_decline)
+        {
             return Ok(outcome);
         }
     }
@@ -1567,14 +1576,9 @@ fn tick(
             _ => {}
         }
         if shutdown.phase() != ShutdownPhase::Running {
-            if let Some(outcome) = handle_pre_start_drain(
-                client,
-                renew_client,
-                cfg,
-                shutdown,
-                &lease,
-                negotiated_decline,
-            ) {
+            if let Some(outcome) =
+                handle_pre_start_drain(renew_client, cfg, shutdown, &lease, negotiated_decline)
+            {
                 return Ok(outcome);
             }
         }
@@ -1607,14 +1611,9 @@ fn tick(
         && (negotiated_decline || shutdown.phase() == ShutdownPhase::ForceStop)
     {
         stop_lease_renewer(&control, &mut renewer);
-        if let Some(outcome) = handle_pre_start_drain(
-            client,
-            renew_client,
-            cfg,
-            shutdown,
-            &lease,
-            negotiated_decline,
-        ) {
+        if let Some(outcome) =
+            handle_pre_start_drain(renew_client, cfg, shutdown, &lease, negotiated_decline)
+        {
             return Ok(outcome);
         }
     }
@@ -1626,7 +1625,9 @@ fn tick(
             "verifier service warning: v1/start failed or outcome unknown for request_id={} lease_id={} ({err}); not declining, letting lease protocol reclaim",
             lease.request_id, lease.lease_id
         );
-        if shutdown.phase() != ShutdownPhase::Running {
+        if !matches!(err, ServiceError::Unauthorized | ServiceError::Config(_))
+            && shutdown.phase() != ShutdownPhase::Running
+        {
             return Ok(TickOutcome::Stopped);
         }
         return Err(err);

@@ -108,6 +108,7 @@ pub struct WorkerState {
     pub capacity_mathlib: bool,
     pub capacity_available_slots: u8,
     pub capacity_generation: u64,
+    pub capacity_notify: std::sync::Arc<tokio::sync::Notify>,
     pub dispatch: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub capacity_claimed: bool,
     pub capacity_reason: Option<String>,

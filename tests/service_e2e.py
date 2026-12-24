@@ -391,12 +391,14 @@ def run_drain_e2e(worker, free_addr, start, stop, post):
         inp.write_bytes(b'{"candidate":"drain-test"}\n')
         inp_sha = hashlib.sha256(inp.read_bytes()).hexdigest()
         submit_tok, worker_tok, rkey = [secrets.token_hex(32) for _ in range(3)]
+        started_file = root / "finish.started"
         pid_file = root / "grandchild.pid"
         runner_script = root / "drain_runner.py"
         runner_script.write_text(
             "import hashlib, json, subprocess, sys, time\n"
             "job = json.load(sys.stdin)\n"
             "if job['request_id'] == 'e2e-drain-finish':\n"
+            f"    open({str(started_file)!r}, 'w').write('started')\n"
             "    time.sleep(2.5)\n"
             "    d = hashlib.sha256(b'cfg').hexdigest()\n"
             "    print(json.dumps({'schema_version': 1, 'request_id': job['request_id'], "
@@ -479,11 +481,10 @@ def run_drain_e2e(worker, free_addr, start, stop, post):
             try:
                 deadline = time.monotonic() + 10
                 while time.monotonic() < deadline:
-                    st = post(addr, "status", {"request_id": job_a["request_id"]}, submit_tok)
-                    if st["state"] == "leased":
+                    if started_file.is_file():
                         break
                     time.sleep(0.05)
-                assert st["state"] == "leased", st
+                assert started_file.is_file(), "e2e-drain-finish runner start marker was not written"
                 daemon_a.terminate()
                 rc = daemon_a.wait(15)
                 assert rc == 0, f"drain finish expected exit 0, got {rc}"

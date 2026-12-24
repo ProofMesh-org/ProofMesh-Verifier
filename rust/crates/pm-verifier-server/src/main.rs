@@ -423,7 +423,6 @@ fn load_config() -> Result<LoadedServer, StartupError> {
         quarantine,
         notify_trusted: Notify::new(),
         notify_draft: Notify::new(),
-        notify_capacity: Notify::new(),
         shutdown: Arc::new(Notify::new()),
         shutting_down: AtomicBool::new(false),
     });
