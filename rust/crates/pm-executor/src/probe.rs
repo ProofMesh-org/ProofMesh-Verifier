@@ -637,14 +637,17 @@ fn parse_axiom_block<'a>(block: &[&'a str]) -> Result<AxiomReport<'a>, AxiomPars
     }
 
     // Lean may wrap immediately before a bracket, after an item, or before a
-    // comma. Removing indentation and line breaks handles all of those forms
-    // while retaining commas as the only item separators.
+    // comma. A single separator preserves the item boundary, while trimming
+    // each continuation handles indentation and commas on either line.
     let mut payload = String::new();
     payload.push_str(initial);
     for line in &block[1..] {
         let continuation = line.trim();
         if continuation.is_empty() {
             return Err(AxiomParseError::Malformed);
+        }
+        if !payload.is_empty() {
+            payload.push(' ');
         }
         payload.push_str(continuation);
     }
@@ -673,6 +676,11 @@ fn parse_axiom_block<'a>(block: &[&'a str]) -> Result<AxiomReport<'a>, AxiomPars
 
 fn is_axiom_report_start(line: &str) -> bool {
     no_axiom_report_name(line).is_some() || axiom_report_header(line).is_some()
+}
+
+fn is_known_axiom_tail_warning(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("lake: warning:") || line.starts_with("warning:")
 }
 
 /// Parse the exact report suffix emitted by the appended `#print axioms`
@@ -714,6 +722,12 @@ fn parse_axiom_reports<'a>(
 
     let mut reports = Vec::with_capacity(targets.len());
     for expected in targets.iter().rev() {
+        while end > 0 && is_known_axiom_tail_warning(lines[end - 1]) {
+            end -= 1;
+            while end > 0 && lines[end - 1].trim().is_empty() {
+                end -= 1;
+            }
+        }
         if end == 0 {
             return Err(AxiomParseError::Malformed);
         }
@@ -837,6 +851,23 @@ mod tests {
             ProbeOutcome::Checked
         ));
 
+        for malformed in [
+            format!(
+                "'{target}' depends on axioms: [prop\n ext]\nProofMeshSelfcheckLean:4.36.0\n"
+            ),
+            format!(
+                "'{target}' depends on axioms: [propext\n Classical.choice]\nProofMeshSelfcheckLean:4.36.0\n"
+            ),
+        ] {
+            assert!(matches!(
+                audit(&malformed, &[target]),
+                ProbeOutcome::Failed {
+                    class: ExecutionClass::EnvFault,
+                    ..
+                }
+            ));
+        }
+
         let forbidden_multiline = format!(
             "'{target}' depends on axioms: [Classical.choice,\n\
               customAx,\n\
@@ -951,11 +982,14 @@ mod tests {
 
     #[test]
     fn trailing_warnings_and_stderr_noise_do_not_hide_axiom_report() {
-        let diag = "<stdin>:99:0: warning: `Nat.old` has been deprecated\n\
-                    lake: warning: cache notice\n\
-                    'goal' depends on axioms: [propext, Classical.choice, Quot.sound]\n\
-                    ProofMeshSelfcheckLean:4.36.0\n";
-        assert!(matches!(audit(diag, &["goal"]), ProbeOutcome::Checked));
+        for warning in ["lake: warning: cache notice", "warning: cache notice"] {
+            let diag = format!(
+                "'goal' depends on axioms: [propext, Classical.choice, Quot.sound]\n\
+                 {warning}\n\
+                 ProofMeshSelfcheckLean:4.36.0\n"
+            );
+            assert!(matches!(audit(&diag, &["goal"]), ProbeOutcome::Checked));
+        }
     }
 
     #[test]
