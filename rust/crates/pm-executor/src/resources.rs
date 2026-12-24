@@ -2,10 +2,7 @@
 //! address-space limit from these physical memory estimates.
 use crate::capacity::{sample_memory, MemorySample, ResourceBudget, ResourceNeed};
 use crate::settings::effective_cpu_millis;
-use std::{
-    fs, io,
-    path::{Component, Path},
-};
+use std::{fs, io, path::Path};
 
 pub fn sample_budget(proc: &Path, cgroups: &Path) -> (ResourceBudget, MemorySample) {
     let memory = sample_memory(proc, cgroups);
@@ -79,14 +76,7 @@ fn cpu_budget(proc: &Path, cgroups: &Path) -> Option<u64> {
     } else {
         cgroups.to_owned()
     };
-    let relative = Path::new(name.trim_start_matches('/'));
-    if !relative
-        .components()
-        .all(|c| matches!(c, Component::Normal(_)))
-    {
-        return None;
-    }
-    let mut dir = base.join(relative);
+    let mut dir = crate::capacity::visible_group(&base, name);
     let mut quotas = Vec::new();
     loop {
         if !dir.is_dir() {
@@ -138,5 +128,26 @@ mod tests {
         }
         assert_eq!(lean_need(1, 1024, 500).cpu_millis, 500);
         assert!(lean_need(1, 8192, 4000).memory_bytes > 8 << 30);
+    }
+
+    #[test]
+    fn cpu_membership_outside_visible_mount_uses_visible_root_quota() {
+        let root = tempfile::tempdir().unwrap();
+        let proc = root.path().join("proc");
+        let groups = root.path().join("groups");
+        fs::create_dir_all(proc.join("self")).unwrap();
+        fs::create_dir_all(&groups).unwrap();
+        fs::write(proc.join("self/status"), "Cpus_allowed_list:\t0-7\n").unwrap();
+        fs::write(root.path().join("cpu.max"), "10000 100000").unwrap();
+        fs::write(groups.join("cpu.max"), "150000 100000").unwrap();
+        for path in ["/host/container/worker", "/.."] {
+            fs::write(proc.join("self/cgroup"), format!("0::{path}\n")).unwrap();
+            assert_eq!(sample_budget(&proc, &groups).0.cpu_millis, 1500);
+        }
+        fs::create_dir(groups.join("cpu")).unwrap();
+        fs::write(groups.join("cpu/cpu.cfs_quota_us"), "25000").unwrap();
+        fs::write(groups.join("cpu/cpu.cfs_period_us"), "100000").unwrap();
+        fs::write(proc.join("self/cgroup"), "2:cpu,cpuacct:/host/container\n").unwrap();
+        assert_eq!(sample_budget(&proc, &groups).0.cpu_millis, 250);
     }
 }

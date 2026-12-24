@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     fs,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -296,6 +296,27 @@ fn min_with(value: &mut Option<u64>, limit: u64) {
     *value = Some(value.map_or(limit, |n| n.min(limit)));
 }
 
+/// Procfs may report a host path outside a subtree mount. Start at the
+/// nearest visible ancestor and never use parent components to leave the mount.
+pub(crate) fn visible_group(base: &Path, name: &str) -> PathBuf {
+    let relative = Path::new(name.trim_start_matches('/'));
+    if !relative
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return base.to_owned();
+    }
+    let mut group = base.join(relative);
+    // Only a missing path permits fallback. Permission and I/O errors must
+    // reach the sampler instead of silently dropping a tighter child quota.
+    while group != base && matches!(group.try_exists(), Ok(false)) {
+        if !group.pop() {
+            return base.to_owned();
+        }
+    }
+    group
+}
+
 pub fn sample_memory(proc: &Path, cgroups: &Path) -> MemorySample {
     let info = fs::read_to_string(proc.join("meminfo")).unwrap_or_default();
     let kib = |name| field(&info, name).and_then(|n| n.checked_mul(1024));
@@ -342,22 +363,9 @@ pub fn sample_memory(proc: &Path, cgroups: &Path) -> MemorySample {
             "memory.events",
         )
     };
-    let relative = Path::new(name.trim_start_matches('/'));
-    let mut group = if relative
-        .components()
-        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-    {
-        base.join(relative)
-    } else {
-        base.clone()
-    };
+    let mut group = visible_group(&base, name);
     let mut found_limit = false;
     let mut read_error = false;
-    while group != base && !group.is_dir() {
-        if !group.pop() {
-            return sample;
-        }
-    }
     sample.cgroup_oom_kill = field(
         &fs::read_to_string(group.join(events)).unwrap_or_default(),
         "oom_kill",

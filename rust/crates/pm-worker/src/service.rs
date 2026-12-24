@@ -364,7 +364,9 @@ fn service_config_id(
     runner_max_mem_bytes: u64,
 ) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"proofmesh-worker-capacity-v1\0");
+    // Re-evaluate exclusions made before local-plan retries and comment-aware
+    // import admission. This version is private to the capacity fingerprint.
+    hash.update(b"proofmesh-worker-capacity-v2\0");
     for value in [
         worker_id,
         capability.unwrap_or(""),
@@ -1159,6 +1161,7 @@ fn tick(
             .as_deref()
             .and_then(|dir| load_plan(dir, &request.request_id))
     };
+    let has_local_plan = local_plan.is_some();
     let mut fetch_error: Option<ServiceError> = None;
     let mut plan = match local_plan {
         Some(plan) => Some(plan),
@@ -1222,8 +1225,14 @@ fn tick(
         stop_lease_renewer(&control, renewer);
         // The lease is bound to the configuration announced before the poll.
         // A later downgrade must never blacklist that original configuration.
-        let permanent = permanent && budget == cfg.ledger.budget();
-        let reason = if permanent { "permanent" } else { "temporary" };
+        let static_error = permanent && budget == cfg.ledger.budget();
+        // A local spool file can be corrected without changing the advertised
+        // configuration. Keep the one-shot error, but allow the queue to retry.
+        let reason = if static_error && !has_local_plan {
+            "permanent"
+        } else {
+            "temporary"
+        };
         eprintln!("verifier service decline ({reason}): {why}");
         post_lease_action(
             client,
@@ -1234,7 +1243,7 @@ fn tick(
         )?;
         drop(reservation);
         announce_capacity(client, cfg, 0, why)?;
-        if permanent && !long_poll {
+        if static_error && !long_poll {
             return Err(ServiceError::Config(why));
         }
         return Ok(TickOutcome::Paused);

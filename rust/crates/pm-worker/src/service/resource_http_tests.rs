@@ -180,3 +180,87 @@ fn paused_once_and_failed_writes_never_leak_a_reservation() {
         assert_eq!(cfg.ledger.used(), (0, 0, 0));
     }
 }
+
+#[test]
+fn corrected_local_plan_can_start_under_the_same_capacity_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_cfg(dir.path().to_owned(), None, None, None);
+    fs::write(dir.path().join("groups/cpu.max"), "100000 100000").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    cfg.base = format!("http://{}/", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let source = "theorem goal : True := by trivial\n";
+    let request = sample_req("lean4:l1", source.as_bytes());
+    let path = dir.path().join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(request.request_id.as_bytes()))
+    ));
+    let mut plan = json!({
+        "request":request, "source":source, "signatures":["theorem goal : True"],
+        "allowed_imports":[], "lean":dir.path().join("lean"), "directory":dir.path(),
+        "revision":"a".repeat(40), "toolchain":"leanprover/lean4:v4.36.0",
+        "manifest_sha256":"b".repeat(64), "threads":2
+    });
+    fs::write(&path, plan.to_string()).unwrap();
+    let server = thread::spawn(move || {
+        let mut config = None;
+        for attempt in 1..=2 {
+            let (route, bytes, mut stream) = read_http_req(listener.accept().unwrap().0);
+            assert_eq!(route, "/v1/capacity");
+            let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let id = report["config_id"].as_str().unwrap().to_owned();
+            assert_eq!(config.get_or_insert(id.clone()), &id);
+            write_http_json(&mut stream, "200 OK", &resource_ack());
+            let (route, _, mut stream) = read_http_req(listener.accept().unwrap().0);
+            assert_eq!(route, "/v1/resource-claim");
+            let lease = ExecutionLease {
+                lease_id: format!("lease-{attempt:016x}"),
+                request_id: request.request_id.clone(),
+                worker_id: "worker-1".into(),
+                epoch: attempt,
+                attempt: attempt as _,
+                acquired_at: 100,
+                expires_at: 220,
+            };
+            write_http_json(
+                &mut stream,
+                "200 OK",
+                &json!({"request":request,"lease":lease}),
+            );
+            let (route, bytes, mut stream) = read_http_req(listener.accept().unwrap().0);
+            if attempt == 2 {
+                assert_eq!(route, "/v1/start");
+                // Stop at admission without executing a compiler.
+                write_http_json(&mut stream, "409 Conflict", &json!({}));
+                return;
+            }
+            assert_eq!(route, "/v1/decline");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["reason"],
+                "temporary"
+            );
+            write_http_json(&mut stream, "200 OK", &json!({"status":"declined"}));
+            let (route, _, mut stream) = read_http_req(listener.accept().unwrap().0);
+            assert_eq!(route, "/v1/capacity");
+            write_http_json(&mut stream, "200 OK", &resource_ack());
+        }
+    });
+    let client = Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    assert!(matches!(
+        tick(&client, &cfg, &stop, false),
+        Err(ServiceError::Config(_))
+    ));
+    plan["threads"] = json!(1);
+    fs::write(path, plan.to_string()).unwrap();
+    assert_eq!(
+        tick(&client, &cfg, &stop, false),
+        Err(ServiceError::LeaseLost)
+    );
+    server.join().unwrap();
+    assert_eq!(cfg.ledger.used(), (0, 0, 0));
+}

@@ -29,7 +29,13 @@ Ordinary Service Lean work defaults to 1024 MiB. Work whose permitted imports in
 `Mathlib` or a submodule needs at least 8192 MiB when the budget is a default. An explicit smaller memory limit is rejected.
 Unknown import metadata is treated as Mathlib-capable. The shared protocol
 classifier is used for imported module names, with source import declarations
-also checked conservatively.
+also checked after masking Lean comments.
+
+A Service worker can reload a corrected local plan from the spool on its next
+claim. Resource declines for these plans use temporary backoff even when the
+current file exceeds a static limit. In one-shot mode a static configuration
+error still exits with code 2. Remote plans retain configuration-based exclusion
+for static resource mismatches.
 
 The memory breaker pauses below 3 GiB. After a pause, three valid samples at
 least one second apart must each show at least 3.5 GiB before admission resumes.

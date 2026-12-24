@@ -62,13 +62,19 @@ pub fn needs_mathlib(source: &str, imports: &[String], metadata_known: bool) -> 
     if !metadata_known {
         return true;
     }
+    let Some(visible) = crate::guard::mask_comments(source) else {
+        // An invalid source must never be admitted with an understated heap.
+        return true;
+    };
     pm_verifier_contract::protocol::needs_mathlib(imports)
-        || source.lines().any(|line| {
+        || visible.lines().any(|line| {
             let line = line.trim_start();
-            line.strip_prefix("import ").is_some_and(|rest| {
-                rest.split_whitespace()
-                    .any(|name| name == "Mathlib" || name.starts_with("Mathlib."))
-            })
+            line.strip_prefix("import")
+                .and_then(|rest| rest.strip_prefix([' ', '\t']))
+                .is_some_and(|rest| {
+                    rest.split_whitespace()
+                        .any(|name| name == "Mathlib" || name.starts_with("Mathlib."))
+                })
         })
 }
 
@@ -298,6 +304,13 @@ mod tests {
         ));
         assert!(needs_mathlib("", &["Mathlib.Algebra".to_string()], true));
         assert!(!needs_mathlib("import Lean\n", &["Lean".to_string()], true));
+        assert!(!needs_mathlib(
+            "/-\nimport Mathlib\n/- nested\nimport Mathlib.Data.Nat\n-/\n-/\nimport Lean\n",
+            &[],
+            true
+        ));
+        assert!(needs_mathlib("/- note -/ import\tMathlib", &[], true));
+        assert!(needs_mathlib("/- unfinished import Mathlib", &[], true));
     }
 
     #[test]
