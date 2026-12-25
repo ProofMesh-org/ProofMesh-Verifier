@@ -76,6 +76,7 @@ fn static_test_app(dir: &Path, key: &str, kid: Option<&str>) -> App {
         allow_self_verify: false,
         canary_interval: 0,
         retention_secs: DEFAULT_RETENTION_SECS,
+        max_queue_wait_secs: crate::DEFAULT_MAX_QUEUE_WAIT_SECS,
         max_retained_jobs: DEFAULT_MAX_RETAINED_JOBS,
         enable_draft_compat: false,
         host_callback_token: None,
@@ -186,6 +187,7 @@ fn unified_test_app(
         allow_self_verify,
         canary_interval,
         retention_secs: DEFAULT_RETENTION_SECS,
+        max_queue_wait_secs: crate::DEFAULT_MAX_QUEUE_WAIT_SECS,
         max_retained_jobs: DEFAULT_MAX_RETAINED_JOBS,
         enable_draft_compat: true,
         host_callback_token: Some(CALLBACK_TOKEN.into()),
@@ -4406,7 +4408,7 @@ async fn config_id_rotation_blocked_after_two_declines_and_capacity_churn_rate_l
         assert_eq!(code, Code::OK);
     }
 
-    // 3rd config_id rotation is excluded from reclaiming the same job (MAX_DECLINES_PER_WORKER_PER_JOB = 2).
+    // The 3rd configuration cannot bypass the cooldown on this job.
     let (code, _, _) = send_json(
         &router,
         Method::POST,
@@ -4691,62 +4693,7 @@ async fn long_poll_saturation_preserves_capacity_claimed_and_single_worker_cap()
     assert!(body_b.is_null());
 }
 
-#[tokio::test]
-async fn prune_settled_queue_entries_sweeps_orphan_sidecars() {
-    let td = tempfile::tempdir().unwrap();
-    let cfg = static_test_app(td.path(), KEY_V1, Some("k1"));
-    let router = build_router(cfg.clone());
-
-    let (code, _, _) = send_json(
-        &router,
-        Method::POST,
-        "/v1/enqueue-lean",
-        Some(HOST_TOKEN),
-        Some(sample_lean_payload(
-            "gc-live-job",
-            "lean4:l1",
-            "theorem goal : True := by trivial\n",
-            false,
-            None,
-        )),
-    )
-    .await;
-    assert_eq!(code, Code::OK);
-
-    let payload_dir = td.path().join("lean_payloads");
-    let receipt_dir = td.path().join("signed_receipts");
-    std::fs::create_dir_all(&receipt_dir).unwrap();
-    let orphan_payload = payload_dir.join(format!(
-        "{}.json",
-        hex::encode(Sha256::digest(b"orphan-payload-id"))
-    ));
-    let orphan_receipt = receipt_dir.join(format!(
-        "{}.json",
-        hex::encode(Sha256::digest(b"orphan-receipt-id"))
-    ));
-    let live_payload = payload_dir.join(format!(
-        "{}.json",
-        hex::encode(Sha256::digest(b"gc-live-job"))
-    ));
-    std::fs::write(&orphan_payload, b"{}").unwrap();
-    std::fs::write(&orphan_receipt, b"{}").unwrap();
-    assert!(live_payload.is_file());
-
-    prune_settled_queue_entries(&cfg).await;
-
-    assert!(
-        !orphan_payload.exists(),
-        "orphan payload sidecar must be swept"
-    );
-    assert!(
-        !orphan_receipt.exists(),
-        "orphan receipt sidecar must be swept"
-    );
-    assert!(
-        live_payload.is_file(),
-        "live job payload sidecar must be preserved"
-    );
-}
+mod queue_recovery;
 
 fn static_scoped_test_app(dir: &Path, cap: &str, env: &str) -> App {
     let mut cfg = static_test_app(dir, KEY_V1, Some("k1"));

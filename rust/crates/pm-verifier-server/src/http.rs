@@ -49,6 +49,9 @@ use std::{
 };
 use tokio::sync::{Notify, OwnedMutexGuard, Semaphore};
 
+mod maintenance;
+pub use maintenance::{prune_settled_queue_entries, recover_stalled_jobs};
+
 pub const MAX_BODY_BYTES: usize = 65_536;
 pub const SIGNATURE_KID_HEADER: &str = "x-pm-signature-kid";
 pub const WORKER_VERSION_HEADER: &str = "x-pm-worker-version";
@@ -72,6 +75,7 @@ pub struct Config {
     pub allow_self_verify: bool,
     pub canary_interval: u64,
     pub retention_secs: u64,
+    pub max_queue_wait_secs: u64,
     pub max_retained_jobs: usize,
     pub enable_draft_compat: bool,
     pub host_callback_token: Option<String>,
@@ -362,41 +366,6 @@ fn cleanup_pruned(cfg: &Config, pruned: &[String], new_payload: Option<&str>) {
     }
 }
 
-pub async fn prune_settled_queue_entries(cfg: &App) {
-    let c = cfg.clone();
-    let _ = run_blocking(c, move |cfg| {
-        let t = now();
-        cfg.queue.transact_maybe_then(
-            |q| {
-                let removed = q.prune_completed(t, cfg.retention_secs, cfg.max_retained_jobs);
-                let live_payloads: BTreeSet<String> = q
-                    .jobs
-                    .values()
-                    .filter(|j| matches!(j.state, JobState::Queued | JobState::Leased))
-                    .map(|j| j.request.request_id.clone())
-                    .collect();
-                let live_receipts: BTreeSet<String> = q.receipts.keys().cloned().collect();
-                let changed = !removed.is_empty();
-                if !changed {
-                    // Safe to GC crash orphans immediately under FileLockGuard when queue.json is unchanged.
-                    cfg.payloads.gc_orphans(&live_payloads);
-                    cfg.runner_payloads.gc_orphans(&live_payloads);
-                    cfg.signer.gc_orphans(&live_receipts);
-                }
-                Ok(((removed, live_payloads, live_receipts), changed))
-            },
-            |(removed, live_payloads, live_receipts)| {
-                cleanup_pruned(cfg, removed, None);
-                cfg.payloads.gc_orphans(live_payloads);
-                cfg.runner_payloads.gc_orphans(live_payloads);
-                cfg.signer.gc_orphans(live_receipts);
-            },
-        )?;
-        Ok(())
-    })
-    .await;
-}
-
 async fn healthz() -> Json<Value> {
     Json(json!({ "ok": true }))
 }
@@ -428,8 +397,13 @@ async fn enqueue(
                 } else {
                     Vec::new()
                 };
-                let val = serde_json::to_value(q.enqueue(job)?)
-                    .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))?;
+                let val = serde_json::to_value(q.enqueue_for_dispatch(
+                    job,
+                    BTreeSet::new(),
+                    now(),
+                    c.max_queue_wait_secs,
+                )?)
+                .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))?;
                 Ok(((val, pruned), true))
             },
             |(_, pruned)| cleanup_pruned(c, pruned, None),
@@ -508,9 +482,11 @@ async fn enqueue_lean(
                     Err(QueueError::UnknownJob(_)) => {
                         c.payloads.store(&payload)?;
                         wrote_new_payload = true;
-                        match q.enqueue_with_required_modules(
+                        match q.enqueue_for_dispatch(
                             payload.request,
                             payload.required_modules,
+                            now(),
+                            c.max_queue_wait_secs,
                         ) {
                             Ok(result) => serde_json::to_value(result).map_err(|e| {
                                 QueueError::Io(format!("serialize enqueue result: {e}"))
@@ -598,7 +574,12 @@ async fn enqueue_runner(
                     Err(QueueError::UnknownJob(_)) => {
                         c.runner_payloads.store(&payload)?;
                         wrote_new_payload = true;
-                        match q.enqueue(payload.request) {
+                        match q.enqueue_for_dispatch(
+                            payload.request,
+                            BTreeSet::new(),
+                            now(),
+                            c.max_queue_wait_secs,
+                        ) {
                             Ok(result) => serde_json::to_value(result).map_err(|e| {
                                 QueueError::Io(format!("serialize enqueue result: {e}"))
                             })?,
@@ -670,6 +651,10 @@ async fn status(
                     "environment_fault_workers": failed_workers,
                     "reason": if view.state == JobState::Queued { Some("waiting_for_eligible_worker") } else { None },
                 });
+            }
+            if let Some(at) = view.dispatch_timeout_at {
+                body["scheduling"]["reason"] = json!("queue_wait_timeout");
+                body["scheduling"]["timed_out_at"] = json!(at);
             }
             Ok((body, kid))
         })

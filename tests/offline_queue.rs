@@ -563,3 +563,158 @@ fn negotiated_declines_preserve_attempts_and_fence_replays() {
     q.validate_invariants().unwrap();
     assert_eq!(q.jobs["task"].state, JobState::Exhausted);
 }
+
+#[test]
+fn repeated_temporary_declines_recover_and_preserve_replay_fences() {
+    let mut q = QueueState::default();
+    let req = sample_request("temporary", "lean4:l1");
+    q.enqueue_for_dispatch(req, Default::default(), 100, 300)
+        .unwrap();
+    let mut previous = None;
+    for t in [100, 131] {
+        let lease = q.claim("alice", &[], t, 10).unwrap().unwrap();
+        assert_eq!(lease.attempt, 1);
+        q.enable_resources(&lease, "cfg-1").unwrap();
+        q.decline_resources("temporary", &lease.lease_id, "alice", t + 1, false)
+            .unwrap();
+        let job = &q.jobs["temporary"];
+        assert_eq!(job.attempts, 0);
+        assert!(job.attempt_history.is_empty());
+        for cfg in [None, Some("cfg-1"), Some("cfg-2")] {
+            assert!(!job.resource_eligible("alice", cfg, t + 30));
+            assert!(job.resource_eligible("alice", cfg, t + 31));
+        }
+        assert!(job.resource_eligible("bob", None, t + 1));
+        let mut saved = serde_json::to_value(&q).unwrap();
+        // Older snapshots kept a cumulative count that used to block forever.
+        saved["jobs"]["temporary"]["declines"]["alice"]["count"] = 2.into();
+        q = serde_json::from_value(saved).unwrap();
+        q.validate_invariants().unwrap();
+        previous = Some(lease);
+    }
+    let mut other = q.clone();
+    let takeover = other.claim("bob", &[], 133, 10).unwrap().unwrap();
+    assert_eq!(takeover.attempt, 1);
+    assert!(q.claim("alice", &[], 161, 10).unwrap().is_none());
+    let next = q.claim("alice", &[], 162, 10).unwrap().unwrap();
+    let previous = previous.unwrap();
+    assert!(next.epoch > previous.epoch);
+    assert_eq!(next.attempt, 1);
+    q.enable_resources(&next, "cfg-2").unwrap();
+    let before_replay = q.clone();
+    q.decline_resources("temporary", &previous.lease_id, "alice", 163, true)
+        .unwrap();
+    assert_eq!(q, before_replay);
+}
+
+#[test]
+fn dispatch_wait_timeout_survives_replays_and_uses_its_own_retention_clock() {
+    let mut q = QueueState::default();
+    let req = sample_request("waiting", "lean4:l1");
+    q.enqueue_for_dispatch(req.clone(), Default::default(), 100, 60)
+        .unwrap();
+    let lease = q.claim("alice", &[], 101, 10).unwrap().unwrap();
+    q.enable_resources(&lease, "small").unwrap();
+    q.decline_resources("waiting", &lease.lease_id, "alice", 102, true)
+        .unwrap();
+    assert!(matches!(
+        q.enqueue_for_dispatch(req, Default::default(), 150, 800)
+            .unwrap(),
+        EnqueueResult::Replayed { .. }
+    ));
+    let before = q.clone();
+    assert!(!q.recover_dispatch(159, 800).unwrap());
+    assert_eq!(q, before);
+    assert!(q.recover_dispatch(160, 800).unwrap());
+    assert!(!q.recover_dispatch(161, 800).unwrap());
+    let mut q: QueueState = serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
+    q.validate_invariants().unwrap();
+    let status = q.status("waiting").unwrap();
+    assert_eq!(status.state, JobState::Exhausted);
+    assert_eq!(status.dispatch_timeout_at, Some(160));
+    assert_eq!(status.attempts, 0);
+    assert!(status.receipt.is_none() && status.attempt_history.is_empty());
+    assert!(q.prune_completed(169, 10, 10).is_empty());
+    assert_eq!(q.prune_completed(170, 10, 10), vec!["waiting"]);
+}
+
+#[test]
+fn legacy_dispatch_wait_is_anchored_once_and_late_claim_cannot_bypass_it() {
+    let mut q = QueueState::default();
+    q.enqueue(sample_request("legacy", "lean4:l1")).unwrap();
+    let original = q.clone();
+    assert!(q.recover_dispatch(u64::MAX, 1).is_err());
+    assert!(q.recover_dispatch(100, 0).is_err());
+    assert_eq!(original, q);
+    assert!(q.recover_dispatch(100, 60).unwrap());
+    let mut restored: QueueState =
+        serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
+    assert!(restored.recover_dispatch(99, 100).is_err());
+    assert!(!restored.recover_dispatch(159, 100).unwrap());
+    assert_eq!(q, restored);
+    assert!(restored.claim_has_work(&["other".into()], 160));
+    assert!(restored.claim("new", &[], 160, 10).unwrap().is_none());
+    assert_eq!(
+        restored.status("legacy").unwrap().dispatch_timeout_at,
+        Some(160)
+    );
+    restored.validate_invariants().unwrap();
+}
+
+#[test]
+fn dispatch_deadline_never_revokes_a_live_execution_or_starts_a_late_retry() {
+    let mut q = QueueState::default();
+    let req = sample_request("active", "lean4:l1");
+    q.enqueue_for_dispatch(req.clone(), Default::default(), 100, 5)
+        .unwrap();
+    let lease = q.claim("alice", &[], 104, 10).unwrap().unwrap();
+    assert!(!q.recover_dispatch(105, 5).unwrap());
+    let mut offline = q.clone();
+    assert!(offline.recover_dispatch(114, 5).unwrap());
+    let timed_out = offline.status("active").unwrap();
+    assert_eq!(timed_out.state, JobState::Exhausted);
+    assert_eq!(timed_out.dispatch_timeout_at, Some(114));
+    assert_eq!(timed_out.attempt_history.len(), 1);
+    assert_eq!(
+        timed_out.attempt_history[0].detail.as_deref(),
+        Some("lease_expired")
+    );
+    assert!(offline.claim("new", &[], 115, 10).unwrap().is_none());
+
+    let receipt = Receipt::from_request_and_lease(&req, &lease, Outcome::Passed, None, true, None);
+    let policy = TrustPolicy::with_trusted_executor("alice").unwrap();
+    q.complete(receipt, &policy, 106).unwrap();
+    q.validate_invariants().unwrap();
+    assert!(!q.recover_dispatch(114, 5).unwrap());
+    let completed = q.status("active").unwrap();
+    assert_eq!(completed.state, JobState::Completed);
+    assert!(completed.dispatch_timeout_at.is_none());
+}
+
+#[test]
+fn independent_reaper_requeues_an_expired_lease_for_a_different_worker() {
+    let mut q = QueueState::default();
+    q.enqueue_for_dispatch(
+        sample_request("retry", "lean4:l1"),
+        Default::default(),
+        100,
+        300,
+    )
+    .unwrap();
+    let first = q.claim("gone", &[], 100, 5).unwrap().unwrap();
+    q.enable_resources(&first, "small").unwrap();
+    assert!(!q.recover_dispatch(104, 300).unwrap());
+    assert!(q.recover_dispatch(105, 300).unwrap());
+    let ready = q.status("retry").unwrap();
+    assert_eq!(ready.state, JobState::Queued);
+    assert!(ready.active_lease.is_none());
+    assert_eq!(ready.attempt_history.len(), 1);
+    let second = q.claim("replacement", &[], 106, 5).unwrap().unwrap();
+    assert_eq!(second.attempt, 2);
+    assert!(second.epoch > first.epoch);
+    assert!(q
+        .decline_resources("retry", &first.lease_id, "gone", 107, false)
+        .is_err());
+    assert_eq!(q.status("retry").unwrap().active_lease, Some(second));
+    q.validate_invariants().unwrap();
+}

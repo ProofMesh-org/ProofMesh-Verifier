@@ -31,6 +31,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod recovery;
+use recovery::Dispatch;
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -180,7 +183,7 @@ struct ResourceLease {
     started: bool,
 }
 
-const MAX_DECLINES_PER_WORKER_PER_JOB: u32 = 2;
+const DECLINE_BACKOFF_SECS: u64 = 30;
 
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
@@ -213,14 +216,15 @@ pub struct JobRecord {
     resource: Option<ResourceLease>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     declines: BTreeMap<String, Decline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatch: Option<Dispatch>,
 }
 
 impl JobRecord {
     /// An unversioned retry cannot establish that an incompatible configuration changed.
     pub fn resource_eligible(&self, worker: &str, config: Option<&str>, now: u64) -> bool {
         self.declines.get(worker).is_none_or(|d| {
-            d.count < MAX_DECLINES_PER_WORKER_PER_JOB
-                && now >= d.retry_at
+            now >= d.retry_at
                 && d.excluded_config
                     .as_deref()
                     .is_none_or(|old| config.is_some_and(|current| old != current))
@@ -304,6 +308,8 @@ pub struct JobStatusView {
     pub active_lease: Option<ExecutionLease>,
     pub attempt_history: Vec<AttemptRecord>,
     pub receipt: Option<Receipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatch_timeout_at: Option<u64>,
 }
 
 impl Default for QueueState {
@@ -389,6 +395,7 @@ impl QueueState {
                     job.enqueue_seq
                 )));
             }
+            job.validate_dispatch(self.last_clock)?;
             if job.attempts > self.max_attempts {
                 return Err(QueueError::CorruptState(format!(
                     "job '{key}' attempts {} exceeds max_attempts {}",
@@ -581,6 +588,7 @@ impl QueueState {
                 attempt_history: Vec::new(),
                 resource: None,
                 declines: BTreeMap::new(),
+                dispatch: None,
             },
         );
         Ok(EnqueueResult::Enqueued {
@@ -589,54 +597,8 @@ impl QueueState {
         })
     }
 
-    /// Reap all expired leases at logical timestamp `now`. Jobs that have
-    /// reached `max_attempts` move to `Exhausted` to prevent head-of-line
-    /// poison-pill starvation.
-    pub fn reap_expired(&mut self, now: u64) -> Result<ReapSummary, QueueError> {
-        self.advance_clock(now)?;
-        let mut requeued = Vec::new();
-        let mut exhausted = Vec::new();
-        for job in self.jobs.values_mut() {
-            if job.state != JobState::Leased {
-                continue;
-            }
-            let expired = job
-                .active_lease
-                .as_ref()
-                .is_some_and(|lease| lease.expires_at <= now);
-            if !expired {
-                continue;
-            }
-            job.resource = None;
-            if let Some(lease) = job.active_lease.take() {
-                job.attempt_history.push(AttemptRecord {
-                    attempt: lease.attempt,
-                    epoch: lease.epoch,
-                    lease_id: lease.lease_id,
-                    worker_id: lease.worker_id,
-                    outcome: Outcome::InfraFault,
-                    failure_class: Some(FailureClass::Timeout),
-                    detail: Some("lease_expired".to_string()),
-                    retry_same_worker: false,
-                    recorded_at: now,
-                });
-            }
-            if job.attempts >= self.max_attempts {
-                job.state = JobState::Exhausted;
-                exhausted.push(job.request.request_id.clone());
-            } else {
-                job.state = JobState::Queued;
-                requeued.push(job.request.request_id.clone());
-            }
-        }
-        Ok(ReapSummary {
-            requeued,
-            exhausted,
-        })
-    }
-
     /// True when a claim at logical time `now` would change state: there is an
-    /// expired lease to reap or a queued job matching `capabilities` and `allow`.
+    /// expired lease or dispatch deadline to reap, or a queued job matching `capabilities` and `allow`.
     pub fn claim_has_work_filtered<F>(
         &self,
         capabilities: &[String],
@@ -646,13 +608,7 @@ impl QueueState {
     where
         F: FnMut(&JobRecord) -> bool,
     {
-        let has_expired = self.jobs.values().any(|job| {
-            job.state == JobState::Leased
-                && job
-                    .active_lease
-                    .as_ref()
-                    .is_some_and(|lease| lease.expires_at <= now)
-        });
+        let has_expired = self.jobs.values().any(|job| job.reap_due(now));
         let has_queued = self.jobs.values().any(|job| {
             job.state == JobState::Queued
                 && job.attempts < self.max_attempts
@@ -666,7 +622,7 @@ impl QueueState {
     }
 
     /// True when a claim at logical time `now` would change state: there is an
-    /// expired lease to reap or a queued job matching `capabilities`. Used by
+    /// expired lease or dispatch deadline to reap, or a queued job matching `capabilities`. Used by
     /// transports to skip a durable rewrite on an empty claim.
     pub fn claim_has_work(&self, capabilities: &[String], now: u64) -> bool {
         self.claim_has_work_filtered(capabilities, now, |job| job.required_modules.is_empty())
@@ -834,16 +790,18 @@ impl QueueState {
             return Err(QueueError::StaleLease(lease.into()));
         }
         let excluded_config = permanent.then(|| resource.config_id.clone());
-        let retry_at = if permanent {
-            now
-        } else {
-            now.saturating_add(30)
-        };
+        // The first incompatible config can be replaced immediately. Rate-limit
+        // further rotation, but never turn a capacity shortage into a lifetime ban.
         let count = job
             .declines
             .get(worker)
-            .map_or(0, |d| d.count.max(1))
-            .saturating_add(1);
+            .filter(|d| permanent && d.excluded_config.is_some())
+            .map_or(1, |d| d.count.max(1).saturating_add(1));
+        let retry_at = if permanent && count == 1 {
+            now
+        } else {
+            now.saturating_add(DECLINE_BACKOFF_SECS)
+        };
         job.declines.insert(
             worker.into(),
             Decline {
@@ -1045,6 +1003,7 @@ impl QueueState {
             });
         }
 
+        job.dispatch = None;
         job.state = JobState::Completed;
         self.receipts
             .insert(receipt.request_id.clone(), receipt.clone());
@@ -1070,6 +1029,7 @@ impl QueueState {
             active_lease: job.active_lease.clone(),
             attempt_history: job.attempt_history.clone(),
             receipt: self.receipts.get(request_id).cloned(),
+            dispatch_timeout_at: job.dispatch_timeout_at(),
         })
     }
 
@@ -1088,7 +1048,9 @@ impl QueueState {
             .values()
             .filter(|job| matches!(job.state, JobState::Completed | JobState::Exhausted))
             .filter_map(|job| {
-                let finished_at = job.attempt_history.last().map_or(0, |a| a.recorded_at);
+                let finished_at = job
+                    .dispatch_timeout_at()
+                    .unwrap_or_else(|| job.attempt_history.last().map_or(0, |a| a.recorded_at));
                 (now.saturating_sub(finished_at) >= retention_secs)
                     .then(|| (finished_at, job.enqueue_seq, job.request.request_id.clone()))
             })
@@ -1556,7 +1518,7 @@ mod tests {
             .unwrap();
         assert_eq!(q.jobs["decline-cap-job"].attempts, 0);
 
-        // 2nd decline permanently excludes w1 even after rotating to cfg-3.
+        // Repeated rotation is throttled even with another config.
         assert!(!q.jobs["decline-cap-job"].resource_eligible("w1", Some("cfg-3"), 104));
         assert!(q
             .claim_filtered("w1", &[], 104, 60, |j| {
@@ -1564,6 +1526,12 @@ mod tests {
             })
             .unwrap()
             .is_none());
+
+        let job = &q.jobs["decline-cap-job"];
+        assert!(!job.resource_eligible("w1", Some("cfg-3"), 132));
+        assert!(job.resource_eligible("w1", Some("cfg-3"), 133));
+        assert!(!job.resource_eligible("w1", Some("cfg-2"), 133));
+        assert!(!job.resource_eligible("w1", None, 133));
 
         // Honest worker w2 still claims with attempt == 1.
         let l3 = q
