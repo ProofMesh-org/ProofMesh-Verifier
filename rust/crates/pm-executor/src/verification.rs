@@ -483,21 +483,23 @@ impl Verifier<'_> {
                 "verification deadline exceeded",
             );
         }
-        let cached_lean_path = if lean_path.is_none() {
+        #[cfg(target_os = "linux")]
+        let use_lean_path_cache = !matches!(mode, Check::Overlay(_) | Check::Preflight(_));
+        #[cfg(not(target_os = "linux"))]
+        let use_lean_path_cache = true;
+        let cached_lean_path = if use_lean_path_cache && lean_path.is_none() {
             if let Some(lake) = self.lake {
                 match crate::lean_path::resolve(self, lake, limits, stop) {
                     crate::lean_path::Resolution::Cached(path) => Some(path),
-                    crate::lean_path::Resolution::Fallback => None,
+                    crate::lean_path::Resolution::Unsupported => None,
+                    crate::lean_path::Resolution::EnvFault(msg) => {
+                        return finish(true, false, Some(EnvFault), &msg)
+                    }
                     crate::lean_path::Resolution::Cancelled => {
                         return finish(true, false, Some(Transport), "verification cancelled")
                     }
-                    crate::lean_path::Resolution::TimedOut => {
-                        return finish(
-                            true,
-                            false,
-                            Some(ResourceLimit),
-                            "verification deadline exceeded",
-                        )
+                    crate::lean_path::Resolution::ResourceLimit(msg) => {
+                        return finish(true, false, Some(ResourceLimit), msg)
                     }
                 }
             } else {

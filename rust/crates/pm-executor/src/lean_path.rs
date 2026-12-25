@@ -33,11 +33,17 @@ const MAX_PRINTENV_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(target_os = "linux")]
 const PRINTENV_BIN: &str = "/usr/bin/printenv";
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) enum Resolution {
     Cached(OsString),
-    Fallback,
+    /// Optimization is explicitly unsupported on this host/configuration; fall
+    /// back cleanly to `lake env <lean>`.
+    Unsupported,
+    /// `lake env /usr/bin/printenv LEAN_PATH` was executed and failed or
+    /// returned invalid/unusable output; stop verification fail-closed.
+    EnvFault(String),
     Cancelled,
-    TimedOut,
+    ResourceLimit(&'static str),
 }
 
 #[cfg(target_os = "linux")]
@@ -167,14 +173,17 @@ pub(crate) fn resolve(
     if stop.load(Ordering::Acquire) {
         return Resolution::Cancelled;
     }
-    if limits.timeout.is_zero() || limits.output_bytes == 0 {
-        return Resolution::TimedOut;
+    if limits.timeout.is_zero() {
+        return Resolution::ResourceLimit("verification deadline exceeded");
+    }
+    if limits.output_bytes == 0 {
+        return Resolution::ResourceLimit("verification diagnostic budget exceeded");
     }
     if !Path::new(PRINTENV_BIN).is_file() {
-        return Resolution::Fallback;
+        return Resolution::Unsupported;
     }
     let Some(key) = build_key(v, lake) else {
-        return Resolution::Fallback;
+        return Resolution::Unsupported;
     };
     {
         let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -204,21 +213,33 @@ pub(crate) fn resolve(
         stop,
     ) {
         Ok(out) => out,
-        Err(_) => return Resolution::Fallback,
+        Err(e) => {
+            return Resolution::EnvFault(format!("failed to resolve LEAN_PATH via lake env: {e}"))
+        }
     };
 
     match out.termination {
         Termination::Cancelled => Resolution::Cancelled,
-        Termination::TimedOut => Resolution::TimedOut,
-        Termination::OutputLimit => Resolution::Fallback,
+        Termination::TimedOut => Resolution::ResourceLimit("verification deadline exceeded"),
+        Termination::OutputLimit => {
+            if limits.output_bytes < MAX_PRINTENV_OUTPUT_BYTES {
+                Resolution::ResourceLimit("verification diagnostic budget exceeded")
+            } else {
+                Resolution::EnvFault(
+                    "failed to resolve LEAN_PATH via lake env: output exceeded limit".into(),
+                )
+            }
+        }
         Termination::Exited(status) if status.success() => {
             let Some((joined, paths)) = parse_lean_path(&out.diagnostic) else {
-                return Resolution::Fallback;
+                return Resolution::EnvFault("invalid LEAN_PATH output from lake env".into());
             };
             let dir_states: Vec<(PathBuf, bool)> =
                 paths.into_iter().map(|p| (p.clone(), p.is_dir())).collect();
             if !dir_states.iter().any(|(_, exists)| *exists) {
-                return Resolution::Fallback;
+                return Resolution::EnvFault(
+                    "resolved LEAN_PATH contains no existing directories".into(),
+                );
             }
             let entry = CachedEntry {
                 lean_path: joined.clone(),
@@ -231,7 +252,9 @@ pub(crate) fn resolve(
             guard.insert(key, entry);
             Resolution::Cached(joined)
         }
-        Termination::Exited(_) => Resolution::Fallback,
+        Termination::Exited(status) => Resolution::EnvFault(format!(
+            "failed to resolve LEAN_PATH via lake env ({status})"
+        )),
     }
 }
 
@@ -242,7 +265,7 @@ pub(crate) fn resolve(
     _limits: crate::Limits,
     _stop: &std::sync::atomic::AtomicBool,
 ) -> Resolution {
-    Resolution::Fallback
+    Resolution::Unsupported
 }
 
 /// Evict any cached `LEAN_PATH` entries for `directory` (called after a write-locked

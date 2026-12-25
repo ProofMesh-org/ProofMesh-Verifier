@@ -3,8 +3,8 @@
 set -eu
 printf '%s\n' "${LEAN_PATH:-}" >> lean.paths
 body=$(/bin/cat)
-printf '%s\n' 'ProofMeshSelfcheckLean:4.36.0'
 case "$body" in
   *proofMeshSelfcheck*) printf '%s\n' "'proofMeshSelfcheck' does not depend on any axioms" ;;
   *) printf '%s\n' "'goal' depends on axioms: [propext]" ;;
 esac
+printf '%s\n' 'ProofMeshSelfcheckLean:4.36.0'
