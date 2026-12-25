@@ -253,33 +253,33 @@ fn corrected_local_plan_can_start_under_the_same_capacity_id() {
 
 fn write_sleep_runner_plan(
     root: &std::path::Path,
-    request: &Request,
+    request: &mut Request,
     sleep_secs: u64,
     write_pid_to: Option<&std::path::Path>,
 ) {
+    let job_json = sample_runner_job_json(&request.request_id, 256, 1.0, 30, 16_384);
+    request.content_sha256 = hex::encode(Sha256::digest(job_json.as_bytes()));
     let input_file = root.join("input.json");
-    fs::write(&input_file, b"{}").unwrap();
-    let digest = "a".repeat(64);
-    let result_json = format!(
-        "{{\"schema_version\":1,\"request_id\":\"{}\",\"config_sha256\":\"{digest}\",\"result_sha256\":\"{digest}\",\"outcome\":\"passed\"}}",
-        request.request_id
-    );
+    fs::write(&input_file, job_json.as_bytes()).unwrap();
+    let result_json =
+        canonical_runner_result_json(&request.request_id, "passed", true, None, true, "ok");
     let script = root.join("sleep-runner.sh");
+    let parse_out = "out=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --out) out=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\n";
     let body = match write_pid_to {
         Some(pid_file) => format!(
-            "#!/bin/sh\n/bin/sleep {sleep_secs} &\nchild=$!\necho $child > {}\nwait $child\nprintf '%s\\n' '{}'\n",
+            "#!/bin/sh\n{parse_out}/bin/sleep {sleep_secs} &\nchild=$!\necho $child > {}\nwait $child\nprintf '%s\\n' '{}' > \"$out\"\n",
             pid_file.display(),
             result_json
         ),
         None => format!(
-            "#!/bin/sh\n/bin/sleep {sleep_secs}\nprintf '%s\\n' '{}'\n",
+            "#!/bin/sh\n{parse_out}/bin/sleep {sleep_secs}\nprintf '%s\\n' '{}' > \"$out\"\n",
             result_json
         ),
     };
     fs::write(&script, body).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let plan = json!({
-        "request": request,
+        "request": &*request,
         "program": script,
         "args": [],
         "input_file": input_file,
@@ -581,8 +581,8 @@ fn drain_ambiguous_start_never_declines() {
 #[test]
 fn drain_1st_sigterm_finishes_active_job_and_submits_receipt() {
     let dir = tempfile::tempdir().unwrap();
-    let request = sample_req("lab725:holdout-check", b"{}");
-    write_sleep_runner_plan(dir.path(), &request, 2, None);
+    let mut request = sample_req("lab725:holdout-check", b"{}");
+    write_sleep_runner_plan(dir.path(), &mut request, 2, None);
     let allowlist = BTreeSet::from([fs::canonicalize(dir.path().join("sleep-runner.sh")).unwrap()]);
     let mut cfg = test_cfg(
         dir.path().to_owned(),
@@ -712,8 +712,8 @@ fn drain_2nd_sigterm_or_timeout_cancels_and_reaps_without_false_receipt() {
     for mode in ["second_sigterm", "timeout"] {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("child.pid");
-        let request = sample_req("lab725:holdout-check", b"{}");
-        write_sleep_runner_plan(dir.path(), &request, 15, Some(&pid_file));
+        let mut request = sample_req("lab725:holdout-check", b"{}");
+        write_sleep_runner_plan(dir.path(), &mut request, 15, Some(&pid_file));
         let allowlist =
             BTreeSet::from([fs::canonicalize(dir.path().join("sleep-runner.sh")).unwrap()]);
         let mut cfg = test_cfg(
@@ -991,8 +991,8 @@ fn renew_409_and_401_before_complete_cancel_execution() {
         ("401 Unauthorized", ServiceError::Unauthorized),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let request = sample_req("lab725:holdout-check", b"{}");
-        write_sleep_runner_plan(dir.path(), &request, 10, None);
+        let mut request = sample_req("lab725:holdout-check", b"{}");
+        write_sleep_runner_plan(dir.path(), &mut request, 10, None);
         let allowlist =
             BTreeSet::from([fs::canonicalize(dir.path().join("sleep-runner.sh")).unwrap()]);
         let mut cfg = test_cfg(
@@ -1332,8 +1332,8 @@ fn complete_stall_interrupts_immediately_on_second_sigterm_force_stop() {
 #[test]
 fn force_stop_detaches_stalled_renewer_within_bounded_grace() {
     let dir = tempfile::tempdir().unwrap();
-    let request = sample_req("lab725:holdout-check", b"{}");
-    write_sleep_runner_plan(dir.path(), &request, 10, None);
+    let mut request = sample_req("lab725:holdout-check", b"{}");
+    write_sleep_runner_plan(dir.path(), &mut request, 10, None);
     let allowlist = BTreeSet::from([fs::canonicalize(dir.path().join("sleep-runner.sh")).unwrap()]);
     let mut cfg = test_cfg(
         dir.path().to_owned(),
@@ -1787,8 +1787,8 @@ fn stalled_payload_body_interrupts_on_force_stop() {
 #[test]
 fn stalled_renew_body_interrupts_and_cancels_active_job_on_force_stop() {
     let dir = tempfile::tempdir().unwrap();
-    let request = sample_req("lab725:holdout-check", b"{}");
-    write_sleep_runner_plan(dir.path(), &request, 10, None);
+    let mut request = sample_req("lab725:holdout-check", b"{}");
+    write_sleep_runner_plan(dir.path(), &mut request, 10, None);
     let allowlist = BTreeSet::from([fs::canonicalize(dir.path().join("sleep-runner.sh")).unwrap()]);
     let lease = sample_lease(&request, 220);
     let mut cfg = test_cfg(
@@ -2002,11 +2002,17 @@ fn source_env_fault_preserves_verified_modules_while_probe_failure_withdraws() {
     cfg.verified_modules =
         std::sync::Mutex::new(BTreeSet::from(["Toy.Base".into(), "Other.Base".into()]));
 
-    let simp_source = "import Toy.Base\n-- @[simp]\ntheorem goal : True := by trivial\n";
-    let mut req1 = sample_req("lean4:l1", simp_source.as_bytes());
-    req1.request_id = "req-simp-env".into();
+    let dup_sig_source = "import Toy.Base\ntheorem goal : True := by trivial\n";
+    let mut req1 = sample_req("lean4:l1", dup_sig_source.as_bytes());
+    req1.request_id = "req-dup-sig-env".into();
     req1.environment_id = "lean436".into();
     let lease1 = sample_lease(&req1, 220);
+
+    let simp_source = "import Toy.Base\n-- @[simp]\ntheorem goal : True := by trivial\n";
+    let mut req_simp = sample_req("lean4:l1", simp_source.as_bytes());
+    req_simp.request_id = "req-simp-diag".into();
+    req_simp.environment_id = "lean436".into();
+    let lease_simp = sample_lease(&req_simp, 220);
 
     let ok_source = "import Other.Base\nimport Toy.Base\ntheorem goal : True := by trivial\n";
     let mut req2 = sample_req("lean4:l1", ok_source.as_bytes());
@@ -2019,11 +2025,34 @@ fn source_env_fault_preserves_verified_modules_while_probe_failure_withdraws() {
         .parse()
         .unwrap();
     let r1 = req1.clone();
+    let rs = req_simp.clone();
     let r2 = req2.clone();
     let server = thread::spawn(move || {
-        for (req, lease, source, expected_header) in [
-            (r1, lease1, simp_source, "Other.Base,Toy.Base"),
-            (r2, lease2, ok_source, "Other.Base,Toy.Base"),
+        for (req, lease, source, sigs, expected_outcome, expected_class) in [
+            (
+                r1,
+                lease1,
+                dup_sig_source,
+                vec!["theorem goal : True", "theorem goal : True"],
+                Outcome::InfraFault,
+                Some(FailureClass::Environment),
+            ),
+            (
+                rs,
+                lease_simp,
+                simp_source,
+                vec!["theorem goal : True"],
+                Outcome::Failed,
+                Some(FailureClass::ProofRejected),
+            ),
+            (
+                r2,
+                lease2,
+                ok_source,
+                vec!["theorem goal : True"],
+                Outcome::InfraFault,
+                Some(FailureClass::Environment),
+            ),
         ] {
             let mut stream = expect_http(&listener, "/v1/capacity");
             write_http_json(&mut stream, "200 OK", &resource_ack());
@@ -2035,7 +2064,7 @@ fn source_env_fault_preserves_verified_modules_while_probe_failure_withdraws() {
             assert_eq!(path, "/v1/resource-claim");
             assert_eq!(
                 headers.get("x-pm-lean-modules").map(String::as_str),
-                Some(expected_header)
+                Some("Other.Base,Toy.Base")
             );
             write_http_json(
                 &mut stream,
@@ -2054,7 +2083,7 @@ fn source_env_fault_preserves_verified_modules_while_probe_failure_withdraws() {
                 &json!({
                     "request": req,
                     "source": source,
-                    "signatures": ["theorem goal : True"],
+                    "signatures": sigs,
                     "allowed_imports": modules,
                     "required_modules": modules
                 }),
@@ -2065,11 +2094,11 @@ fn source_env_fault_preserves_verified_modules_while_probe_failure_withdraws() {
                 accept_test_request_until(&listener, Instant::now() + TEST_HTTP_LIMIT, "complete");
             assert_eq!(path, "/v1/complete");
             let receipt: Receipt = serde_json::from_slice(&body).unwrap();
-            assert_eq!(receipt.outcome, Outcome::InfraFault);
-            assert_eq!(receipt.failure_class, Some(FailureClass::Environment));
+            assert_eq!(receipt.outcome, expected_outcome);
+            assert_eq!(receipt.failure_class, expected_class);
             write_http_json(&mut stream, "200 OK", &json!({"status": "completed"}));
         }
-        // Third tick after module probe failure must advertise only Other.Base.
+        // Fourth tick after module probe failure must advertise only Other.Base.
         let mut stream = expect_http(&listener, "/v1/capacity");
         write_http_json(&mut stream, "200 OK", &resource_ack());
         let (path, _, headers, mut stream) = accept_test_request_headers_until(
@@ -2088,6 +2117,16 @@ fn source_env_fault_preserves_verified_modules_while_probe_failure_withdraws() {
     let client = loopback_test_client(Duration::from_secs(5));
     let renew_client = build_renew_client(&cfg.base).unwrap();
     let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
+    // 1. Pre-compiler guard EnvFault preserves verified modules.
+    assert_eq!(
+        tick(&client, &renew_client, &cfg, &shutdown, false),
+        Ok(TickOutcome::Processed)
+    );
+    assert_eq!(
+        *cfg.verified_modules.lock().unwrap(),
+        BTreeSet::from(["Other.Base".into(), "Toy.Base".into()])
+    );
+    // 2. `@[simp]` ProofRejected preserves verified modules.
     assert_eq!(
         tick(&client, &renew_client, &cfg, &shutdown, false),
         Ok(TickOutcome::Processed)
@@ -2097,6 +2136,7 @@ fn source_env_fault_preserves_verified_modules_while_probe_failure_withdraws() {
         BTreeSet::from(["Other.Base".into(), "Toy.Base".into()])
     );
 
+    // 3. Lost module probe failure withdraws only Toy.Base.
     fs::write(root.join("lost"), "").unwrap();
     assert_eq!(
         tick(&client, &renew_client, &cfg, &shutdown, false),

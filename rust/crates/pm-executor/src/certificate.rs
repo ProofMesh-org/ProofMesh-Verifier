@@ -5,7 +5,7 @@ use crate::{
     probe::valid_declaration,
     verification::{Module, Verifier},
 };
-use pm_domain::{
+use pm_verifier_domain::{
     CertificateArtifact, CertificateDependency,
     ExecutionClass::{self, EnvFault, ResourceLimit},
 };
@@ -100,7 +100,7 @@ pub fn export(
     }
     let version = v
         .baseline
-        .checked_version(v.directory)
+        .checked_deployed_version(v.directory)
         .map_err(|_| EnvFault)?;
     let base = budget.search_path(v.lake.ok_or(EnvFault)?, version)?;
     let relative = target.replace('.', "/");
@@ -140,7 +140,7 @@ pub fn export(
         object.as_os_str(),
         input.as_os_str(),
     ]);
-    budget.invoke(v.lean, &args, Some(&search))?;
+    budget.invoke_writable(v.lean, &args, Some(&search), &[root])?;
     if !object
         .symlink_metadata()
         .is_ok_and(|m| m.is_file() && m.len() > 0)
@@ -169,6 +169,7 @@ pub fn export(
                 path: Some(&paths),
                 sysroot: Some(sysroot),
             },
+            &[root],
         )
     };
     let log = invoke(&[name, proposition.as_os_str(), check])?;

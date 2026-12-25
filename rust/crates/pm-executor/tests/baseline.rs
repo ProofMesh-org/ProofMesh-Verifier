@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
-use pm_domain::ExecutionClass;
 use pm_executor::{run_baseline_probe, LeanProbe, Limits, ProbeOutcome, TrustedBaseline};
+use pm_verifier_domain::ExecutionClass;
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
@@ -111,10 +111,17 @@ fn reject_drift_before_launch_and_bind_version_to_audited_declaration() {
     );
     assert!(!dir.join("ran").exists());
     fs::remove_file(dir.join(".proofmesh-revision")).unwrap(); // Absent marker, like Python.
+    assert_eq!(
+        baseline.validate_deployed(dir),
+        Err("missing deployed project revision")
+    );
     assert!(matches!(
         check(dir, &lean, GOOD, &baseline),
         ProbeOutcome::Checked
     ));
+    fs::write(dir.join(".proofmesh-revision"), REV).unwrap();
+    assert_eq!(baseline.validate_deployed(dir), Ok(()));
+    fs::remove_file(dir.join(".proofmesh-revision")).unwrap();
     for (diag, message) in [
         (
             "'goal' does not depend on any axioms",

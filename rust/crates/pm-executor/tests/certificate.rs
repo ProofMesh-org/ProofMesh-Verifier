@@ -1,10 +1,10 @@
 #![cfg(target_os = "linux")]
-use pm_domain::ExecutionClass::{EnvFault, ResourceLimit, Transport};
 use pm_executor::{
     certificate::export,
     verification::{Module, Verifier},
     Limits, TrustedBaseline,
 };
+use pm_verifier_domain::ExecutionClass::{EnvFault, ResourceLimit, Transport};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fs, path::Path, sync::atomic::AtomicBool, time::Duration};
 fn sha(bytes: &[u8]) -> String {
@@ -24,6 +24,11 @@ fn only_return_rechecked_synthetic_artifacts() {
     let pin = "leanprover/lean4:v4.36.0";
     fs::write(dir.join("lean-toolchain"), pin).unwrap();
     fs::write(dir.join("lake-manifest.json"), b"{}").unwrap();
+    fs::write(
+        dir.join(".proofmesh-revision"),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    )
+    .unwrap();
     let mut v = Verifier {
         lean: tool,
         lake: Some(tool),
@@ -41,6 +46,7 @@ fn only_return_rechecked_synthetic_artifacts() {
             output_bytes: 65536,
             address_space_bytes: 8 << 30,
         },
+        sandbox: Default::default(),
     };
     let m = Module {
         source: "theorem Conjectures.Demo.Test : True := by trivial",

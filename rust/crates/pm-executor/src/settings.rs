@@ -59,23 +59,7 @@ pub fn resolve_lean_threads(
 
 /// Conservative import detection shared by local, remote, and Personal paths.
 pub fn needs_mathlib(source: &str, imports: &[String], metadata_known: bool) -> bool {
-    if !metadata_known {
-        return true;
-    }
-    let Some(visible) = crate::guard::mask_comments(source) else {
-        // An invalid source must never be admitted with an understated heap.
-        return true;
-    };
-    pm_verifier_contract::protocol::needs_mathlib(imports)
-        || visible.lines().any(|line| {
-            let line = line.trim_start();
-            line.strip_prefix("import")
-                .and_then(|rest| rest.strip_prefix([' ', '\t']))
-                .is_some_and(|rest| {
-                    rest.split_whitespace()
-                        .any(|name| name == "Mathlib" || name.starts_with("Mathlib."))
-                })
-        })
+    pm_verifier_contract::protocol::needs_mathlib_in_source(source, imports, metadata_known)
 }
 
 pub const DEFAULT_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";

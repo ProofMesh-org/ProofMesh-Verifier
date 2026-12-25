@@ -35,7 +35,97 @@ cleanup() {
 trap cleanup EXIT
 
 echo "==> Extracting pm-verifier-server release archive for ${short_sha}..."
-tar --no-same-owner --no-same-permissions -xzf - -C "$stage"
+python3 -c '
+import os
+import posixpath
+import sys
+import tarfile
+
+stage = os.path.realpath(sys.argv[1])
+allowed_files = {
+    "bin/pm-verifier-server",
+    "bin/pm-verifier-server.sha256",
+}
+allowed_dirs = {"bin"}
+max_entries = 16
+max_bytes = 256 * 1024 * 1024
+total_bytes = 0
+entries = 0
+seen_files = set()
+
+def normalize_member(raw_name: str) -> str:
+    if not raw_name or "\x00" in raw_name or "\\" in raw_name:
+        raise SystemExit(f"Rejected archive: invalid member name {raw_name!r}")
+    name = raw_name
+    while name.startswith("./"):
+        name = name[2:]
+    name = name.rstrip("/")
+    if not name or name == ".":
+        return ""
+    norm = posixpath.normpath(name)
+    if norm.startswith("/") or norm == ".." or norm.startswith("../"):
+        raise SystemExit(f"Rejected archive: path traversal {raw_name!r}")
+    return norm
+
+try:
+    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as tf:
+        for member in tf:
+            entries += 1
+            if entries > max_entries:
+                raise SystemExit(f"Rejected archive: too many entries (>{max_entries})")
+            norm = normalize_member(member.name)
+            if not norm:
+                if member.isdir():
+                    continue
+                raise SystemExit("Rejected archive: non-directory root entry")
+            if member.issym() or member.islnk() or not (member.isfile() or member.isdir()):
+                raise SystemExit(f"Rejected archive: forbidden entry type {norm!r}")
+            if member.isdir():
+                if norm not in allowed_dirs:
+                    raise SystemExit(f"Rejected archive: unexpected directory {norm!r}")
+                target = os.path.realpath(os.path.join(stage, norm))
+                if not target.startswith(stage + os.sep):
+                    raise SystemExit(f"Rejected archive: escaped stage dir {norm!r}")
+                os.makedirs(target, mode=0o755, exist_ok=True)
+                continue
+            if norm not in allowed_files:
+                raise SystemExit(f"Rejected archive: unexpected file {norm!r}")
+            if norm in seen_files:
+                raise SystemExit(f"Rejected archive: duplicate file {norm!r}")
+            seen_files.add(norm)
+            if member.size < 0 or total_bytes + member.size > max_bytes:
+                raise SystemExit("Rejected archive: decompressed size exceeds 256 MiB cap")
+            parent = os.path.join(stage, os.path.dirname(norm))
+            os.makedirs(parent, mode=0o755, exist_ok=True)
+            dest = os.path.realpath(parent)
+            if dest != stage and not dest.startswith(stage + os.sep):
+                raise SystemExit(f"Rejected archive: escaped parent {norm!r}")
+            out_path = os.path.join(dest, os.path.basename(norm))
+            src = tf.extractfile(member)
+            if src is None:
+                raise SystemExit(f"Rejected archive: unreadable file {norm!r}")
+            written = 0
+            fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            with os.fdopen(fd, "wb") as out:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    written += len(chunk)
+                    if total_bytes > max_bytes:
+                        raise SystemExit("Rejected archive: decompressed stream exceeds 256 MiB cap")
+                    out.write(chunk)
+            if written != member.size:
+                raise SystemExit(f"Rejected archive: truncated member {norm!r}")
+except tarfile.TarError as exc:
+    raise SystemExit(f"Rejected archive: invalid gzip/tar stream ({exc})") from exc
+' "$stage"
+
+if [ -n "$(find "$stage" \( -type l -o ! \( -type d -o -type f \) \) -print -quit)" ]; then
+  echo "Rejected archive: non-regular file or symlink detected in stage" >&2
+  exit 1
+fi
 
 for req in "bin/pm-verifier-server" "bin/pm-verifier-server.sha256"; do
   if [ ! -f "${stage}/${req}" ] || [ -L "${stage}/${req}" ]; then

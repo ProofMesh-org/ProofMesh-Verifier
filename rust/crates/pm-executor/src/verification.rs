@@ -1,7 +1,7 @@
 //! Local checks in an already isolated, immutable Lean workspace.
 //! This adapter does not provision isolation, grant admission or emit L2 receipts.
-use crate::{guard, probe, LeanProbe, Limits, ProbeOutcome, TrustedBaseline};
-use pm_domain::{lean_guard::strict_lean_tokens, ExecutionClass};
+use crate::{guard, probe, LeanProbe, Limits, ProbeOutcome, SandboxPolicy, TrustedBaseline};
+use pm_verifier_domain::{lean_guard::strict_lean_tokens, ExecutionClass};
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -20,6 +20,8 @@ pub struct Verifier<'a> {
     pub limits: Limits,
     /// Stable path shared by all readers and builders of this Lake workspace.
     pub workspace_lock: &'a Path,
+    /// Subprocess OS isolation policy for compiler and Lake invocations.
+    pub sandbox: SandboxPolicy,
 }
 
 /// Each signature comes from the evaluator and excludes the assignment.
@@ -318,8 +320,8 @@ impl Verifier<'_> {
             return finish(
                 false,
                 false,
-                Some(EnvFault),
-                "global simp normalization requires the legacy executor",
+                Some(LeanDiag),
+                "global @[simp] attribute is not allowed (use @[local simp])",
             );
         }
         let issues = if matches!(mode, Check::Environment) {
@@ -391,7 +393,7 @@ impl Verifier<'_> {
             return finish(
                 false,
                 false,
-                Some(EnvFault),
+                Some(LeanDiag),
                 "unsupported or ambiguous declaration scope",
             );
         };
@@ -426,17 +428,17 @@ impl Verifier<'_> {
             }
             Err(_) => return finish(true, false, Some(EnvFault), "workspace lock unavailable"),
         };
-        let version = match self.baseline.checked_version(self.directory) {
+        let version = match self.baseline.checked_deployed_version(self.directory) {
             Ok(v) => v,
             Err(e) => return finish(true, false, Some(EnvFault), e),
         };
-        let lean_path = match mode {
+        let (lean_path, overlay_root): (Option<&std::ffi::OsStr>, Option<&Path>) = match mode {
             #[cfg(target_os = "linux")]
             Check::Overlay(plan) => match plan.path_for(self) {
-                Some(path) => Some(path),
+                Some(path) => (Some(path), Some(plan.root())),
                 None => return finish(true, false, Some(EnvFault), "overlay evidence mismatch"),
             },
-            _ => None,
+            _ => (None, None),
         };
         let mut limits = self.limits;
         #[cfg(target_os = "linux")]
@@ -453,7 +455,7 @@ impl Verifier<'_> {
                 );
             }
             limits.timeout = limits.timeout.saturating_sub(start.elapsed());
-            match toolkit.check(module, target, limits, stop) {
+            match toolkit.check(module, target, limits, &self.sandbox, stop) {
                 Ok(bytes) => limits.output_bytes = limits.output_bytes.saturating_sub(bytes),
                 Err(class) => {
                     return finish(
@@ -496,6 +498,10 @@ impl Verifier<'_> {
         } else {
             probe::Audit::Strict(&targets)
         };
+        let mut ro_binds = Vec::new();
+        if let Some(root) = overlay_root {
+            ro_binds.push(root);
+        }
         let result = probe::execute_targets(
             &request,
             limits,
@@ -505,6 +511,8 @@ impl Verifier<'_> {
             &frozen_checks,
             if lean_path.is_some() { None } else { self.lake },
             lean_path,
+            &self.sandbox,
+            &ro_binds,
         );
         if stop.load(Ordering::Acquire) {
             return finish(true, false, Some(Transport), "verification cancelled");
@@ -544,7 +552,7 @@ impl Verifier<'_> {
         stop: &AtomicBool,
     ) -> ProbeOutcome {
         use crate::Termination;
-        use pm_domain::ExecutionClass::*;
+        use pm_verifier_domain::ExecutionClass::*;
         use std::ffi::OsStr;
         let start = Instant::now();
         let fail = |class, message: &str| ProbeOutcome::Failed {
@@ -567,7 +575,7 @@ impl Verifier<'_> {
             Ok(Err(_)) => return fail(ResourceLimit, "workspace lock deadline exceeded"),
             Err(_) => return fail(EnvFault, "workspace lock unavailable"),
         };
-        let version = match self.baseline.checked_version(self.directory) {
+        let version = match self.baseline.checked_deployed_version(self.directory) {
             Ok(v) => v,
             Err(e) => return fail(EnvFault, e),
         };
@@ -612,7 +620,25 @@ impl Verifier<'_> {
                 return fail(ResourceLimit, "module build budget exceeded");
             }
             let argv: Vec<_> = args.iter().map(OsStr::new).collect();
-            let Ok(out) = crate::run(lake, &argv, self.directory, b"", remaining, stop) else {
+            let writable: &[&Path] = if args[0] == "build" {
+                &[self.directory]
+            } else {
+                &[]
+            };
+            let Ok(out) = crate::run_with_options(
+                lake,
+                &argv,
+                self.directory,
+                b"",
+                &crate::RunOptions {
+                    limits: remaining,
+                    sandbox: &self.sandbox,
+                    readonly_stdin: false,
+                    writable_binds: writable,
+                    ro_binds: &[],
+                },
+                stop,
+            ) else {
                 return fail(EnvFault, "Lake unavailable");
             };
             remaining.output_bytes -= out.diagnostic.len();
@@ -645,7 +671,7 @@ impl Verifier<'_> {
         if !object
             .symlink_metadata()
             .is_ok_and(|m| m.is_file() && m.len() > 0)
-            || self.baseline.checked_version(self.directory) != Ok(version)
+            || self.baseline.checked_deployed_version(self.directory) != Ok(version)
             || !matches_source()
         {
             return fail(EnvFault, "missing module object or changed baseline");

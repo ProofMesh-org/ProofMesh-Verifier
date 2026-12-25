@@ -18,10 +18,15 @@ PM_VERIFY_SUBMIT_TOKEN=<32+ random ASCII>
 PM_VERIFY_RECEIPT_KEY=<32+ random ASCII>
 PM_VERIFY_RECEIPT_KEY_ID=key-2026-12
 PM_VERIFY_HOST_URL=http://127.0.0.1:8788
-PM_VERIFY_HOST_CALLBACK_TOKEN=<32+ random ASCII>
+PM_VERIFY_QUARANTINE_TOKEN=<32+ random ASCII>
+# Deprecated alias (still accepted with a startup warning if PM_VERIFY_QUARANTINE_TOKEN is unset;
+# setting both to different values or omitting both while PM_VERIFY_HOST_URL is set fails startup):
+# PM_VERIFY_HOST_CALLBACK_TOKEN=<32+ random ASCII>
 PM_VERIFY_ALLOW_SELF_VERIFY=0
 PM_VERIFY_CANARY_INTERVAL=10
 PM_VERIFY_ENABLE_DRAFT_COMPAT=1
+# Optional worker connection cap (128..=8192, default 2560; clamped to RLIMIT_NOFILE - 512):
+# PM_VERIFY_MAX_CONNECTIONS=2560
 # Optional static core operator worker:
 # PM_VERIFY_WORKER_TOKEN=<32+ random ASCII>
 # PM_VERIFY_WORKER_ID=trusted-core-1
@@ -29,14 +34,16 @@ PM_VERIFY_ENABLE_DRAFT_COMPAT=1
 
 ## Reverse proxy boundary
 
-Expose **only** the Worker listener (`127.0.0.1:8792`) behind TLS on `POST /v1/capacity`, `POST /v1/resource-claim`, `POST /v1/start`, `POST /v1/decline`, `POST /v1/claim`, `POST /v1/payload`, `POST /v1/renew`, `POST /v1/complete` (plus transitional `POST /v1/draft/enroll` and `POST /v1/draft/plan` while older containers upgrade). Never proxy `127.0.0.1:8791` or `/internal/*`.
+Expose **only** the Worker listener (`127.0.0.1:8792`) behind TLS on `POST /v1/enroll`, `POST /v1/capacity`, `POST /v1/resource-claim`, `POST /v1/start`, `POST /v1/decline`, `POST /v1/claim`, `POST /v1/payload`, `POST /v1/runner-payload`, `POST /v1/renew`, `POST /v1/complete` (plus transitional `POST /v1/draft/enroll` and `POST /v1/draft/plan` while older containers upgrade — 12 worker POST routes total). Never proxy `127.0.0.1:8791` or `/internal/*`.
+
+Configure the reverse proxy with a `64 KiB` request body limit on the Worker surface and an upstream read timeout of `>= 60s` (exceeding the `25s` long-poll window and `40s` server connection timeout). Ensure `LimitNOFILE=16384` (configured in `deploy/pm-verifier-server.service`) so `PM_VERIFY_MAX_CONNECTIONS` is not clamped by the default `1024` FD limit.
 
 ## Security invariants
 
-- Internal routes (`/v1/enqueue`, `/v1/enqueue-lean`, `/v1/status`, `/v1/stats`, `/v1/workers/unquarantine`) exist only on `PM_VERIFY_BIND` (`:8791`).
+- Internal routes (`/v1/enqueue`, `/v1/enqueue-lean`, `/v1/enqueue-runner`, `/v1/status`, `/v1/stats`, `/v1/workers/unquarantine`) exist only on `PM_VERIFY_BIND` (`:8791`).
 - `lean4:l1-draft` jobs live strictly in memory (30 min TTL) and are never written to `queue.json` or signed.
 - Trusted L1 dispatch, lease renewal, and HMAC signing always re-verify the caller's PAT synchronously against `GET /api/health` and enforce `QuarantineStore` (`state_dir/quarantined.json`).
-- Any worker reporting `passed` on a provably-failing negative canary is quarantined immediately in memory and on disk (`0ms` local block) and reported to `pm-host` (`POST /internal/verifiers/quarantine`).
+- Any worker reporting `passed` on a provably-failing negative canary is quarantined immediately in memory and on disk (`0ms` local block across all PATs belonging to that member) and reported durably to `pm-host` (`POST /internal/verifiers/quarantine` with persisted outbox retry across `503` / restarts).
 
 ## Resource protocol v1
 

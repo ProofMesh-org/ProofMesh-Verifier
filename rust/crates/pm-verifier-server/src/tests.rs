@@ -1,15 +1,17 @@
 use crate::{
     auth::{Authenticator, PatHostAuth, StaticWorkerAuth},
+    compute_max_long_polls,
     draft_queue::DraftQueue,
     http::{
-        build_internal_router, build_router, build_worker_router, map_queue_error, App, Config,
-        DEFAULT_MAX_RETAINED_JOBS, DEFAULT_RETENTION_SECS, SIGNATURE_KID_HEADER,
+        build_internal_router, build_router, build_worker_router, map_queue_error,
+        prune_settled_queue_entries, App, Config, DEFAULT_MAX_RETAINED_JOBS,
+        DEFAULT_RETENTION_SECS, SIGNATURE_KID_HEADER,
     },
-    parse_bool_flag,
-    payload::{LeanPayload, PayloadStore},
-    quarantine::QuarantineStore,
+    parse_bool_flag, parse_max_worker_connections,
+    payload::{LeanPayload, PayloadStore, RunnerPayloadStore},
+    quarantine::{spawn_host_quarantine_worker, QuarantineStore},
     registry::WorkerRegistry,
-    serve,
+    resolve_quarantine_token, serve,
     signing::{ReceiptSigner, SIGNING_DOMAIN},
     validate_bind_addr, StartupError,
 };
@@ -65,6 +67,7 @@ fn static_test_app(dir: &Path, key: &str, kid: Option<&str>) -> App {
     Arc::new(Config {
         queue: QueueStore::in_state_dir(dir),
         payloads: PayloadStore::new(dir),
+        runner_payloads: RunnerPayloadStore::new(dir),
         signer,
         auth,
         cap: "lean4:l1".into(),
@@ -77,6 +80,7 @@ fn static_test_app(dir: &Path, key: &str, kid: Option<&str>) -> App {
         enable_draft_compat: false,
         host_callback_token: None,
         slots: Arc::new(Semaphore::new(8)),
+        long_poll_slots: Arc::new(Semaphore::new(1_920)),
         draft_queue: Mutex::new(DraftQueue::default()),
         registry: Mutex::new(WorkerRegistry::default()),
         quarantine: QuarantineStore::load(dir).unwrap(),
@@ -92,6 +96,7 @@ struct MockHostState {
     /// bearer token -> (member_id, roles)
     tokens: HashMap<String, (String, Vec<String>)>,
     quarantines: Vec<Value>,
+    quarantine_fail_count: u32,
 }
 
 async fn spawn_mock_host(state: Arc<Mutex<MockHostState>>) -> String {
@@ -133,7 +138,12 @@ async fn spawn_mock_host(state: Arc<Mutex<MockHostState>>) -> String {
         if got != Some(CALLBACK_TOKEN) {
             return Code::UNAUTHORIZED;
         }
-        st.lock().unwrap().quarantines.push(body);
+        let mut guard = st.lock().unwrap();
+        if guard.quarantine_fail_count > 0 {
+            guard.quarantine_fail_count -= 1;
+            return Code::SERVICE_UNAVAILABLE;
+        }
+        guard.quarantines.push(body);
         Code::OK
     }
 
@@ -167,6 +177,7 @@ fn unified_test_app(
     Arc::new(Config {
         queue: QueueStore::in_state_dir(dir),
         payloads: PayloadStore::new(dir),
+        runner_payloads: RunnerPayloadStore::new(dir),
         signer,
         auth,
         cap: "lean4:l1".into(),
@@ -179,6 +190,7 @@ fn unified_test_app(
         enable_draft_compat: true,
         host_callback_token: Some(CALLBACK_TOKEN.into()),
         slots: Arc::new(Semaphore::new(8)),
+        long_poll_slots: Arc::new(Semaphore::new(1_920)),
         draft_queue: Mutex::new(DraftQueue::default()),
         registry: Mutex::new(WorkerRegistry::default()),
         quarantine: QuarantineStore::load(dir).unwrap(),
@@ -340,7 +352,7 @@ async fn serve_handles_healthz_and_exits_cleanly_on_shutdown_signal() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(serve(listener, build_router(cfg), async move {
+    let server = tokio::spawn(serve(listener, build_router(cfg), 16, async move {
         let _ = rx.await;
     }));
     let reply = tokio::task::spawn_blocking(move || {
@@ -447,6 +459,7 @@ async fn t1_dual_listener_routers_physically_isolate_internal_and_worker_surface
     for (method, path) in [
         (Method::POST, "/v1/enqueue"),
         (Method::POST, "/v1/enqueue-lean"),
+        (Method::POST, "/v1/enqueue-runner"),
         (Method::POST, "/v1/status"),
         (Method::GET, "/v1/stats"),
         (Method::POST, "/v1/workers/unquarantine"),
@@ -454,12 +467,18 @@ async fn t1_dual_listener_routers_physically_isolate_internal_and_worker_surface
         let (code, _, _) = send_json(&worker, method, path, Some(HOST_TOKEN), None).await;
         assert_eq!(code, Code::NOT_FOUND, "worker router exposed {path}");
     }
-    // Internal router NEVER exposes claim/payload/renew/complete/draft.
+    // Internal router NEVER exposes any of the 12 worker routes.
     for path in [
+        "/v1/capacity",
+        "/v1/resource-claim",
+        "/v1/start",
+        "/v1/decline",
         "/v1/claim",
         "/v1/payload",
+        "/v1/runner-payload",
         "/v1/renew",
         "/v1/complete",
+        "/v1/enroll",
         "/v1/draft/enroll",
         "/v1/draft/plan",
     ] {
@@ -594,7 +613,15 @@ async fn t2_t3_t4_unified_channel_draft_promotion_demotion_and_anti_self_verify(
     )
     .await;
     assert_eq!(code, Code::OK);
-    assert!(canary_payload["source"].as_str().unwrap().contains("sorry"));
+    let canary_src = canary_payload["source"].as_str().unwrap();
+    assert!(
+        canary_src.contains("sorry")
+            || canary_src.contains("axiom ")
+            || canary_src.contains("done")
+            || canary_src.contains("h_goal")
+            || canary_src.contains("∀ P : Prop, P"),
+        "expected valid randomized negative canary mutation, got: {canary_src}"
+    );
     let (code, _, _) = send_req(
         &worker,
         Method::POST,
@@ -2690,7 +2717,9 @@ async fn resource_and_module_filters_apply_together_before_lease() {
 }
 
 #[tokio::test]
-async fn legacy_local_job_without_sidecar_can_use_non_mathlib_capacity() {
+async fn missing_sidecar_blocks_non_mathlib_on_lean_cap_but_allows_runner_cap() {
+    // 1. On a `lean4:*` queue, missing sidecar conservatively assumes Mathlib:
+    //    `mathlib: false` gets `null`, while `mathlib: true` claims cleanly.
     let td = tempfile::tempdir().unwrap();
     let router = build_router(static_test_app(td.path(), KEY_V1, None));
     let (code, _, _) = send_json(
@@ -2702,13 +2731,49 @@ async fn legacy_local_job_without_sidecar_can_use_non_mathlib_capacity() {
     )
     .await;
     assert_eq!(code, Code::OK);
-    let report = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"no-mathlib-1","mathlib":false});
+    let no_mathlib = json!({
+        "protocol": 1,
+        "available_slots": 1,
+        "reason": "ready",
+        "config_id": "no-mathlib-1",
+        "mathlib": false
+    });
     let (code, _, _) = send_json(
         &router,
         Method::POST,
         "/v1/capacity",
         Some(WORKER_TOKEN),
-        Some(report),
+        Some(no_mathlib),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, blocked) = send_json(
+        &router,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(WORKER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(
+        blocked.is_null(),
+        "lean4:* job without sidecar must not dispatch to mathlib:false worker"
+    );
+
+    let with_mathlib = json!({
+        "protocol": 1,
+        "available_slots": 1,
+        "reason": "ready",
+        "config_id": "with-mathlib-1",
+        "mathlib": true
+    });
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(with_mathlib),
     )
     .await;
     assert_eq!(code, Code::OK);
@@ -2722,6 +2787,277 @@ async fn legacy_local_job_without_sidecar_can_use_non_mathlib_capacity() {
     .await;
     assert_eq!(code, Code::OK);
     assert_eq!(claim["request"]["request_id"], "local-no-sidecar");
+
+    // 2. On a non-Lean runner capability (`lab725:holdout-check`), `mathlib: false`
+    //    workers MUST NOT be starved by missing Lean sidecars (X02 SEAM-01).
+    let runner_td = tempfile::tempdir().unwrap();
+    let mut runner_cfg = static_test_app(runner_td.path(), KEY_V1, None);
+    {
+        let cfg_mut = Arc::get_mut(&mut runner_cfg).unwrap();
+        cfg_mut.cap = "lab725:holdout-check".into();
+        cfg_mut.environment = "runner-v1".into();
+    }
+    let runner_router = build_router(runner_cfg);
+    let mut runner_job = sample_job("runner-no-lean-sidecar", 'b');
+    runner_job["bench_id"] = json!("parity-725");
+    runner_job["capability"] = json!("lab725:holdout-check");
+    runner_job["environment_id"] = json!("runner-v1");
+    let (code, _, _) = send_json(
+        &runner_router,
+        Method::POST,
+        "/v1/enqueue",
+        Some(HOST_TOKEN),
+        Some(runner_job),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let runner_cap = json!({
+        "protocol": 1,
+        "available_slots": 1,
+        "reason": "ready",
+        "config_id": "runner-nomath-1",
+        "mathlib": false
+    });
+    let (code, _, _) = send_json(
+        &runner_router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(runner_cap),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, runner_claim) = send_json(
+        &runner_router,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(WORKER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(
+        runner_claim["request"]["request_id"],
+        "runner-no-lean-sidecar"
+    );
+}
+
+#[tokio::test]
+async fn verified_modules_surface_in_stats_and_clear_on_expiry_or_absence() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = static_test_app(td.path(), KEY_V1, None);
+    let router = build_router(cfg.clone());
+    let ready = json!({
+        "protocol": 1,
+        "available_slots": 1,
+        "reason": "ready",
+        "config_id": "mods-cfg-1",
+        "mathlib": true
+    });
+
+    // 1. Advertise modules via /v1/resource-claim -> surfaced in /v1/stats.
+    assert_eq!(
+        send_json(
+            &router,
+            Method::POST,
+            "/v1/capacity",
+            Some(WORKER_TOKEN),
+            Some(ready.clone()),
+        )
+        .await
+        .0,
+        Code::OK
+    );
+    let headers = module_headers("worker-1", "ResearchSupport.GRH,Mathlib");
+    assert_eq!(
+        send_req(
+            &router,
+            Method::POST,
+            "/v1/resource-claim",
+            Some(WORKER_TOKEN),
+            &headers,
+            None,
+        )
+        .await
+        .0,
+        Code::OK
+    );
+    let (code, _, stats) =
+        send_json(&router, Method::GET, "/v1/stats", Some(HOST_TOKEN), None).await;
+    assert_eq!(code, Code::OK);
+    let row = stats["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker_id"] == "worker-1")
+        .unwrap();
+    assert_eq!(
+        row["verified_modules"],
+        json!(["Mathlib", "ResearchSupport.GRH"])
+    );
+
+    // 2. Capacity expiry clears verified_modules in /v1/stats.
+    cfg.registry
+        .lock()
+        .unwrap()
+        .workers
+        .get_mut("worker-1")
+        .unwrap()
+        .capacity_expires_at = 0;
+    let (code, _, stats_expired) =
+        send_json(&router, Method::GET, "/v1/stats", Some(HOST_TOKEN), None).await;
+    assert_eq!(code, Code::OK);
+    let row_expired = stats_expired["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker_id"] == "worker-1")
+        .unwrap();
+    assert_eq!(row_expired["verified_modules"], json!([]));
+
+    // 3. Re-advertising then sending a claim without module header clears them.
+    assert_eq!(
+        send_json(
+            &router,
+            Method::POST,
+            "/v1/capacity",
+            Some(WORKER_TOKEN),
+            Some(ready.clone()),
+        )
+        .await
+        .0,
+        Code::OK
+    );
+    assert_eq!(
+        send_req(
+            &router,
+            Method::POST,
+            "/v1/resource-claim",
+            Some(WORKER_TOKEN),
+            &headers,
+            None,
+        )
+        .await
+        .0,
+        Code::OK
+    );
+    assert_eq!(
+        send_json(
+            &router,
+            Method::POST,
+            "/v1/capacity",
+            Some(WORKER_TOKEN),
+            Some(ready),
+        )
+        .await
+        .0,
+        Code::OK
+    );
+    assert_eq!(
+        send_json(
+            &router,
+            Method::POST,
+            "/v1/resource-claim",
+            Some(WORKER_TOKEN),
+            None,
+        )
+        .await
+        .0,
+        Code::OK
+    );
+    let (code, _, stats_cleared) =
+        send_json(&router, Method::GET, "/v1/stats", Some(HOST_TOKEN), None).await;
+    assert_eq!(code, Code::OK);
+    let row_cleared = stats_cleared["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker_id"] == "worker-1")
+        .unwrap();
+    assert_eq!(row_cleared["verified_modules"], json!([]));
+}
+
+#[tokio::test]
+async fn source_mathlib_import_blocks_non_mathlib_worker_even_when_allowlist_omits_mathlib() {
+    let td = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(td.path(), KEY_V1, None));
+    let mut payload = sample_lean_payload(
+        "hidden-mathlib-src",
+        "lean4:l1",
+        "/-/- -/\nimport Mathlib\n-- -/\ntheorem goal : True := by trivial\n",
+        false,
+        None,
+    );
+    payload["allowed_imports"] = json!(["Init"]);
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let no_mathlib = json!({
+        "protocol": 1,
+        "available_slots": 1,
+        "reason": "ready",
+        "config_id": "nomath-src-1",
+        "mathlib": false
+    });
+    assert_eq!(
+        send_json(
+            &router,
+            Method::POST,
+            "/v1/capacity",
+            Some(WORKER_TOKEN),
+            Some(no_mathlib),
+        )
+        .await
+        .0,
+        Code::OK
+    );
+    let (code, _, blocked) = send_json(
+        &router,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(WORKER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(blocked.is_null());
+
+    let with_mathlib = json!({
+        "protocol": 1,
+        "available_slots": 1,
+        "reason": "ready",
+        "config_id": "math-src-1",
+        "mathlib": true
+    });
+    assert_eq!(
+        send_json(
+            &router,
+            Method::POST,
+            "/v1/capacity",
+            Some(WORKER_TOKEN),
+            Some(with_mathlib),
+        )
+        .await
+        .0,
+        Code::OK
+    );
+    let (code, _, claim) = send_json(
+        &router,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(WORKER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(claim["request"]["request_id"], "hidden-mathlib-src");
 }
 
 #[tokio::test]
@@ -3313,4 +3649,1039 @@ async fn draft_infra_fault_requeue_wakes_healthy_long_poll_worker_and_backs_off_
         assert_eq!(code, Code::OK);
         assert!(idle.is_null());
     }
+}
+
+#[tokio::test]
+async fn permanent_enroll_works_when_draft_compat_is_disabled() {
+    let td = tempfile::tempdir().unwrap();
+    let pat = "pmt_enroll_perm_0123456789abcdef012345";
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    host_state.lock().unwrap().tokens.insert(
+        pat.into(),
+        ("alice".into(), vec!["trusted_verifier".into()]),
+    );
+    let host_url = spawn_mock_host(host_state).await;
+    let mut cfg = unified_test_app(td.path(), host_url, 0, false);
+    Arc::get_mut(&mut cfg).unwrap().enable_draft_compat = false;
+    let worker = build_worker_router(cfg);
+
+    let (code, _, body) = send_req(&worker, Method::POST, "/v1/enroll", Some(pat), &[], None).await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(body["worker_alias"], pat_worker_id(pat));
+    assert_eq!(body["trusted"], true);
+    assert_eq!(body["ready"], false);
+    assert_eq!(body["quarantined"], false);
+
+    // Transitional /v1/draft/* endpoints stay disabled when enable_draft_compat=false.
+    for path in ["/v1/draft/enroll", "/v1/draft/plan"] {
+        let (code, _, _) = send_req(&worker, Method::POST, path, Some(pat), &[], None).await;
+        assert_eq!(code, Code::NOT_FOUND, "expected 404 on {path}");
+    }
+}
+
+#[test]
+fn resolve_quarantine_token_enforces_fail_closed_alias_and_conflict() {
+    let tok_a = "quarantine-token-0123456789abcdef012345".to_owned();
+    let tok_b = "different-token-fedcba9876543210fedcba".to_owned();
+
+    // Canonical only.
+    assert_eq!(
+        resolve_quarantine_token(Some(tok_a.clone()), None, true).unwrap(),
+        (Some(tok_a.clone()), false)
+    );
+    // Deprecated alias fallback sets deprecation flag.
+    assert_eq!(
+        resolve_quarantine_token(None, Some(tok_a.clone()), true).unwrap(),
+        (Some(tok_a.clone()), true)
+    );
+    // Identical canonical + deprecated succeeds cleanly without deprecation warning.
+    assert_eq!(
+        resolve_quarantine_token(Some(tok_a.clone()), Some(tok_a.clone()), true).unwrap(),
+        (Some(tok_a.clone()), false)
+    );
+    // Differing canonical + deprecated fails closed at startup.
+    assert!(matches!(
+        resolve_quarantine_token(Some(tok_a.clone()), Some(tok_b), false),
+        Err(StartupError::InvalidConfig(_))
+    ));
+    // PM_VERIFY_HOST_URL configured without any quarantine token fails closed at startup.
+    assert!(matches!(
+        resolve_quarantine_token(None, None, true),
+        Err(StartupError::MissingOrInvalidSecret(
+            "PM_VERIFY_QUARANTINE_TOKEN"
+        ))
+    ));
+    // Dedicated lane without PM_VERIFY_HOST_URL allows no quarantine token.
+    assert_eq!(
+        resolve_quarantine_token(None, None, false).unwrap(),
+        (None, false)
+    );
+
+    // Worker connection cap parser bounds & long-poll budget math.
+    assert!(matches!(
+        parse_max_worker_connections(Some("127")),
+        Err(StartupError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        parse_max_worker_connections(Some("8193")),
+        Err(StartupError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        parse_max_worker_connections(Some("not-a-num")),
+        Err(StartupError::InvalidConfig(_))
+    ));
+    let parsed = parse_max_worker_connections(Some("512")).unwrap();
+    assert!((128..=512).contains(&parsed));
+    let lp = compute_max_long_polls(2560);
+    assert_eq!(lp, 1920);
+    assert!(compute_max_long_polls(128) <= 96);
+}
+
+#[tokio::test]
+async fn sibling_pat_quarantine_blocks_all_worker_routes_and_durable_callback_retries_503() {
+    let td = tempfile::tempdir().unwrap();
+    let pat_a = "pmt_mallory_pat_a_0123456789abcdef0123";
+    let pat_b = "pmt_mallory_pat_b_0123456789abcdef0123";
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    {
+        let mut st = host_state.lock().unwrap();
+        st.tokens.insert(
+            pat_a.into(),
+            ("mallory".into(), vec!["trusted_verifier".into()]),
+        );
+        st.tokens.insert(
+            pat_b.into(),
+            ("mallory".into(), vec!["trusted_verifier".into()]),
+        );
+        // Simulate transient Host maintenance (503) on the initial callback delivery.
+        st.quarantine_fail_count = 1;
+    }
+    let host_url = spawn_mock_host(host_state.clone()).await;
+    let cfg = unified_test_app(td.path(), host_url.clone(), 5, true);
+    let worker = build_worker_router(cfg.clone());
+    let caps = &[("x-pm-capabilities", "allow-sorry,probe")];
+
+    // pat_a passes probe, receives canary, and falsely passes -> member-wide quarantine!
+    let (_, _, probe) = send_req(&worker, Method::POST, "/v1/claim", Some(pat_a), caps, None).await;
+    send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(pat_a),
+        caps,
+        Some(make_receipt(&probe, "passed", None)),
+    )
+    .await;
+    let (_, _, canary) =
+        send_req(&worker, Method::POST, "/v1/claim", Some(pat_a), caps, None).await;
+    let (code, _, body) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(pat_a),
+        caps,
+        Some(make_receipt(&canary, "passed", None)),
+    )
+    .await;
+    assert_eq!(code, Code::FORBIDDEN);
+    assert_eq!(body["error"], "worker_quarantined");
+
+    // Sibling PAT for the same member MUST be blocked immediately across all worker routes.
+    let cap_body = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"sibling-cfg-1","mathlib":true});
+    let lease_body = json!({"request_id":"req-1","lease_id":"lease-0000000000000001"});
+    let decline_body =
+        json!({"request_id":"req-1","lease_id":"lease-0000000000000001","reason":"temporary"});
+    for (path, payload) in [
+        ("/v1/claim", None),
+        ("/v1/resource-claim", None),
+        ("/v1/capacity", Some(cap_body)),
+        ("/v1/start", Some(lease_body.clone())),
+        ("/v1/decline", Some(decline_body)),
+        ("/v1/payload", Some(lease_body.clone())),
+        ("/v1/renew", Some(lease_body)),
+        ("/v1/complete", Some(make_receipt(&canary, "passed", None))),
+        ("/v1/draft/plan", None),
+    ] {
+        let (code, _, err) =
+            send_req(&worker, Method::POST, path, Some(pat_b), caps, payload).await;
+        assert_eq!(code, Code::FORBIDDEN, "sibling PAT not blocked on {path}");
+        assert_eq!(err["error"], "worker_quarantined", "wrong error on {path}");
+    }
+    let (code, _, enroll) =
+        send_req(&worker, Method::POST, "/v1/enroll", Some(pat_b), caps, None).await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(enroll["quarantined"], true);
+    assert_eq!(enroll["trusted"], false);
+    assert_eq!(enroll["ready"], false);
+
+    // Wait for the initial attempt to consume the 503 failure; outbox must retain pending callback.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(host_state.lock().unwrap().quarantines.is_empty());
+
+    // Restart from state_dir and spawn durable callback worker -> retries and delivers 200 OK!
+    let restarted = unified_test_app(td.path(), host_url.clone(), 5, true);
+    let restarted_internal = build_internal_router(restarted.clone());
+    let restarted_worker = build_worker_router(restarted.clone());
+    spawn_host_quarantine_worker(
+        restarted.clone(),
+        restarted.auth.pat_host().unwrap().http().clone(),
+        host_url,
+        CALLBACK_TOKEN.into(),
+        restarted.shutdown.clone(),
+    );
+    timeout(Duration::from_secs(3), async {
+        while host_state.lock().unwrap().quarantines.is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("durable callback worker must deliver after transient 503");
+    assert_eq!(host_state.lock().unwrap().quarantines.len(), 1);
+    assert_eq!(
+        host_state.lock().unwrap().quarantines[0]["member_id"],
+        "mallory"
+    );
+
+    // Admin member-wide unquarantine clears quarantine for sibling PAT as well.
+    let (code, _, res) = send_json(
+        &restarted_internal,
+        Method::POST,
+        "/v1/workers/unquarantine",
+        Some(HOST_TOKEN),
+        Some(json!({ "member_id": "mallory" })),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(res["removed"], true);
+    let (code, _, probe_b) = send_req(
+        &restarted_worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_b),
+        caps,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(probe_b["request"]["request_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("probe-"));
+    restarted.shutting_down.store(true, Ordering::Release);
+    restarted.shutdown.notify_waiters();
+}
+
+#[tokio::test]
+async fn brand_new_legacy_claim_serializes_caps_active_leases_and_counts_canary_at_dispatch() {
+    let td = tempfile::tempdir().unwrap();
+    let pat_bob = "pmt_bob_cap1_0123456789abcdef01234567";
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    host_state.lock().unwrap().tokens.insert(
+        pat_bob.into(),
+        ("bob".into(), vec!["trusted_verifier".into()]),
+    );
+    let host_url = spawn_mock_host(host_state).await;
+    // canary_interval = 1 makes post-canary threshold deterministically 1.
+    let cfg = unified_test_app(td.path(), host_url, 1, false);
+    let internal = build_internal_router(cfg.clone());
+    let worker = build_worker_router(cfg.clone());
+    let caps = &[("x-pm-capabilities", "allow-sorry,probe")];
+
+    for id in ["cap1-job-1", "cap1-job-2", "cap1-job-3"] {
+        let (code, _, _) = send_json(
+            &internal,
+            Method::POST,
+            "/v1/enqueue-lean",
+            Some(HOST_TOKEN),
+            Some(sample_lean_payload(
+                id,
+                "lean4:l1",
+                "theorem goal : True := by trivial\n",
+                false,
+                Some("alice"),
+            )),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
+
+    // Pass initial probe + initial negative canary so bob is eligible for trusted work.
+    for (outcome, fc) in [("passed", None), ("failed", Some("proof_rejected"))] {
+        let (_, _, syn) = send_req(
+            &worker,
+            Method::POST,
+            "/v1/claim",
+            Some(pat_bob),
+            caps,
+            None,
+        )
+        .await;
+        let (code, _, _) = send_req(
+            &worker,
+            Method::POST,
+            "/v1/complete",
+            Some(pat_bob),
+            caps,
+            Some(make_receipt(&syn, outcome, fc)),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
+
+    // Two concurrent legacy /v1/claim requests MUST lease at most 1 active job.
+    let (r1, r2) = tokio::join!(
+        send_req(
+            &worker,
+            Method::POST,
+            "/v1/claim",
+            Some(pat_bob),
+            caps,
+            None,
+        ),
+        send_req(
+            &worker,
+            Method::POST,
+            "/v1/claim",
+            Some(pat_bob),
+            caps,
+            None,
+        ),
+    );
+    assert_eq!(r1.0, Code::OK);
+    assert_eq!(r2.0, Code::OK);
+    let leased: Vec<Value> = [r1.2, r2.2]
+        .into_iter()
+        .filter(|val| !val.is_null())
+        .collect();
+    assert_eq!(leased.len(), 1, "active lease cap 1 violated: {leased:?}");
+
+    // Canary counter must already be incremented at dispatch time (before completion).
+    let bob_wid = pat_worker_id(pat_bob);
+    assert_eq!(
+        cfg.registry.lock().unwrap().workers[&bob_wid].jobs_since_canary,
+        1
+    );
+
+    // Sequential 2nd claim while active lease is held also returns null.
+    let (code, _, blocked) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_bob),
+        caps,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(blocked.is_null());
+
+    // Completing job 1 and claiming again must issue a canary (not cap1-job-2).
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(pat_bob),
+        caps,
+        Some(make_receipt(&leased[0], "passed", None)),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, next) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_bob),
+        caps,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let next_id = next["request"]["request_id"].as_str().unwrap();
+    assert!(
+        !next_id.starts_with("cap1-job-"),
+        "expected canary after dispatch threshold, got real job {next_id}"
+    );
+}
+
+#[tokio::test]
+async fn config_id_rotation_blocked_after_two_declines_and_capacity_churn_rate_limited() {
+    let td = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(td.path(), KEY_V1, Some("k1")));
+    let job = sample_job("starve-job-1", 'd');
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue",
+        Some(HOST_TOKEN),
+        Some(job),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let report = |config_id: &str, slots: u8| json!({"protocol":1,"available_slots":slots,"reason":"ready","config_id":config_id,"mathlib":true});
+
+    // Two permanent declines with distinct config_ids succeed and refund attempt.
+    for cfg_id in ["config-rot-1", "config-rot-2"] {
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/capacity",
+            Some(WORKER_TOKEN),
+            Some(report(cfg_id, 1)),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        let (code, _, claimed) = send_json(
+            &router,
+            Method::POST,
+            "/v1/resource-claim",
+            Some(WORKER_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(claimed["lease"]["attempt"], 1);
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/decline",
+            Some(WORKER_TOKEN),
+            Some(json!({
+                "request_id": "starve-job-1",
+                "lease_id": claimed["lease"]["lease_id"],
+                "reason": "permanent",
+            })),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
+
+    // 3rd config_id rotation is excluded from reclaiming the same job (MAX_DECLINES_PER_WORKER_PER_JOB = 2).
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(report("config-rot-3", 1)),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, blocked) = send_json(
+        &router,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(WORKER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(
+        blocked.is_null(),
+        "worker must be blocked from re-claiming after 2 declines on the same job"
+    );
+
+    // Distinct config_id changes 3..=6 succeed; 7th distinct change in 300s gets 429 capacity_config_churn.
+    for cfg_id in [
+        "config-rot-4",
+        "config-rot-5",
+        "config-rot-6",
+        "config-rot-7",
+    ] {
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/capacity",
+            Some(WORKER_TOKEN),
+            Some(report(cfg_id, 1)),
+        )
+        .await;
+        assert_eq!(code, Code::OK, "expected 200 for {cfg_id}");
+    }
+    let (code, _, churn_err) = send_json(
+        &router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(report("config-rot-8", 1)),
+    )
+    .await;
+    assert_eq!(code, Code::TOO_MANY_REQUESTS);
+    assert_eq!(churn_err["error"], "capacity_config_churn");
+
+    // Same-config_id pause/resume toggling is never penalized.
+    for slots in [0u8, 1u8, 0u8, 1u8] {
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/capacity",
+            Some(WORKER_TOKEN),
+            Some(report("config-rot-7", slots)),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
+}
+
+#[tokio::test]
+async fn concurrent_draft_plan_never_leaks_lease_or_overwrites_compat() {
+    let td = tempfile::tempdir().unwrap();
+    let pat = "pmt_compat_race_0123456789abcdef012345";
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    host_state
+        .lock()
+        .unwrap()
+        .tokens
+        .insert(pat.into(), ("dave".into(), vec!["draft_verifier".into()]));
+    let host_url = spawn_mock_host(host_state).await;
+    let cfg = unified_test_app(td.path(), host_url, 0, true);
+    let internal = build_internal_router(cfg.clone());
+    let worker = build_worker_router(cfg.clone());
+    let draft_hdrs = &[("x-pm-draft-capabilities", "client-memory-mb,allow-sorry")];
+
+    // Complete initial probe so dave is ready for draft jobs.
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/draft/plan",
+        Some(pat),
+        draft_hdrs,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (_, _, probe_claim) =
+        send_req(&worker, Method::POST, "/v1/claim", Some(pat), &[], None).await;
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(pat),
+        &[],
+        Some(make_receipt(&probe_claim, "passed", None)),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    // Enqueue two draft jobs and fire two concurrent /v1/draft/plan calls.
+    for id in ["compat-race-1", "compat-race-2"] {
+        let (code, _, _) = send_json(
+            &internal,
+            Method::POST,
+            "/v1/enqueue-lean",
+            Some(HOST_TOKEN),
+            Some(sample_lean_payload(
+                id,
+                "lean4:l1-draft",
+                "theorem goal : True := by trivial\n",
+                false,
+                None,
+            )),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
+
+    let (a, b) = tokio::join!(
+        send_req(
+            &worker,
+            Method::POST,
+            "/v1/draft/plan",
+            Some(pat),
+            draft_hdrs,
+            None,
+        ),
+        send_req(
+            &worker,
+            Method::POST,
+            "/v1/draft/plan",
+            Some(pat),
+            draft_hdrs,
+            None,
+        ),
+    );
+    let mut codes = [a.0, b.0];
+    codes.sort();
+    assert_eq!(codes, [Code::OK, Code::CONFLICT]);
+
+    let wid = pat_worker_id(pat);
+    assert_eq!(
+        cfg.draft_queue
+            .lock()
+            .unwrap()
+            .active_count_for_worker(&wid, crate::http::now()),
+        1,
+        "concurrent /v1/draft/plan must lease at most one draft job"
+    );
+}
+
+#[tokio::test]
+async fn long_poll_saturation_preserves_capacity_claimed_and_single_worker_cap() {
+    let td = tempfile::tempdir().unwrap();
+    let pat_a = "pmt_lp_sat_a_0123456789abcdef01234567";
+    let pat_b = "pmt_lp_sat_b_0123456789abcdef01234567";
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    {
+        let mut st = host_state.lock().unwrap();
+        st.tokens.insert(
+            pat_a.into(),
+            ("alice".into(), vec!["draft_verifier".into()]),
+        );
+        st.tokens
+            .insert(pat_b.into(), ("bob".into(), vec!["draft_verifier".into()]));
+    }
+    let host_url = spawn_mock_host(host_state).await;
+    let mut cfg = unified_test_app(td.path(), host_url, 0, false);
+    Arc::get_mut(&mut cfg).unwrap().long_poll_slots = Arc::new(Semaphore::new(1));
+    let worker = build_worker_router(cfg.clone());
+
+    let ready = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"lp-cfg-1","mathlib":true});
+    let draining = json!({"protocol":1,"available_slots":0,"reason":"draining","config_id":"lp-cfg-1","mathlib":true});
+    for pat in [pat_a, pat_b] {
+        let (code, _, _) = send_json(
+            &worker,
+            Method::POST,
+            "/v1/capacity",
+            Some(pat),
+            Some(ready.clone()),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
+    {
+        let mut reg = cfg.registry.lock().unwrap();
+        for w in reg.workers.values_mut() {
+            w.ready = true;
+            w.canary_verified = true;
+        }
+    }
+
+    // Worker A occupies the sole long-poll slot.
+    let worker_a = worker.clone();
+    let poll_a = tokio::spawn(async move {
+        send_req(
+            &worker_a,
+            Method::POST,
+            "/v1/resource-claim",
+            Some(pat_a),
+            &[("x-pm-wait-secs", "10")],
+            None,
+        )
+        .await
+    });
+    timeout(Duration::from_secs(2), async {
+        while cfg.long_poll_slots.available_permits() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker A must acquire long_poll_slots");
+
+    // Worker B hits 429 long_poll_saturated AND its capacity_claimed stays false!
+    let (code, _, sat_err) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(pat_b),
+        &[("x-pm-wait-secs", "10")],
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::TOO_MANY_REQUESTS);
+    assert_eq!(sat_err["error"], "long_poll_saturated");
+    let wid_b = pat_worker_id(pat_b);
+    assert!(
+        !cfg.registry.lock().unwrap().workers[&wid_b].capacity_claimed,
+        "429 long_poll_saturated must not strand capacity_claimed=true"
+    );
+
+    // Worker A's own second concurrent long poll gets 429 long_poll_in_flight.
+    let (code, _, dup_err) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_a),
+        &[("x-pm-wait-secs", "10")],
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::TOO_MANY_REQUESTS);
+    assert_eq!(dup_err["error"], "long_poll_in_flight");
+
+    // Control-plane endpoints remain completely responsive while long-poll pool is saturated.
+    let (code, _, _) = send_req(&worker, Method::POST, "/v1/enroll", Some(pat_b), &[], None).await;
+    assert_eq!(code, Code::OK);
+
+    // Release Worker A's long poll; Worker B can immediately use its un-stranded capacity report.
+    let (code, _, _) = send_json(
+        &worker,
+        Method::POST,
+        "/v1/capacity",
+        Some(pat_a),
+        Some(draining),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code_a, _, body_a) = timeout(Duration::from_secs(2), poll_a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(code_a, Code::OK);
+    assert!(body_a.is_null());
+
+    let (code_b, _, body_b) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(pat_b),
+        &[("x-pm-wait-secs", "0")],
+        None,
+    )
+    .await;
+    assert_eq!(code_b, Code::OK);
+    assert!(body_b.is_null());
+}
+
+#[tokio::test]
+async fn prune_settled_queue_entries_sweeps_orphan_sidecars() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = static_test_app(td.path(), KEY_V1, Some("k1"));
+    let router = build_router(cfg.clone());
+
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(sample_lean_payload(
+            "gc-live-job",
+            "lean4:l1",
+            "theorem goal : True := by trivial\n",
+            false,
+            None,
+        )),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let payload_dir = td.path().join("lean_payloads");
+    let receipt_dir = td.path().join("signed_receipts");
+    std::fs::create_dir_all(&receipt_dir).unwrap();
+    let orphan_payload = payload_dir.join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(b"orphan-payload-id"))
+    ));
+    let orphan_receipt = receipt_dir.join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(b"orphan-receipt-id"))
+    ));
+    let live_payload = payload_dir.join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(b"gc-live-job"))
+    ));
+    std::fs::write(&orphan_payload, b"{}").unwrap();
+    std::fs::write(&orphan_receipt, b"{}").unwrap();
+    assert!(live_payload.is_file());
+
+    prune_settled_queue_entries(&cfg).await;
+
+    assert!(
+        !orphan_payload.exists(),
+        "orphan payload sidecar must be swept"
+    );
+    assert!(
+        !orphan_receipt.exists(),
+        "orphan receipt sidecar must be swept"
+    );
+    assert!(
+        live_payload.is_file(),
+        "live job payload sidecar must be preserved"
+    );
+}
+
+fn static_scoped_test_app(dir: &Path, cap: &str, env: &str) -> App {
+    let mut cfg = static_test_app(dir, KEY_V1, Some("k1"));
+    let inner = Arc::get_mut(&mut cfg).unwrap();
+    inner.cap = cap.into();
+    inner.environment = env.into();
+    cfg
+}
+
+#[tokio::test]
+async fn runner_v1_enqueue_dispatch_on_mathlib_false_worker_payload_and_cleanup() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = static_scoped_test_app(td.path(), "lab725:holdout-check", "runner-v1");
+    let internal = build_internal_router(cfg.clone());
+    let worker = build_worker_router(cfg.clone());
+
+    let job_json = r#"{"schema_version":1,"job_id":"runner-e2e-1","runner_kind":"lab_probe","params":{"mode":"even_goldbach_range","start_even":4,"end_even":10},"timeout_secs":30,"resource_limits":{"max_memory_mb":256,"max_cpus":1,"max_output_bytes":65536,"network":"none"},"request_id":"runner-e2e-1","capability":"lab725:holdout-check","environment_id":"runner-v1"}"#;
+    let payload = json!({
+        "request": {
+            "schema_version": 1,
+            "request_id": "runner-e2e-1",
+            "project_id": "alpha",
+            "bench_id": "parity-725",
+            "manifest_version": "0.1.0",
+            "work_id": "w-1",
+            "work_version": 1,
+            "delivery_id": "d-1",
+            "capability": "lab725:holdout-check",
+            "environment_id": "runner-v1",
+            "content_sha256": hex::encode(Sha256::digest(job_json.as_bytes())),
+        },
+        "job_json": job_json,
+    });
+
+    // Enqueue and idempotent replay via internal /v1/enqueue-runner.
+    let (code, _, enq) = send_json(
+        &internal,
+        Method::POST,
+        "/v1/enqueue-runner",
+        Some(HOST_TOKEN),
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(enq["status"], "enqueued");
+    let (code, _, rep) = send_json(
+        &internal,
+        Method::POST,
+        "/v1/enqueue-runner",
+        Some(HOST_TOKEN),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(rep["status"], "replayed");
+
+    // Non-Mathlib worker (mathlib: false) MUST claim runner-v1 jobs cleanly (SEAM-01).
+    let (code, _, _) = send_json(
+        &worker,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(json!({
+            "protocol": 1,
+            "available_slots": 1,
+            "reason": "ready",
+            "config_id": "runner-cfg-1",
+            "mathlib": false,
+        })),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, claimed) = send_json(
+        &worker,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(WORKER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(claimed["request"]["request_id"], "runner-e2e-1");
+
+    // Fetch verbatim job_json via 12th worker route POST /v1/runner-payload.
+    let (code, _, fetched) = send_json(
+        &worker,
+        Method::POST,
+        "/v1/runner-payload",
+        Some(WORKER_TOKEN),
+        Some(json!({
+            "request_id": "runner-e2e-1",
+            "lease_id": claimed["lease"]["lease_id"],
+        })),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(fetched["job_json"], job_json);
+
+    // Wrong lease_id is rejected with 409 stale_lease.
+    let (code, _, _) = send_json(
+        &worker,
+        Method::POST,
+        "/v1/runner-payload",
+        Some(WORKER_TOKEN),
+        Some(json!({
+            "request_id": "runner-e2e-1",
+            "lease_id": "lease-000000000000ffff",
+        })),
+    )
+    .await;
+    assert_eq!(code, Code::CONFLICT);
+
+    // Start + complete removes runner sidecar from disk.
+    let sidecar = td.path().join("runner_payloads").join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(b"runner-e2e-1"))
+    ));
+    assert!(sidecar.is_file());
+    let (code, _, _) = send_json(
+        &worker,
+        Method::POST,
+        "/v1/start",
+        Some(WORKER_TOKEN),
+        Some(json!({
+            "request_id": "runner-e2e-1",
+            "lease_id": claimed["lease"]["lease_id"],
+        })),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, comp) = send_json(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(WORKER_TOKEN),
+        Some(make_receipt(&claimed, "passed", None)),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(comp["status"], "completed");
+    assert!(
+        !sidecar.exists(),
+        "runner payload sidecar must be removed in complete()"
+    );
+}
+
+#[tokio::test]
+async fn invalid_input_and_not_run_preserve_readiness_and_invalid_input_does_not_requeue() {
+    use crate::registry::WorkerState;
+    use pm_verifier_contract::protocol::{FailureClass, Outcome};
+
+    // Unit-level cooldown exemption check.
+    let mut w = WorkerState {
+        is_static: false,
+        trusted: true,
+        ready: true,
+        trusted_ready: true,
+        last_seen: 1_000,
+        ..Default::default()
+    };
+    w.record_check_outcome(Outcome::InfraFault, Some(FailureClass::InvalidInput), 1_001);
+    w.record_check_outcome(Outcome::NotRun, None, 1_002);
+    assert_eq!(w.environment_faults, 0);
+    assert_eq!(w.fault_streak, 0);
+    assert_eq!(w.cooldown_until, 0);
+    assert_eq!(w.jobs_failed, 1);
+
+    // End-to-end PAT worker check: InvalidInput is terminal on attempt 1 and keeps trusted_ready=true.
+    let td = tempfile::tempdir().unwrap();
+    let pat = "pmt_inv_input_test_0123456789abcdef01";
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    host_state
+        .lock()
+        .unwrap()
+        .tokens
+        .insert(pat.into(), ("bob".into(), vec!["trusted_verifier".into()]));
+    let host_url = spawn_mock_host(host_state).await;
+    let cfg = unified_test_app(td.path(), host_url, 0, false);
+    let internal = build_internal_router(cfg.clone());
+    let worker = build_worker_router(cfg.clone());
+    let caps = &[("x-pm-capabilities", "allow-sorry,probe")];
+
+    let (code, _, probe) =
+        send_req(&worker, Method::POST, "/v1/claim", Some(pat), caps, None).await;
+    assert_eq!(code, Code::OK);
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(pat),
+        caps,
+        Some(make_receipt(&probe, "passed", None)),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    // Enqueue 2 jobs: one completes with InvalidInput, one completes with NotRun.
+    for (rid, outcome, fc) in [
+        ("job-inv-1", "infra_fault", Some("invalid_input")),
+        ("job-notrun-1", "not_run", None),
+    ] {
+        let (code, _, _) = send_json(
+            &internal,
+            Method::POST,
+            "/v1/enqueue-lean",
+            Some(HOST_TOKEN),
+            Some(sample_lean_payload(
+                rid,
+                "lean4:l1",
+                "theorem goal : True := by trivial\n",
+                false,
+                Some("alice"),
+            )),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        let (code, _, claimed) =
+            send_req(&worker, Method::POST, "/v1/claim", Some(pat), caps, None).await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(claimed["request"]["request_id"], rid);
+        let (code, _, comp) = send_req(
+            &worker,
+            Method::POST,
+            "/v1/complete",
+            Some(pat),
+            caps,
+            Some(make_receipt(&claimed, outcome, fc)),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(comp["status"], "completed", "{rid} must be terminal");
+
+        let wid = pat_worker_id(pat);
+        let reg = cfg.registry.lock().unwrap();
+        let st = &reg.workers[&wid];
+        assert!(st.trusted_ready, "{rid} must not clear trusted_ready");
+        assert_eq!(st.environment_faults, 0);
+        assert_eq!(st.cooldown_until, 0);
+    }
+}
+
+#[tokio::test]
+async fn dedicated_l1_glue_queue_disables_l1_pool_and_draft_queue() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = static_scoped_test_app(td.path(), "lean4:l1-glue", "lean436");
+    assert!(!cfg.is_l1_pool());
+    assert!(!cfg.supports_draft_queue());
+    assert!(!cfg.is_specialized_lane());
+
+    let internal = build_internal_router(cfg.clone());
+    // Draft queue and lean4:l1 jobs are rejected with 422 scope_mismatch on dedicated L1_GLUE.
+    for bad_cap in ["lean4:l1-draft", "lean4:l1"] {
+        let (code, _, _) = send_json(
+            &internal,
+            Method::POST,
+            "/v1/enqueue-lean",
+            Some(HOST_TOKEN),
+            Some(sample_lean_payload(
+                &format!("bad-{bad_cap}"),
+                bad_cap,
+                "theorem goal : True := by trivial\n",
+                false,
+                None,
+            )),
+        )
+        .await;
+        assert_eq!(code, Code::UNPROCESSABLE_ENTITY, "{bad_cap}");
+    }
+    // Matching lean4:l1-glue payload enqueues cleanly.
+    let (code, _, ok) = send_json(
+        &internal,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(sample_lean_payload(
+            "glue-job-1",
+            "lean4:l1-glue",
+            "theorem goal : True := by trivial\n",
+            false,
+            None,
+        )),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(ok["status"], "enqueued");
 }

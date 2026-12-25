@@ -85,6 +85,18 @@ impl PatHostAuth {
         }
     }
 
+    /// Evict every cached PAT belonging to `member_id` (case-insensitive) so a
+    /// member-wide quarantine takes effect at 0ms across sibling PATs.
+    pub fn invalidate_member(&self, member_id: &str) {
+        let target = member_id.trim();
+        if target.is_empty() {
+            return;
+        }
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.retain(|_, v| !v.member_id.eq_ignore_ascii_case(target));
+        }
+    }
+
     fn lookup_cached(&self, hash: &[u8; 32], max_age: Duration) -> Option<CachedPat> {
         let cache = self.cache.lock().ok()?;
         let entry = cache.get(hash)?;
@@ -333,5 +345,41 @@ mod tests {
             })),
             Err(Code::UNAUTHORIZED)
         );
+    }
+
+    #[test]
+    fn invalidate_member_evicts_all_sibling_pats_case_insensitively() {
+        let host = PatHostAuth::new("http://127.0.0.1:8788".into()).unwrap();
+        let h1 = [1u8; 32];
+        let h2 = [2u8; 32];
+        let h3 = [3u8; 32];
+        host.store_cached(
+            h1,
+            CachedPat {
+                member_id: "Mallory".into(),
+                trusted: true,
+                fetched_at: Instant::now(),
+            },
+        );
+        host.store_cached(
+            h2,
+            CachedPat {
+                member_id: "mallory".into(),
+                trusted: true,
+                fetched_at: Instant::now(),
+            },
+        );
+        host.store_cached(
+            h3,
+            CachedPat {
+                member_id: "alice".into(),
+                trusted: true,
+                fetched_at: Instant::now(),
+            },
+        );
+        host.invalidate_member("MALLORY");
+        assert!(host.lookup_cached(&h1, PAT_CACHE_TTL).is_none());
+        assert!(host.lookup_cached(&h2, PAT_CACHE_TTL).is_none());
+        assert!(host.lookup_cached(&h3, PAT_CACHE_TTL).is_some());
     }
 }
