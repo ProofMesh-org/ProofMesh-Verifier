@@ -5,10 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+closure-e2e = []
+
 [dependencies]
 pm-domain.workspace = true
 pm-verifier-contract = { path = "../../.." }
 sha2.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

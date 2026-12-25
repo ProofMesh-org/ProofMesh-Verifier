@@ -76,6 +76,7 @@ pub fn needs_mathlib(source: &str, imports: &[String], metadata_known: bool) -> 
                         .any(|name| name == "Mathlib" || name.starts_with("Mathlib."))
                 })
         })
+        || pm_verifier_contract::protocol::closure_needs_mathlib(source)
 }
 
 pub const DEFAULT_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";

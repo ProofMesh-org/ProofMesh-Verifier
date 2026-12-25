@@ -776,6 +776,7 @@ dependencies = [
  "libc",
  "pm-domain",
  "pm-verifier-contract",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",

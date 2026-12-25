@@ -9,6 +9,7 @@ pub enum LeanLane {
     BuildL1,
     BuildL2,
     Certificate,
+    Closure,
 }
 
 impl LeanLane {
@@ -19,6 +20,7 @@ impl LeanLane {
             "lean4:axioms" => Some(Self::Axioms),
             "lean4:l2" => Some(Self::L2),
             "lean4:certificate" => Some(Self::Certificate),
+            "lean4:closure-v1" => Some(Self::Closure),
             "lean4:module-build" => match environment.rsplit_once(':') {
                 Some((base, "build-l1")) if !base.is_empty() => Some(Self::BuildL1),
                 Some((base, "build-l2")) if !base.is_empty() => Some(Self::BuildL2),
@@ -37,6 +39,7 @@ impl LeanLane {
             Self::BuildL1 => "BUILD_L1",
             Self::BuildL2 => "BUILD_L2",
             Self::Certificate => "CERTIFICATE",
+            Self::Closure => "CLOSURE_V1",
         }
     }
 
@@ -57,6 +60,9 @@ impl LeanLane {
     pub fn valid_target(self, target: Option<&str>, signatures: &[String]) -> bool {
         if self.is_l1_family() {
             return !signatures.is_empty() && target.is_none_or(valid_module_name);
+        }
+        if self == Self::Closure {
+            return target.is_none() && signatures.len() == 1;
         }
         let Some(name) = target.filter(|name| valid_module_name(name)) else {
             return false;
@@ -153,5 +159,25 @@ mod tests {
         );
         assert!(L1Draft.valid_target(None, &["theorem goal : True".into()]));
         assert!(!L1Draft.valid_target(None, &[]));
+    }
+
+    #[test]
+    fn closure_is_an_explicit_non_draft_lane() {
+        assert_eq!(
+            super::LeanLane::from_scope("lean4:closure-v1", "lean436"),
+            Some(Closure)
+        );
+        assert!(!Closure.is_l1_family());
+        assert!(!Closure.is_draft());
+        assert!(Closure.valid_target(None, &["theorem exported : True".into()]));
+        assert!(!Closure.valid_target(
+            Some("PmClosure.Consumer"),
+            &["theorem exported : True".into()]
+        ));
+        assert!(!Closure.valid_target(None, &[]));
+        assert_eq!(
+            super::LeanLane::from_scope("lean4:closure-v1-extra", "lean436"),
+            None
+        );
     }
 }

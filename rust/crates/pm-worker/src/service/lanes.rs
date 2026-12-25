@@ -91,6 +91,11 @@ impl Specialized {
                 "specialized lane requires a local Lake executable",
             ));
         }
+        if lane == LeanLane::Closure && super::plan::closure_cache_path().is_none() {
+            return Err(ServiceError::Config(
+                "closure lane requires a private PM_CLOSURE_CACHE directory",
+            ));
+        }
         let mut config = Self {
             lane,
             toolkit: None,
@@ -116,6 +121,7 @@ impl Specialized {
                     ));
                 }
             }
+            LeanLane::Closure => {}
             LeanLane::BuildL1 | LeanLane::BuildL2 => {
                 let list = get("PM_VERIFY_BUILD_MODULES")?
                     .ok_or(ServiceError::Config("missing PM_VERIFY_BUILD_MODULES"))?;
@@ -211,6 +217,7 @@ impl Specialized {
                     Err(class) => failure(class),
                 }
             }
+            LeanLane::Closure => UNAVAILABLE,
             LeanLane::L1 | LeanLane::L1Draft => UNAVAILABLE,
         }
     }

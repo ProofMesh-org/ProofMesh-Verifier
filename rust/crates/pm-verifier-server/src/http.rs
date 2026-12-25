@@ -170,6 +170,14 @@ fn check_specialized_scope_headers(
     headers: &HeaderMap,
     identity: &WorkerIdentity,
 ) -> Result<(), ApiError> {
+    // A closure can contain several contributors. A single submitter ID
+    // cannot enforce contributor exclusion for a dynamically joined worker.
+    if cfg.cap == "lean4:closure-v1" && !identity.is_static {
+        return Err(ApiError::new(
+            Code::FORBIDDEN,
+            "closure_requires_static_worker",
+        ));
+    }
     let specialized = cfg.is_specialized_lane();
     let scoped = [
         "x-pm-capability",

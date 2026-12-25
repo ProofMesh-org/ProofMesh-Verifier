@@ -288,6 +288,7 @@ pub(super) fn validate_lean_plan(plan: &LeanPlan, request: &Request, cfg: &Servi
         } else {
             !plan.allow_sorry && cfg.specialized.as_ref().is_some_and(|s| s.lane == lane)
         })
+        && (lane != LeanLane::Closure || cfg.capability.as_deref() == Some("lean4:closure-v1"))
         && cfg
             .capability
             .as_deref()
@@ -455,6 +456,42 @@ fn execute_lean(plan: &LeanPlan, cfg: &ServiceConfig, cancel: &AtomicBool) -> Di
         allowed_imports: &plan.allowed_imports,
         target_module: plan.target_module.as_deref(),
     };
+    if LeanLane::from_scope(&plan.request.capability, &plan.request.environment_id)
+        == Some(LeanLane::Closure)
+    {
+        let Some(cache_path) = closure_cache_path() else {
+            return DispatchOutcome::env_fault(None);
+        };
+        if verifier
+            .baseline
+            .validate_deployed(verifier.directory)
+            .is_err()
+        {
+            return DispatchOutcome::env_fault(None);
+        }
+        return match pm_executor::closure::verify(&verifier, &module, &cache_path, cancel) {
+            Ok(result)
+                if result.verdict.ok
+                    && result.verdict.guard_ok
+                    && result.verdict.compiler_checked =>
+            {
+                DispatchOutcome::new(
+                    Outcome::Passed,
+                    None,
+                    Some(format!("sha256:{}", result.artifacts_sha256)),
+                )
+            }
+            Ok(result) => DispatchOutcome::new(
+                Outcome::InfraFault,
+                Some(failure_class_for_non_diag(
+                    result.verdict.execution_class,
+                    &result.verdict.diagnostic,
+                )),
+                detail_from_diagnostic(&result.verdict.diagnostic),
+            ),
+            Err(_) => DispatchOutcome::env_fault(None),
+        };
+    }
     if let Some(specialized) = &cfg.specialized {
         let (outcome, failure, detail) =
             specialized.execute(verifier, &module, &plan.request, cancel);
@@ -505,6 +542,33 @@ fn execute_lean(plan: &LeanPlan, cfg: &ServiceConfig, cancel: &AtomicBool) -> Di
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn closure_cache_path() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let raw = env::var_os("PM_CLOSURE_CACHE")?;
+    let path = PathBuf::from(raw);
+    if !is_safe_abs_path(&path) {
+        return None;
+    }
+    let canonical = path.canonicalize().ok()?;
+    if canonical != path {
+        return None;
+    }
+    let metadata = path.metadata().ok()?;
+    if !metadata.is_dir()
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        return None;
+    }
+    Some(path)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn closure_cache_path() -> Option<PathBuf> {
+    None
 }
 
 fn verify_input_file_digest(path: &Path, expected_sha256: &str) -> bool {

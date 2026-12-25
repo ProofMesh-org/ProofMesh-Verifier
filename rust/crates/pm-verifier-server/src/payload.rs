@@ -53,6 +53,9 @@ impl LeanPayload {
         self.allowed_imports
             .as_ref()
             .is_none_or(pm_verifier_contract::protocol::needs_mathlib)
+            || (LeanLane::from_scope(&self.request.capability, &self.request.environment_id)
+                == Some(LeanLane::Closure)
+                && pm_verifier_contract::protocol::closure_needs_mathlib(&self.source))
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -98,6 +101,9 @@ impl LeanPayload {
                 || (lane.is_build() && !imports.is_empty())
         }) {
             return Err("invalid allowed_imports");
+        }
+        if lane == LeanLane::Closure && self.allowed_imports.is_none() {
+            return Err("closure requires explicit allowed_imports");
         }
         if (!self.required_modules.is_empty() && self.request.capability != "lean4:l1")
             || !pm_verifier_contract::lean::valid_required_modules(&self.required_modules)
@@ -369,5 +375,30 @@ mod tests {
             "lean": "/bin/sh"
         });
         assert!(serde_json::from_value::<LeanPayload>(with_lean_path).is_err());
+    }
+
+    #[test]
+    fn closure_payload_requires_its_dedicated_shape_and_disallows_drafts() {
+        let source = r#"{"policy":"closure-v1"}"#;
+        let mut payload = sample_payload("closure-job", source);
+        payload.request.capability = "lean4:closure-v1".into();
+        payload.signatures = vec!["theorem exported : True".into()];
+        payload.allowed_imports = Some(BTreeSet::new());
+        payload.validate().unwrap();
+        payload.source = r#"{"policy":"closure-v1","modules":[{"source":"import Mathlib.Data.Nat.Basic\ntheorem x : True := by trivial"}],"consumer":"import PmClosureA"}"#.into();
+        assert!(payload.requires_mathlib());
+        payload.source = source.into();
+        payload.allowed_imports = None;
+        assert!(payload.validate().is_err());
+        payload.allowed_imports = Some(BTreeSet::new());
+
+        payload.allow_sorry = true;
+        assert!(payload.validate().is_err());
+        payload.allow_sorry = false;
+        payload.target_module = Some("PmClosure.Consumer".into());
+        assert!(payload.validate().is_err());
+        payload.target_module = None;
+        payload.signatures.clear();
+        assert!(payload.validate().is_err());
     }
 }

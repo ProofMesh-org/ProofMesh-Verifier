@@ -25,4 +25,6 @@ jobs:
           sudo apt-get install -y elan
           elan toolchain install leanprover/lean4:v4.36.0
           cargo build --locked --workspace --bins
+          PM_EXECUTOR_LEAN_BIN="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin" \
+            cargo test --locked -p pm-executor --features closure-e2e --test closure -- --nocapture
           python3 tests/service_e2e.py target/debug/pm-verifier-server target/debug/pm-worker "$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"

@@ -15,6 +15,46 @@ pub fn needs_mathlib<'a>(imports: impl IntoIterator<Item = &'a String>) -> bool 
         .any(|name| name == "Mathlib" || name.starts_with("Mathlib."))
 }
 
+/// Conservatively detect Mathlib imports in the source strings of a closure
+/// document. Ordinary Lean payload semantics remain based on their own source.
+pub fn closure_needs_mathlib(source: &str) -> bool {
+    fn imports_mathlib(source: &str) -> bool {
+        source.lines().any(|line| {
+            let line = line.trim_start();
+            line.strip_prefix("import")
+                .and_then(|rest| rest.strip_prefix([' ', '\t']))
+                .is_some_and(|rest| {
+                    rest.split_whitespace()
+                        .any(|name| name == "Mathlib" || name.starts_with("Mathlib."))
+                })
+        })
+    }
+    serde_json::from_str::<serde_json::Value>(source).is_ok_and(|value| {
+        let Some(document) = value.as_object() else {
+            return false;
+        };
+        if document.get("policy").and_then(serde_json::Value::as_str) != Some("closure-v1") {
+            return false;
+        }
+        let modules_have_mathlib = document
+            .get("modules")
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(|modules| {
+                modules.iter().any(|module| {
+                    module
+                        .get("source")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none_or(imports_mathlib)
+                })
+            });
+        modules_have_mathlib
+            || document
+                .get("consumer")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(imports_mathlib)
+    })
+}
+
 pub const SCHEMA_VERSION: u8 = 1;
 pub const MAX_IDENTIFIER_LEN: usize = 128;
 pub const MAX_PREVIEW_BYTES: usize = 16_384;

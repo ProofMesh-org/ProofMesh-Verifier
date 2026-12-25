@@ -1,0 +1,36 @@
+{
+  "policy": "closure-v1",
+  "snapshot": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "allowed_imports": [],
+  "modules": [
+    {
+      "name": "PmClosureA",
+      "source": "theorem closedA : forall n : Nat, n = n := by intro n; rfl\n",
+      "dependencies": []
+    },
+    {
+      "name": "PmClosureB",
+      "source": "import PmClosureA\ntheorem condB (hA : forall n : Nat, n = n) : forall n : Nat, n = n := hA\ntheorem closedB : forall n : Nat, n = n := @condB (@closedA)\n",
+      "dependencies": [
+        "PmClosureA"
+      ]
+    },
+    {
+      "name": "PmClosureC",
+      "source": "import PmClosureA\ntheorem condC (hA : forall n : Nat, n = n) : forall n : Nat, n = n := hA\ntheorem closedC : forall n : Nat, n = n := @condC (@closedA)\n",
+      "dependencies": [
+        "PmClosureA"
+      ]
+    },
+    {
+      "name": "PmClosureD",
+      "source": "import PmClosureB\nimport PmClosureC\ntheorem condD (hB : forall n : Nat, n = n) (hC : forall n : Nat, n = n) : forall n : Nat, n = n := hB\ntheorem closedD : forall n : Nat, n = n := @condD (@closedB) (@closedC)\n",
+      "dependencies": [
+        "PmClosureB",
+        "PmClosureC"
+      ]
+    }
+  ],
+  "signature": "theorem consumer : forall n : Nat, n = n",
+  "consumer": "import PmClosureD\ntheorem consumer : forall n : Nat, n = n := by exact @closedD\n"
+}
