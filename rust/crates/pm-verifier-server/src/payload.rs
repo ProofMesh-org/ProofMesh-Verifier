@@ -14,7 +14,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub const MAX_LEAN_PAYLOAD_BYTES: usize = 2_621_440;
@@ -216,6 +216,47 @@ impl PayloadStore {
     pub fn remove(&self, request_id: &str) {
         let _ = fs::remove_file(self.payload_path(request_id));
     }
+
+    /// Sweep orphan regular `*.json` payload sidecars not present in
+    /// `live_request_ids` and stale `.tmp-*` files older than 5 minutes.
+    /// Must be invoked while `queue.json.lock` is held.
+    pub fn gc_orphans(&self, live_request_ids: &BTreeSet<String>) -> usize {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        let live_names: BTreeSet<String> = live_request_ids
+            .iter()
+            .map(|id| format!("{}.json", hex::encode(Sha256::digest(id.as_bytes()))))
+            .collect();
+        let now_sys = SystemTime::now();
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let should_remove = if name.ends_with(".json") && !name.starts_with('.') {
+                !live_names.contains(&name)
+            } else if name.starts_with('.') && name.contains(".tmp-") {
+                meta.modified()
+                    .ok()
+                    .and_then(|m| now_sys.duration_since(m).ok())
+                    .is_some_and(|age| age >= Duration::from_secs(300))
+            } else {
+                false
+            };
+            if should_remove && fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
 }
 
 fn open_sidecar_file(path: &Path) -> Result<Option<fs::File>, QueueError> {
@@ -411,5 +452,19 @@ mod tests {
             sample_payload("mathlib-3", "theorem goal : True := by trivial\n");
         missing_allowlist.allowed_imports = None;
         assert!(missing_allowlist.requires_mathlib());
+    }
+
+    #[test]
+    fn gc_orphans_removes_unreferenced_sidecars_and_keeps_live_ones() {
+        let td = tempfile::tempdir().unwrap();
+        let store = PayloadStore::new(td.path());
+        let live = sample_payload("live-job", "theorem goal : True := by trivial\n");
+        let orphan = sample_payload("orphan-job", "theorem goal : True := by trivial\n");
+        store.store(&live).unwrap();
+        store.store(&orphan).unwrap();
+        let live_ids = BTreeSet::from(["live-job".to_owned()]);
+        assert_eq!(store.gc_orphans(&live_ids), 1);
+        assert!(store.load(&live.request).unwrap().is_some());
+        assert!(store.load(&orphan.request).unwrap().is_none());
     }
 }

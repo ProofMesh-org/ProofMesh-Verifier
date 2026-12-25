@@ -90,7 +90,7 @@ if __name__ == "__main__":
     bins, lean, workspace = [Path(arg).resolve() for arg in sys.argv[1:]]
     pat = "pmt_" + secrets.token_hex(32)
     peer = "pmt_" + secrets.token_hex(32)
-    submit, executor, signing = [secrets.token_hex(32) for _ in range(3)]
+    submit, executor, signing, quarantine = [secrets.token_hex(32) for _ in range(4)]
     internal_url = f"http://127.0.0.1:{port()}"
     worker_url = f"http://127.0.0.1:{port()}"
     processes = []
@@ -102,6 +102,7 @@ if __name__ == "__main__":
                   PM_VERIFY_BIND=internal_url[7:],
                   PM_VERIFY_WORKER_BIND=worker_url[7:],
                   PM_VERIFY_HOST_URL=f"http://127.0.0.1:{auth.server_port}",
+                  PM_VERIFY_QUARANTINE_TOKEN=quarantine,
                   PM_VERIFY_STATE=td + "/queue",
                   PM_VERIFY_SUBMIT_TOKEN=submit,
                   PM_VERIFY_WORKER_TOKEN=executor,
@@ -111,7 +112,9 @@ if __name__ == "__main__":
                   PM_VERIFY_CAPABILITY="lean4:l1",
                   PM_VERIFY_ENVIRONMENT="lean436",
                   PM_VERIFY_CANARY_INTERVAL="0")
+            enroll_native = post(worker_url, "/v1/enroll", pat)[0]
             worker_id = post(worker_url, "/v1/draft/enroll", pat)[0]["worker_id"]
+            assert enroll_native["worker_id"] == worker_id
             run_plan()
             assert post(worker_url, "/v1/draft/enroll", pat)[0]["ready"]
             print("draft probe passed")
@@ -134,7 +137,9 @@ if __name__ == "__main__":
             post(worker_url, "/v1/complete", pat, fault, 200)
             post(worker_url, "/v1/draft/plan", pat, expected=429)
             pat, peer = peer, pat
+            enroll_native = post(worker_url, "/v1/enroll", pat)[0]
             worker_id = post(worker_url, "/v1/draft/enroll", pat)[0]["worker_id"]
+            assert enroll_native["worker_id"] == worker_id
             run_plan()
             assert post(worker_url, "/v1/draft/enroll", pat)[0]["ready"]
             run_plan()

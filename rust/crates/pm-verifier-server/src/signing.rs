@@ -10,11 +10,12 @@ use pm_verifier_contract::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub const SIGNING_DOMAIN: &[u8] = b"pm-verifier-v1\n";
@@ -85,6 +86,47 @@ impl ReceiptSigner {
 
     pub fn remove(&self, request_id: &str) {
         let _ = fs::remove_file(self.receipt_path(request_id));
+    }
+
+    /// Sweep orphan regular `*.json` signed receipt sidecars not present in
+    /// `live_request_ids` and stale `.tmp-*` files older than 5 minutes.
+    /// Must be invoked while `queue.json.lock` is held.
+    pub fn gc_orphans(&self, live_request_ids: &BTreeSet<String>) -> usize {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        let live_names: BTreeSet<String> = live_request_ids
+            .iter()
+            .map(|id| format!("{}.json", hex::encode(Sha256::digest(id.as_bytes()))))
+            .collect();
+        let now_sys = SystemTime::now();
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let should_remove = if name.ends_with(".json") && !name.starts_with('.') {
+                !live_names.contains(&name)
+            } else if name.starts_with('.') && name.contains(".tmp-") {
+                meta.modified()
+                    .ok()
+                    .and_then(|m| now_sys.duration_since(m).ok())
+                    .is_some_and(|age| age >= Duration::from_secs(300))
+            } else {
+                false
+            };
+            if should_remove && fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     pub fn load(
@@ -283,5 +325,14 @@ mod tests {
             signer.load(&req.request_id, &r),
             Err(QueueError::CorruptState(_))
         ));
+
+        // Verify gc_orphans deletes unreferenced receipt files while preserving live ones.
+        fs::remove_file(&path).unwrap();
+        signer.store_overwrite("live-rec", &signed).unwrap();
+        signer.store_overwrite("orphan-rec", &signed).unwrap();
+        let live_ids = BTreeSet::from(["live-rec".to_owned()]);
+        assert_eq!(signer.gc_orphans(&live_ids), 1);
+        assert!(signer.receipt_path("live-rec").is_file());
+        assert!(!signer.receipt_path("orphan-rec").exists());
     }
 }

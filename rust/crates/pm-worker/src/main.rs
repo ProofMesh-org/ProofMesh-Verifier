@@ -23,7 +23,7 @@ const USAGE: &str = concat!(
     "[--token-file PATH] [--backend lean] [--tier basic] (Linux only)\n",
     "       pm-worker --bundle-info\n",
     "       pm-worker --probe-host --url URL --worker-id ID\n",
-    "PAT workers may set --display-name or PM_VERIFY_DISPLAY_NAME; --worker-id does not change PAT identity.\n",
+    "PAT workers derive their worker_id (draft-<12hex>) from the token; leave --worker-id / PM_VERIFY_WORKER_ID unset (if set, it must match the derived ID) and use --display-name / PM_VERIFY_DISPLAY_NAME for labels.\n",
     "Probe requires a literal loopback Host and PROOFMESH_TOKEN; a returned job is left to expire."
 );
 
@@ -121,7 +121,12 @@ fn main() -> ExitCode {
     ) {
         let mut service_args = env::args().skip(1);
         let continuous = service_args.next().as_deref() == Some("--service");
-        let options = match service::Options::parse(service_args) {
+        let rest: Vec<String> = service_args.collect();
+        if rest.len() == 1 && matches!(rest[0].as_str(), "-h" | "--help") {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        let options = match service::Options::parse(rest.into_iter()) {
             Ok(opts) => opts,
             Err(err) => {
                 eprintln!("{err}");

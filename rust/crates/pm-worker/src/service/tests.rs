@@ -9,9 +9,9 @@ use super::{
         validate_runner_plan, LeanPlan, LocalLeanConfig, Plan, RemoteLeanPayload, RunnerPlan,
         MATHLIB_LEAN_MEMORY_MB,
     },
-    resolve_sandbox_policy_with, run_loop, tick, Options, SandboxMode, ServiceConfig, ServiceError,
-    ShutdownControl, ShutdownPhase, TickOutcome, DEFAULT_DRAIN_TIMEOUT_SECS,
-    DEFAULT_RUNNER_MAX_MEM_BYTES,
+    resolve_sandbox_policy_with, resolve_worker_id, run_loop, tick, Options, SandboxMode,
+    ServiceConfig, ServiceError, ShutdownControl, ShutdownPhase, TickOutcome,
+    DEFAULT_DRAIN_TIMEOUT_SECS, DEFAULT_RUNNER_MAX_MEM_BYTES,
 };
 use pm_domain::ExecutionClass;
 use pm_verifier_contract::protocol::{ExecutionLease, FailureClass, Outcome, Receipt, Request};
@@ -2005,6 +2005,91 @@ fn execute_lean_honors_explicit_workspace_lock_outside_workspace_dir() {
     assert!(
         !ws.join(".workspace.lock").exists(),
         "read-only workspace directory must not be written when workspace_lock is set"
+    );
+}
+
+#[test]
+fn resolve_worker_id_enforces_pat_derivation_and_static_requirement() {
+    let pat = "pmt_0123456789abcdef0123456789abcdef";
+    let digest = hex::encode(Sha256::digest(pat.as_bytes()));
+    let expected = format!("draft-{}", &digest[..12]);
+
+    // PAT with unset CLI/env derives deterministic draft-<12hex>.
+    assert_eq!(resolve_worker_id(pat, None, None), Ok(expected.clone()));
+    // PAT with matching explicit CLI or env succeeds.
+    assert_eq!(
+        resolve_worker_id(pat, Some(expected.clone()), None),
+        Ok(expected.clone())
+    );
+    assert_eq!(
+        resolve_worker_id(pat, None, Some(expected.clone())),
+        Ok(expected)
+    );
+    // PAT with mismatched explicit CLI or env fails fast with Config error (exit 2).
+    assert!(matches!(
+        resolve_worker_id(pat, Some("draft-000000000000".into()), None),
+        Err(ServiceError::Config(_))
+    ));
+    assert!(matches!(
+        resolve_worker_id(pat, None, Some("stale-worker-id".into())),
+        Err(ServiceError::Config(_))
+    ));
+
+    // Static token requires explicit valid worker_id.
+    let static_tok = "static-worker-token-0123456789abcdef";
+    assert!(matches!(
+        resolve_worker_id(static_tok, None, None),
+        Err(ServiceError::Config(_))
+    ));
+    assert_eq!(
+        resolve_worker_id(static_tok, Some("core-1".into()), None),
+        Ok("core-1".into())
+    );
+    assert!(matches!(
+        resolve_worker_id(static_tok, Some("../bad id".into()), None),
+        Err(ServiceError::Config(_))
+    ));
+}
+
+#[test]
+fn run_loop_fast_idle_sleeps_poll_interval_even_when_wait_secs_positive() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_cfg(dir.path().to_path_buf(), None, None, None);
+    cfg.base = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
+    cfg.wait_secs = 20;
+    cfg.poll_interval = Duration::from_millis(120);
+
+    let shutdown = Arc::new(ShutdownControl::new(Duration::from_secs(1), false));
+    let shutdown_srv = Arc::clone(&shutdown);
+    let server = thread::spawn(move || {
+        let mut claim_times = Vec::new();
+        while claim_times.len() < 2 {
+            let (stream, _) = listener.accept().unwrap();
+            let (path, _, mut stream) = read_http_req(stream);
+            if path == "/v1/capacity" {
+                write_http_json(&mut stream, "200 OK", &resource_ack());
+            } else {
+                assert_eq!(path, "/v1/resource-claim");
+                claim_times.push(Instant::now());
+                if claim_times.len() == 2 {
+                    shutdown_srv.request_force_stop();
+                }
+                write_http_json(&mut stream, "200 OK", &json!(null));
+            }
+        }
+        claim_times
+    });
+
+    let client = loopback_test_client(Duration::from_secs(5));
+    assert_eq!(run_loop(&client, &client, &cfg, &shutdown), Ok(()));
+    let times = server.join().unwrap();
+    assert_eq!(times.len(), 2);
+    let gap = times[1].saturating_duration_since(times[0]);
+    assert!(
+        gap >= Duration::from_millis(95),
+        "fast-idle long-poll must sleep poll_interval instead of busy-spinning (gap={gap:?})"
     );
 }
 

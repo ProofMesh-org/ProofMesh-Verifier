@@ -346,20 +346,11 @@ impl ServiceConfig {
             None
         };
 
-        let worker_id = match options.worker_id {
-            Some(v) => v,
-            None => match optional_env_var("PM_VERIFY_WORKER_ID")? {
-                Some(v) => v,
-                None if token.starts_with("pmt_") => {
-                    let digest = hex::encode(Sha256::digest(token.as_bytes()));
-                    format!("draft-{}", &digest[..12])
-                }
-                None => return Err(ServiceError::Config("missing PM_VERIFY_WORKER_ID")),
-            },
-        };
-        if !is_valid_identifier(&worker_id) {
-            return Err(ServiceError::Config("invalid worker_id"));
-        }
+        let worker_id = resolve_worker_id(
+            &token,
+            options.worker_id,
+            optional_env_var("PM_VERIFY_WORKER_ID")?,
+        )?;
 
         let capability = match options.capability {
             Some(v) => Some(v),
@@ -550,6 +541,32 @@ impl ServiceConfig {
             ledger,
         })
     }
+}
+
+fn resolve_worker_id(
+    token: &str,
+    cli_worker_id: Option<String>,
+    env_worker_id: Option<String>,
+) -> Result<String, ServiceError> {
+    let explicit = cli_worker_id.or(env_worker_id);
+    let worker_id = if token.starts_with("pmt_") {
+        let digest = hex::encode(Sha256::digest(token.as_bytes()));
+        let derived = format!("draft-{}", &digest[..12]);
+        if let Some(supplied) = explicit {
+            if supplied != derived {
+                return Err(ServiceError::Config(
+                    "PM_VERIFY_WORKER_ID / --worker-id does not match PAT-derived identity; leave unset for pmt_* PATs (or re-run installer after PAT rotation) and use PM_VERIFY_DISPLAY_NAME / --display-name for labels",
+                ));
+            }
+        }
+        derived
+    } else {
+        explicit.ok_or(ServiceError::Config("missing PM_VERIFY_WORKER_ID"))?
+    };
+    if !is_valid_identifier(&worker_id) {
+        return Err(ServiceError::Config("invalid worker_id"));
+    }
+    Ok(worker_id)
 }
 
 fn encode_display_name_header(value: &str) -> String {
@@ -2371,13 +2388,14 @@ fn run_loop(
     let mut backoff = cfg.poll_interval;
     while shutdown.phase() == ShutdownPhase::Running {
         touch_heartbeat(&cfg.heartbeat_file);
+        let tick_started = Instant::now();
         match tick(client, renew_client, cfg, shutdown, true) {
             Ok(TickOutcome::Processed) => {
                 backoff = cfg.poll_interval;
             }
             Ok(TickOutcome::Idle) => {
                 backoff = cfg.poll_interval;
-                if cfg.wait_secs == 0 {
+                if cfg.wait_secs == 0 || tick_started.elapsed() < cfg.poll_interval {
                     sleep_interruptible(cfg.poll_interval, shutdown);
                 }
             }
