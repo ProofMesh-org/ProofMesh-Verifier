@@ -59,7 +59,11 @@ PM_VERIFY_TOOLKIT_REPO=/srv/goldbach-proofs
 - **租约 TTL 与续租**：服务端通过 `PM_VERIFY_LEASE_TTL_SECS` 配置租约时长（默认 `120` 秒，范围 `5–3600`）。Worker 默认按 `(ttl / 3).clamp(1, 40).min(ttl - 1)` 自动周期性调用 `POST /v1/renew` 续租，也可通过 `--renew-secs` 或 `PM_VERIFY_RENEW_SECS` 在 `1–60` 秒内显式指定；长任务依靠自动续租保活，无需盲目拉大 TTL。`POST /v1/complete` 期间保持 `10s` 独立超时续约客户端活跃以保护短 TTL 租约。
 - **尝试上限与 `InfraFault` 重排**：持久队列沿用 `QueueStore` 默认 `max_attempts = 3`（协议范围 `1–32`；离线 `pm-verifier-contract serve` 可用 `--max-attempts` 调整，`pm-verifier-server` 当前不提供环境变量覆盖）。每次 `InfraFault` 回执（`resource_limit` / `timeout` / `environment`）消耗一次尝试：`attempts < max_attempts` 时清空租约回到 `queued` 并返回 `requeued`；达到 `max_attempts` 的当次尝试不再重排，直接按终态 `completed` 落盘并签发该故障回执。
 - **租约过期回收**。服务启动时检查一次，此后每隔租期与 30 秒中较短的一段时间检查一次，领取也会触发回收。租约满足 `expires_at <= now` 时，`attempt_history` 追加一条 `infra_fault` / `timeout`（`detail="lease_expired"`）。若尝试与派发期限都有余量，则回到 `queued`，下一次领取换发 `epoch` 和 `lease_id`。否则进入 `exhausted`。离线队列继续支持主动调用 `POST /v1/reap`。
-- **执行前资源退回**。在 `POST /v1/start` 之前调用 `POST /v1/decline` 会退还本次尝试并重新排队。`temporary` 只让当前 Worker 退避 30 秒，重复退回后仍可恢复。`permanent` 排除该 Worker 的当前 `config_id`，无配置指纹也不能重领。首次更换配置可以立即重试，连续永久退回两次及以上时，再换配置也需等待 30 秒。其他合格节点可立即接手。开始执行后不得退回，执行期故障走回执。
+- **执行前资源退回**。在 `POST /v1/start` 之前成功调用 `POST /v1/decline` 会退还本次尝试并重新排队。其他合格节点可立即接手。开始执行后不得退回，执行期故障走回执。
+  - `temporary` 让当前 Worker 对该任务退避 30 秒，清零连续永久退回次数，保留已排除的配置。
+  - `permanent` 对该任务和 Worker 排除本次 `config_id`。首次更换配置可以立即重试，连续永久退回两次及以上时，再换配置也需等待 30 秒。退避到期后，已排除的配置和不带配置指纹的请求仍不能重领。
+  - 每个任务对同一 Worker 最多保存 8 个不同的永久退回配置。尝试记录第 9 个会返回 `503 queue_capacity_exceeded`，保留原租约和尝试次数。未续租的任务按上面的租约过期规则回收。
+- **退回记录兼容性**。旧快照中的 `excluded_config` 和 `retry_at` 继续生效。已有永久退回配置但缺少 `count` 时按一次永久退回处理。保存多个配置时会写入 `other_excluded_configs`，旧版严格解析器无法读取该字段。回滚前应排空相关任务并确认清理后的队列不含新增字段。
 - **派发期限**。服务端正式任务从首次入队起，最多在 `PM_VERIFY_MAX_QUEUE_WAIT_SECS` 内领取（默认 86400 秒，范围 1 秒至 365 天）。重复提交、退回、重试及重启都不重置期限。到期后已有有效租约仍可续租、完成。等待派发的任务在回收时进入 `exhausted`，`/v1/status` 返回 `scheduling.reason="queue_wait_timeout"` 与 `scheduling.timed_out_at`，保留期从实际结算时刻起算。若有需要，由 Host 在检查节点状态后用新请求发起重试。
 - **升级与运维**。旧快照中缺少 `dispatch` 的活跃任务从首次维护起获得完整期限。变更派发配置只影响新任务和还没有期限的旧任务。派发期限独立于租约和 `PM_VERIFY_RETENTION_SECS`，也不会延长 Host 端执行计划的有效期。按计划可用时间和队列积压设置等待上限。旧版严格解析器不能读取带 `dispatch` 的快照，升级前备份状态目录，避免混用新旧版本。回收写入失败会记录错误，并在下一轮重试。
 - **终态与幂等边界**。`passed`、`failed`（`proof_rejected`）、离线 `not_run` 及达到 `max_attempts` 的 `infra_fault` 回执均为终态 `completed`。尝试耗尽的租约过期和派发等待超时产生 `exhausted`，没有签名回执，不代表证明失败。同回执重放返回 `replayed`，同请求提交不同回执返回 `409 receipt_conflict`，旧租约或旧 `epoch` 返回 `409 stale_lease`。

@@ -721,3 +721,136 @@ fn independent_reaper_requeues_an_expired_lease_for_a_different_worker() {
     assert_eq!(q.status("retry").unwrap().active_lease, Some(second));
     q.validate_invariants().unwrap();
 }
+
+#[test]
+fn temporary_decline_preserves_a_previous_incompatible_config() {
+    let mut q = QueueState::new(1).unwrap();
+    q.enqueue(sample_request("task", "lean4:l1")).unwrap();
+    for (cfg, t, permanent) in [("small", 1, true), ("large", 3, false)] {
+        let lease = q
+            .claim_filtered("alice", &[], t, 30, |job| {
+                job.resource_eligible("alice", Some(cfg), t)
+            })
+            .unwrap()
+            .unwrap();
+        q.enable_resources(&lease, cfg).unwrap();
+        q.decline_resources("task", &lease.lease_id, "alice", t + 1, permanent)
+            .unwrap();
+    }
+    let mut q: QueueState = serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
+    q.validate_invariants().unwrap();
+    let job = &q.jobs["task"];
+    assert!(!job.resource_eligible("alice", Some("small"), 999));
+    assert!(!job.resource_eligible("alice", None, 999));
+    assert!(!job.resource_eligible("alice", Some("large"), 33));
+    assert!(job.resource_eligible("alice", Some("large"), 34));
+    let lease = q
+        .claim_filtered("alice", &[], 34, 30, |j| {
+            j.resource_eligible("alice", Some("large"), 34)
+        })
+        .unwrap()
+        .unwrap();
+    q.enable_resources(&lease, "large").unwrap();
+    q.decline_resources("task", &lease.lease_id, "alice", 35, true)
+        .unwrap();
+    let job = &q.jobs["task"];
+    assert!(job.resource_eligible("alice", Some("new"), 35));
+    assert!(!job.resource_eligible("alice", Some("small"), 999));
+    assert!(!job.resource_eligible("alice", Some("large"), 999));
+}
+
+#[test]
+fn legacy_decline_survives_another_permanent_decline_and_restart() {
+    let mut q = QueueState::new(1).unwrap();
+    q.enqueue(sample_request("task", "lean4:l1")).unwrap();
+    let first = q.claim("alice", &[], 100, 30).unwrap().unwrap();
+    q.enable_resources(&first, "cfg-a").unwrap();
+    q.decline_resources("task", &first.lease_id, "alice", 101, true)
+        .unwrap();
+    let mut saved = serde_json::to_value(&q).unwrap();
+    saved["jobs"]["task"]["declines"]["alice"] = serde_json::json!({
+        "lease_id": first.lease_id, "retry_at": 101, "excluded_config": "cfg-a"
+    });
+    let mut q: QueueState = serde_json::from_value(saved).unwrap();
+    q.validate_invariants().unwrap();
+    assert!(!q.jobs["task"].resource_eligible("alice", Some("cfg-a"), 102));
+    let second = q
+        .claim_filtered("alice", &[], 102, 30, |j| {
+            j.resource_eligible("alice", Some("cfg-b"), 102)
+        })
+        .unwrap()
+        .unwrap();
+    q.enable_resources(&second, "cfg-b").unwrap();
+    q.decline_resources("task", &second.lease_id, "alice", 103, true)
+        .unwrap();
+    let q: QueueState = serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
+    q.validate_invariants().unwrap();
+    let job = &q.jobs["task"];
+    assert!(!job.resource_eligible("alice", Some("cfg-a"), 133));
+    assert!(!job.resource_eligible("alice", Some("cfg-b"), 133));
+    assert!(!job.resource_eligible("alice", Some("cfg-c"), 132));
+    assert!(job.resource_eligible("alice", Some("cfg-c"), 133));
+    assert!(job.resource_eligible("bob", Some("cfg-a"), 133));
+}
+
+#[test]
+fn incompatible_config_limit_preserves_the_active_lease_and_previous_snapshot() {
+    let dir = TempDir::new("decline-limit");
+    let store = QueueStore::in_state_dir(&dir.path);
+    store
+        .transact(|q| q.enqueue(sample_request("task", "lean4:l1")))
+        .unwrap();
+    for i in 0..=8 {
+        let cfg = format!("cfg-{i}");
+        let t = 100 + i * 60;
+        let lease = store
+            .transact(|q| {
+                let lease = q
+                    .claim_filtered("alice", &[], t, 30, |j| {
+                        j.resource_eligible("alice", Some(&cfg), t)
+                    })?
+                    .unwrap();
+                q.enable_resources(&lease, &cfg)?;
+                Ok(lease)
+            })
+            .unwrap();
+        let saved = fs::read(store.queue_path()).unwrap();
+        let decline =
+            |q: &mut QueueState| q.decline_resources("task", &lease.lease_id, "alice", t + 1, true);
+        if i < 8 {
+            store.transact(decline).unwrap();
+            store
+                .read(|q| {
+                    let job = &q.jobs["task"];
+                    // Even widely spaced permanent declines remain consecutive.
+                    assert_eq!(job.resource_eligible("alice", Some("new"), t + 30), i == 0);
+                    assert!(job.resource_eligible("alice", Some("new"), t + 31));
+                    for old in 0..=i {
+                        assert!(!job.resource_eligible(
+                            "alice",
+                            Some(&format!("cfg-{old}")),
+                            t + 31
+                        ));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        } else {
+            let mut q: QueueState = serde_json::from_slice(&saved).unwrap();
+            let before = q.clone();
+            assert!(matches!(
+                decline(&mut q),
+                Err(QueueError::CapacityExceeded(_))
+            ));
+            assert_eq!(q, before);
+            assert!(matches!(
+                store.transact(decline),
+                Err(QueueError::CapacityExceeded(_))
+            ));
+            assert_eq!(fs::read(store.queue_path()).unwrap(), saved);
+            assert_eq!(q.jobs["task"].active_lease.as_ref(), Some(&lease));
+            q.reap_expired(t + 30).unwrap();
+            assert_eq!(q.jobs["task"].state, JobState::Queued);
+        }
+    }
+}

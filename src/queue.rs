@@ -15,6 +15,7 @@
 //!   `u64::checked_add(1)` for `epoch`/`lease_seq` prevent rollback, wrap, and
 //!   lease-collision bugs.
 
+mod decline;
 mod snapshot;
 
 use crate::fs_util::create_private_dir_all;
@@ -23,6 +24,7 @@ use crate::protocol::{
     Outcome, ProtocolError, Receipt, Request, DEFAULT_MAX_ATTEMPTS, MAX_ATTEMPTS_LIMIT,
     MAX_DETAIL_LEN, MAX_QUEUE_FILE_BYTES, MAX_QUEUE_JOBS, MAX_QUEUE_RECEIPTS, SCHEMA_VERSION,
 };
+use decline::Decline;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -185,22 +187,6 @@ struct ResourceLease {
     started: bool,
 }
 
-const DECLINE_BACKOFF_SECS: u64 = 30;
-
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Decline {
-    lease_id: String,
-    retry_at: u64,
-    excluded_config: Option<String>,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    count: u32,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobRecord {
@@ -231,12 +217,9 @@ pub struct JobRecord {
 impl JobRecord {
     /// An unversioned retry cannot establish that an incompatible configuration changed.
     pub fn resource_eligible(&self, worker: &str, config: Option<&str>, now: u64) -> bool {
-        self.declines.get(worker).is_none_or(|d| {
-            now >= d.retry_at
-                && d.excluded_config
-                    .as_deref()
-                    .is_none_or(|old| config.is_some_and(|current| old != current))
-        })
+        self.declines
+            .get(worker)
+            .is_none_or(|d| d.eligible(config, now))
     }
 
     fn active_resource(
@@ -426,9 +409,7 @@ impl QueueState {
                         .active_lease
                         .as_ref()
                         .is_some_and(|lease| lease.lease_id == d.lease_id)
-                    || d.excluded_config
-                        .as_deref()
-                        .is_some_and(|id| !is_valid_identifier(id))
+                    || !d.valid()
             }) || job
                 .resource
                 .as_ref()
@@ -791,40 +772,18 @@ impl QueueState {
             .jobs
             .get_mut(request)
             .ok_or_else(|| QueueError::StaleLease(lease.into()))?;
-        if job
-            .declines
-            .get(worker)
-            .is_some_and(|d| d.lease_id == lease)
-        {
+        let previous = job.declines.get(worker).cloned();
+        if previous.as_ref().is_some_and(|d| d.lease_id == lease) {
             return Ok(());
         }
         let resource = job.active_resource(lease, worker, now)?;
         if resource.started {
             return Err(QueueError::StaleLease(lease.into()));
         }
-        let excluded_config = permanent.then(|| resource.config_id.clone());
-        // The first incompatible config can be replaced immediately. Rate-limit
-        // further rotation, but never turn a capacity shortage into a lifetime ban.
-        let count = job
-            .declines
-            .get(worker)
-            .filter(|d| permanent && d.excluded_config.is_some())
-            .map_or(1, |d| d.count.max(1).saturating_add(1));
-        let retry_at = if permanent && count == 1 {
-            now
-        } else {
-            now.saturating_add(DECLINE_BACKOFF_SECS)
-        };
-        job.declines.insert(
-            worker.into(),
-            Decline {
-                lease_id: lease.into(),
-                retry_at,
-                excluded_config,
-                count,
-            },
-        );
-        // A decline can grow the worker map without consuming an attempt.
+        let incompatible = permanent.then_some(resource.config_id.as_str());
+        let decline = Decline::record(previous, lease, now, incompatible)?;
+        job.declines.insert(worker.into(), decline);
+        // Workers and excluded configurations can grow without spending attempts.
         job.storage.recheck_capacity = true;
         job.resource = None;
         job.active_lease = None;
@@ -1494,8 +1453,8 @@ mod tests {
             r#"{"lease_id":"lease-0000000000000001","retry_at":100,"excluded_config":"cfg-1"}"#,
         )
         .unwrap();
-        assert_eq!(legacy.count, 0);
-        // Zero count is omitted on serialize for backwards wire compatibility.
+        assert_eq!(legacy.count, None);
+        // Preserve the missing count when round-tripping legacy snapshots.
         let serialized = serde_json::to_string(&legacy).unwrap();
         assert!(!serialized.contains("\"count\""), "{serialized}");
 
@@ -1540,6 +1499,8 @@ mod tests {
         assert_eq!(q.jobs["decline-cap-job"].attempts, 0);
 
         // Repeated rotation is throttled even with another config.
+        let mut q: QueueState = serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
+        q.validate_invariants().unwrap();
         assert!(!q.jobs["decline-cap-job"].resource_eligible("w1", Some("cfg-3"), 104));
         assert!(q
             .claim_filtered("w1", &[], 104, 60, |j| {
@@ -1551,6 +1512,7 @@ mod tests {
         let job = &q.jobs["decline-cap-job"];
         assert!(!job.resource_eligible("w1", Some("cfg-3"), 132));
         assert!(job.resource_eligible("w1", Some("cfg-3"), 133));
+        assert!(!job.resource_eligible("w1", Some("cfg-1"), 133));
         assert!(!job.resource_eligible("w1", Some("cfg-2"), 133));
         assert!(!job.resource_eligible("w1", None, 133));
 
