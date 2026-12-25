@@ -66,7 +66,8 @@ PM_VERIFY_TOOLKIT_REPO=/srv/goldbach-proofs
 
 ### 内存草稿队列（`lean4:l1-draft`，仅统一 L1 池启用）
 
-- **隔离与上限**：纯内存队列，不写 `queue.json`，不调用 `ReceiptSigner`，回执始终 `trusted: false`、`signed: null`。总容量上限 `2048`（含排队、在途、已结算），排队与已结算记录均在 `1800` 秒（30 分钟）后过期，尝试上限固定为 `3` 次（`DRAFT_MAX_ATTEMPTS = 3`）。
+- **隔离与上限**：纯内存队列，不写 `queue.json`，不调用 `ReceiptSigner`，回执始终 `trusted: false`、`signed: null`。排队和在途合计上限 `2048`，满额时新请求返回 429 `draft_queue_capacity_exceeded`。排队任务自入队起 `1800` 秒（30 分钟）后过期，尝试上限固定为 `3` 次（`DRAFT_MAX_ATTEMPTS = 3`）。
+- **历史与重放**：结算后立即释放接单名额。历史独立保留最多 `2048` 条结果，每条从完成起最长保留 `1800` 秒。结算超限时先淘汰最早完成的结果，同秒按写入顺序淘汰。历史保存查询所需字段与完整载荷的 SHA-256 摘要，释放 Lean 源码。保留期内同 ID 同载荷返回 `replayed`，同 ID 异载荷返回 409 `request_conflict`，重放不会延长保留时间。结果过期或被淘汰后，该 ID 可重新入队。
 - **失败时间退避与健康节点唤醒（`#54` / `#58`）**：草稿任务收到 `InfraFault`（未达 3 次，重排至队尾）或租约过期回收（未达 3 次，重排至队头）时，均按**失败/回收时刻**记录该 Worker 的 `30` 秒退避（`FAILED_WORKER_BACKOFF_SECS = 30`），同时广播 `notify_draft.notify_waiters()` 唤醒等待中的健康节点立即认领，避免故障节点立即抢回同一任务。
 - **执行前退回**：草稿同样支持 `POST /v1/start` 前的 `POST /v1/decline`（不消耗尝试次数并广播唤醒）；`temporary` 对该 Worker 退避 `10` 秒，`permanent` 排除当前 `config_id`。
 - **终态差异**：草稿达到 3 次上限时（无论是 `InfraFault` 回执还是租约过期回收），均进入 `state: "completed"` 并写入 `draft_result`（租约过期记为 `outcome="infra_fault"`、`failure_class="timeout"`、`detail="draft verification lease expired"`、`trusted=false`），**不使用 `exhausted` 状态**。

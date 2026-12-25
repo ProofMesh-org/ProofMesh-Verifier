@@ -5,10 +5,14 @@
 //!   the 4096-job durable trusted queue or causing fsync contention).
 //! - Never invokes `ReceiptSigner` and ALWAYS reports `trusted: false`, even
 //!   when executed by a `trusted_verifier` or static operator worker.
-//! - Pending drafts and settled outcomes expire automatically after 30 minutes.
+//! - Pending drafts and settled outcomes expire after 30 minutes. History
+//!   evicts its oldest results under pressure without taking live job slots.
+
+mod history;
 
 use crate::{http::ApiError, payload::LeanPayload};
 use axum::http::StatusCode as Code;
+use history::{payload_digest, DraftHistory};
 use pm_verifier_contract::protocol::{
     format_lease_id, ExecutionLease, FailureClass, Outcome, Receipt, Request,
 };
@@ -39,6 +43,7 @@ fn random_lease_seq() -> u64 {
 #[derive(Clone)]
 struct DraftJob {
     payload: LeanPayload,
+    payload_digest: [u8; 32],
     created_at: u64,
     attempts: u32,
     failed_workers: HashMap<String, u64>,
@@ -55,18 +60,6 @@ struct ActiveDraft {
     config_id: Option<String>,
 }
 
-#[derive(Clone, Debug)]
-struct SettledDraft {
-    request: Request,
-    payload_digest_match: LeanPayload,
-    attempts: u32,
-    worker_id: String,
-    outcome: Outcome,
-    failure_class: Option<FailureClass>,
-    detail: Option<String>,
-    completed_at: u64,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DraftCompleteOutcome {
     Completed { passed: bool },
@@ -77,14 +70,13 @@ pub enum DraftCompleteOutcome {
 pub struct DraftQueue {
     pending: VecDeque<DraftJob>,
     active: HashMap<String, ActiveDraft>,
-    settled: HashMap<String, SettledDraft>,
+    settled: DraftHistory,
     declined: HashMap<(String, String), (String, u64)>,
 }
 
 impl DraftQueue {
     pub fn reap(&mut self, now: u64) {
-        self.settled
-            .retain(|_, res| now.saturating_sub(res.completed_at) < DRAFT_TTL_SECS);
+        self.settled.prune(now);
         self.declined.retain(|_, (_, expires)| *expires > now);
         let expired_ids: Vec<String> = self
             .active
@@ -99,19 +91,13 @@ impl DraftQueue {
                     job.failed_workers.insert(a.lease.worker_id, now);
                     self.pending.push_front(job);
                 } else {
-                    let req = a.job.payload.request.clone();
-                    self.settled.insert(
-                        id,
-                        SettledDraft {
-                            request: req,
-                            payload_digest_match: a.job.payload,
-                            attempts: a.job.attempts,
-                            worker_id: a.lease.worker_id,
-                            outcome: Outcome::InfraFault,
-                            failure_class: Some(FailureClass::Timeout),
-                            detail: Some("draft verification lease expired".into()),
-                            completed_at: now,
-                        },
+                    self.settled.record(
+                        a.job,
+                        a.lease.worker_id,
+                        Outcome::InfraFault,
+                        Some(FailureClass::Timeout),
+                        Some("draft verification lease expired".into()),
+                        now,
                     );
                 }
             }
@@ -141,20 +127,21 @@ impl DraftQueue {
                 Err(ApiError::new(Code::CONFLICT, "request_conflict"))
             };
         }
-        if let Some(existing) = self.settled.get(rid) {
-            return if existing.payload_digest_match == payload {
+        if let Some(matches) = self.settled.matches(&payload) {
+            return if matches {
                 Ok("replayed")
             } else {
                 Err(ApiError::new(Code::CONFLICT, "request_conflict"))
             };
         }
-        if self.pending.len() + self.active.len() + self.settled.len() >= MAX_DRAFT_JOBS {
+        if self.pending.len() + self.active.len() >= MAX_DRAFT_JOBS {
             return Err(ApiError::new(
                 Code::TOO_MANY_REQUESTS,
                 "draft_queue_capacity_exceeded",
             ));
         }
         self.pending.push_back(DraftJob {
+            payload_digest: payload_digest(&payload),
             payload,
             created_at: now,
             attempts: 0,
@@ -434,38 +421,21 @@ impl DraftQueue {
             return Ok(DraftCompleteOutcome::Requeued);
         }
         let passed = receipt.outcome == Outcome::Passed;
-        self.settled.insert(
-            receipt.request_id.clone(),
-            SettledDraft {
-                request: job.payload.request.clone(),
-                payload_digest_match: job.payload,
-                attempts: job.attempts,
-                worker_id: worker_id.to_owned(),
-                outcome: receipt.outcome,
-                failure_class: receipt.failure_class,
-                detail: receipt.detail.clone(),
-                completed_at: now,
-            },
+        self.settled.record(
+            job,
+            worker_id.to_owned(),
+            receipt.outcome,
+            receipt.failure_class,
+            receipt.detail.clone(),
+            now,
         );
         Ok(DraftCompleteOutcome::Completed { passed })
     }
 
     pub fn status(&mut self, request_id: &str, now: u64) -> Option<Value> {
         self.reap(now);
-        if let Some(res) = self.settled.get(request_id) {
-            return Some(json!({
-                "state": "completed",
-                "request": res.request,
-                "attempts": res.attempts,
-                "signed": Value::Null,
-                "draft_result": {
-                    "worker_id": res.worker_id,
-                    "outcome": res.outcome,
-                    "failure_class": res.failure_class,
-                    "detail": res.detail,
-                    "trusted": false,
-                },
-            }));
+        if let Some(status) = self.settled.status(request_id) {
+            return Some(status);
         }
         if let Some(active) = self.active.get(request_id) {
             return Some(json!({
@@ -510,6 +480,8 @@ mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
     use std::collections::BTreeSet;
+
+    mod retention;
 
     fn sample_draft(rid: &str, source: &str, allow_sorry: bool) -> LeanPayload {
         LeanPayload {
