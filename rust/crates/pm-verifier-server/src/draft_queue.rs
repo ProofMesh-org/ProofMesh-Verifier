@@ -17,14 +17,26 @@ use pm_verifier_contract::protocol::{
     format_lease_id, ExecutionLease, FailureClass, Outcome, Receipt, Request,
 };
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    hash::Hash,
+};
 
 pub const MAX_DRAFT_JOBS: usize = 2_048;
+pub const MAX_DRAFT_DECLINED_TOMBSTONES: usize = 1_024;
 pub const DRAFT_TTL_SECS: u64 = 1_800;
 pub const DRAFT_MAX_ATTEMPTS: u32 = 3;
 const MAX_DECLINES_PER_WORKER_PER_JOB: u32 = 2;
+const MAX_TRACKED_WORKERS_PER_DRAFT: usize = 64;
+const MAX_TEMPORARY_DECLINES_PER_ATTEMPT: u32 = 8;
 const SAME_WORKER_RETRY_GRACE_SECS: u64 = 10;
 pub const FAILED_WORKER_BACKOFF_SECS: u64 = 30;
+
+fn insert_bounded<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, value: V) {
+    if map.len() < MAX_TRACKED_WORKERS_PER_DRAFT || map.contains_key(&key) {
+        map.insert(key, value);
+    }
+}
 
 pub fn contains_sorry_word(source: &str) -> bool {
     let bytes = source.as_bytes();
@@ -50,6 +62,7 @@ struct DraftJob {
     permanent_workers: HashMap<String, String>,
     retry_after: HashMap<String, u64>,
     decline_counts: HashMap<String, u32>,
+    temporary_declines: u32,
 }
 
 #[derive(Clone)]
@@ -88,7 +101,7 @@ impl DraftQueue {
             if let Some(a) = self.active.remove(&id) {
                 if a.job.attempts < DRAFT_MAX_ATTEMPTS {
                     let mut job = a.job;
-                    job.failed_workers.insert(a.lease.worker_id, now);
+                    insert_bounded(&mut job.failed_workers, a.lease.worker_id, now);
                     self.pending.push_front(job);
                 } else {
                     self.settled.record_timeout(a.job, a.lease.worker_id, now);
@@ -142,6 +155,7 @@ impl DraftQueue {
             permanent_workers: HashMap::new(),
             retry_after: HashMap::new(),
             decline_counts: HashMap::new(),
+            temporary_declines: 0,
         });
         Ok("enqueued")
     }
@@ -278,62 +292,12 @@ impl DraftQueue {
         Ok(())
     }
 
-    pub fn tracks_decline(&self, request: &str, lease: &str) -> bool {
+    pub fn tracks_decline(&self, request: &str, lease: &str, worker: &str, now: u64) -> bool {
         self.contains_active(request)
             || self
                 .declined
-                .contains_key(&(request.to_owned(), lease.to_owned()))
-    }
-
-    pub fn decline(
-        &mut self,
-        request_id: &str,
-        lease_id: &str,
-        worker_id: &str,
-        now: u64,
-        permanent: bool,
-    ) -> Result<(), ApiError> {
-        self.reap(now);
-        let replay_key = (request_id.to_owned(), lease_id.to_owned());
-        if self
-            .declined
-            .get(&replay_key)
-            .is_some_and(|(wid, expires)| wid == worker_id && *expires > now)
-        {
-            return Ok(());
-        }
-        let active = self
-            .active
-            .get(request_id)
-            .ok_or_else(|| ApiError::new(Code::CONFLICT, "stale_lease"))?;
-        if active.lease.lease_id != lease_id
-            || active.lease.worker_id != worker_id
-            || active.lease.expires_at <= now
-            || active.started
-            || active.config_id.is_none()
-        {
-            return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
-        }
-        let active = self.active.remove(request_id).unwrap();
-        let mut job = active.job;
-        job.attempts = job.attempts.saturating_sub(1);
-        let count = job.decline_counts.entry(worker_id.to_owned()).or_insert(0);
-        *count = count.saturating_add(1);
-        if permanent {
-            job.permanent_workers
-                .insert(worker_id.to_owned(), active.config_id.unwrap_or_default());
-        } else {
-            job.retry_after.insert(
-                worker_id.to_owned(),
-                now.saturating_add(SAME_WORKER_RETRY_GRACE_SECS),
-            );
-        }
-        self.pending.push_front(job);
-        self.declined.insert(
-            replay_key,
-            (worker_id.to_owned(), now.saturating_add(DRAFT_TTL_SECS)),
-        );
-        Ok(())
+                .get(&(request.to_owned(), worker.to_owned()))
+                .is_some_and(|(declined_lease, expires)| declined_lease == lease && *expires > now)
     }
 
     pub fn fetch_payload(
@@ -411,7 +375,7 @@ impl DraftQueue {
             && receipt.failure_class != Some(FailureClass::InvalidInput)
             && job.attempts < DRAFT_MAX_ATTEMPTS
         {
-            job.failed_workers.insert(worker_id.to_owned(), now);
+            insert_bounded(&mut job.failed_workers, worker_id.to_owned(), now);
             self.pending.push_back(job);
             return Ok((DraftCompleteOutcome::Requeued, config_id));
         }
@@ -470,6 +434,8 @@ impl DraftQueue {
             .count() as u64
     }
 }
+
+include!("draft_queue_decline_impl.rs");
 
 #[cfg(test)]
 mod tests {
@@ -990,5 +956,9 @@ mod tests {
             .unwrap();
         assert_eq!(w2_req.request_id, "draft-cap-1");
         assert_eq!(w2_lease.attempt, 1);
+    }
+
+    mod p1_fix_tests {
+        include!("draft_queue_p1_fix_tests.rs");
     }
 }

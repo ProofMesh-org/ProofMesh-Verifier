@@ -324,6 +324,7 @@ pub fn parse_worker_version(headers: &HeaderMap) -> Result<Option<String>, ApiEr
 
 #[derive(Default)]
 pub struct ClaimMetadata {
+    pub resource_mode: bool,
     pub display_name: Option<Option<String>>,
     pub worker_version: Option<String>,
 }
@@ -873,6 +874,7 @@ pub(crate) async fn claim_once_for_worker_locked(
     {
         return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
     }
+    let resource_mode = metadata.resource_mode;
     let modules = worker_lean_modules(headers)?;
     let generation = resource_config.as_ref().map(|(_, _, g)| *g);
     // Enforce active-lease admission cap per worker across compat, draft,
@@ -904,10 +906,8 @@ pub(crate) async fn claim_once_for_worker_locked(
         return Ok(None);
     }
     let t = now();
-    // Only /v1/resource-claim can bind a lease to capacity. Legacy /claim
-    // remains completable without /v1/start, while queue eligibility still
-    // rejects permanent exclusions whose config cannot be proven changed.
-
+    // Both endpoints honor negotiated capacity. Only /v1/resource-claim
+    // waits for an explicit /v1/start and advertises verified modules.
     // 1. Reap, touch, check cooldown, and issue synthetic Probe or Canary first.
     let (cooling, synthetic_job, trusted_eligible) = {
         let mut reg = cfg.registry.lock().unwrap();
@@ -918,7 +918,7 @@ pub(crate) async fn claim_once_for_worker_locked(
         if generation.is_some_and(|g| !w.accepts_generation(g, t)) {
             return Ok(None);
         }
-        if resource_config.is_some() {
+        if resource_mode {
             w.verified_modules = modules.clone();
         } else {
             w.verified_modules.clear();
@@ -971,7 +971,7 @@ pub(crate) async fn claim_once_for_worker_locked(
             let w = reg.workers.get_mut(&identity.worker_id).unwrap();
             // Legacy claims start immediately. Snapshot capacity for both protocols
             // so an in-flight legacy probe cannot grant readiness across a switch.
-            job.started = resource_config.is_none();
+            job.started = !resource_mode;
             job.config_id.clone_from(&w.capacity_config_id);
             w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
             job.claimed = true;
@@ -1063,8 +1063,7 @@ pub(crate) async fn claim_once_for_worker_locked(
                             return false;
                         }
                         if !job.required_modules.is_empty()
-                            && (trusted_resource_config.is_none()
-                                || !job.required_modules.is_subset(&modules))
+                            && (!resource_mode || !job.required_modules.is_subset(&modules))
                         {
                             return false;
                         }
@@ -1106,6 +1105,9 @@ pub(crate) async fn claim_once_for_worker_locked(
                     };
                     if let Some((config_id, _, _)) = &trusted_resource_config {
                         q.enable_resources(&lease, config_id)?;
+                        if !resource_mode {
+                            q.start_execution(&lease.request_id, &lease.lease_id, &wid, t)?;
+                        }
                     }
                     let job = q.status(&lease.request_id)?.request;
                     if job.capability != c.cap || job.environment_id != c.environment {
@@ -1172,7 +1174,7 @@ pub(crate) async fn claim_once_for_worker_locked(
             }) {
                 return Ok(None);
             }
-            dq.claim_with_resources_and_cap(
+            if let Some((request, lease, payload)) = dq.claim_with_resources_and_cap(
                 &identity.worker_id,
                 supports_allow_sorry,
                 resource_config.as_ref().map(|(id, _, _)| id.as_str()),
@@ -1180,8 +1182,14 @@ pub(crate) async fn claim_once_for_worker_locked(
                 t,
                 cfg.lease_ttl_secs,
                 admission_cap,
-            )
-            .map(|res| (res, t))
+            ) {
+                if !resource_mode && resource_config.is_some() {
+                    dq.start(&request.request_id, &lease.lease_id, &identity.worker_id, t)?;
+                }
+                Some(((request, lease, payload), t))
+            } else {
+                None
+            }
         };
         if let Some(((request, lease, payload), claimed_at)) = draft_claimed {
             let mut reg = cfg.registry.lock().unwrap();
@@ -1252,11 +1260,7 @@ async fn claim_inner(
 
     if !resource_mode {
         let reg = cfg.registry.lock().unwrap();
-        if reg.workers.get(&identity.worker_id).is_some_and(|w| {
-            w.capacity_config_id.is_some()
-                && w.capacity_expires_at > now()
-                && w.capacity_available_slots == 0
-        }) {
+        if reg.capacity_paused_for(&identity.worker_id, now()) {
             return Err(ApiError::new(Code::CONFLICT, "capacity_paused"));
         }
     }
@@ -1264,7 +1268,7 @@ async fn claim_inner(
     // Only legacy clients may receive a transitional binding.
     if !resource_mode {
         let mut reg = cfg.registry.lock().unwrap();
-        if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+        if let Some(w) = reg.compat_worker_mut(&identity.worker_id, now()) {
             if let Some(binding) = w.compat.as_mut() {
                 if binding.claimed {
                     return Err(ApiError::new(Code::CONFLICT, "already_claimed"));
@@ -1398,6 +1402,9 @@ async fn claim_inner(
                 w.capacity_mathlib,
                 generation,
             ))
+        } else if !resource_mode {
+            let reg = cfg.registry.lock().unwrap();
+            reg.live_resource_config_for(&identity.worker_id, now())
         } else {
             None
         };
@@ -1419,6 +1426,7 @@ async fn claim_inner(
             &headers,
             supports_allow_sorry,
             ClaimMetadata {
+                resource_mode,
                 display_name: display_name.take(),
                 worker_version: worker_version.take(),
             },
@@ -1630,7 +1638,7 @@ async fn decline_resources(
     }
     if cfg.supports_draft_queue() {
         let mut dq = cfg.draft_queue.lock().unwrap();
-        if dq.tracks_decline(&r.request_id, &r.lease_id) {
+        if dq.tracks_decline(&r.request_id, &r.lease_id, &identity.worker_id, t) {
             dq.decline(
                 &r.request_id,
                 &r.lease_id,

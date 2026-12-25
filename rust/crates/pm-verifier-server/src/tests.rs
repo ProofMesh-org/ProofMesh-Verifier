@@ -4823,7 +4823,6 @@ async fn runner_v1_enqueue_dispatch_on_mathlib_false_worker_payload_and_cleanup(
     )
     .await;
     assert_eq!(code, Code::CONFLICT);
-
     // Start + complete removes runner sidecar from disk.
     let sidecar = td.path().join("runner_payloads").join(format!(
         "{}.json",
@@ -5007,3 +5006,4 @@ async fn dedicated_l1_glue_queue_disables_l1_pool_and_draft_queue() {
     assert_eq!(code, Code::OK);
     assert_eq!(ok["status"], "enqueued");
 }
+include!("verifier_p1_fix_tests.rs");
