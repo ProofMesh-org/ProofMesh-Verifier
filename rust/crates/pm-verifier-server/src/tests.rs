@@ -410,30 +410,26 @@ async fn queue_error_http_status_mapping_and_receipt_key_rotation() {
     );
 
     let td = tempfile::tempdir().unwrap();
-    let router_v1 = build_router(static_test_app(td.path(), KEY_V1, Some("key-v1")));
-    let job1 = sample_job("rot-job-1", 'a');
-    let (code, _, _) = send_json(
-        &router_v1,
-        Method::POST,
-        "/v1/enqueue",
-        Some(HOST_TOKEN),
-        Some(job1.clone()),
-    )
-    .await;
-    assert_eq!(code, Code::OK);
+    let router = build_router(static_test_app(td.path(), KEY_V1, Some("key-v1")));
+    for id in ["rot-job-1", "waiting"] {
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/enqueue",
+            Some(HOST_TOKEN),
+            Some(sample_job(id, 'a')),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
 
-    let (code, _, claimed) = send_json(
-        &router_v1,
-        Method::POST,
-        "/v1/claim",
-        Some(WORKER_TOKEN),
-        None,
-    )
-    .await;
+    let (code, _, claimed) =
+        send_json(&router, Method::POST, "/v1/claim", Some(WORKER_TOKEN), None).await;
     assert_eq!(code, Code::OK);
+    assert_eq!(claimed["request"]["request_id"], "rot-job-1");
     let receipt1 = make_receipt(&claimed, "passed", None);
     let (code, _, _) = send_json(
-        &router_v1,
+        &router,
         Method::POST,
         "/v1/complete",
         Some(WORKER_TOKEN),
@@ -442,8 +438,11 @@ async fn queue_error_http_status_mapping_and_receipt_key_rotation() {
     .await;
     assert_eq!(code, Code::OK);
 
-    // Rotate key on restart; original signed receipt retains key-v1 signature.
-    let router_v2 = build_router(static_test_app(td.path(), KEY_V2, Some("key-v2")));
+    // Prune above the target after restart and key rotation, before Host's first read.
+    let mut cfg = static_test_app(td.path(), KEY_V2, Some("key-v2"));
+    Arc::get_mut(&mut cfg).unwrap().max_retained_jobs = 1;
+    prune_settled_queue_entries(&cfg).await;
+    let router_v2 = build_router(cfg);
     let (code, headers, status) = send_json(
         &router_v2,
         Method::POST,
@@ -1284,7 +1283,6 @@ async fn t7_t8_compat_draft_plan_and_queue_prune_completed() {
         .unwrap()
         .starts_with("draft-"));
 
-    // Verify QueueState::prune_completed removes old settled jobs while keeping active jobs.
     let mut q = pm_verifier_contract::queue::QueueState::default();
     let policy = pm_verifier_contract::queue::TrustPolicy::with_trusted_executor("w1").unwrap();
     for i in 1..=5 {
@@ -1318,7 +1316,8 @@ async fn t7_t8_compat_draft_plan_and_queue_prune_completed() {
             q.complete(rec, &policy, 100 + i).unwrap();
         }
     }
-    let pruned = q.prune_completed(200, 1000, 3);
+    assert!(q.prune_completed(200, 1000, 3).is_empty());
+    let pruned = q.prune_completed(200, 98, 3);
     assert_eq!(pruned, vec!["prune-1".to_owned(), "prune-2".to_owned()]);
     assert_eq!(q.jobs.len(), 3);
     assert_eq!(q.receipts.len(), 1);

@@ -50,6 +50,92 @@ fn sample_request(request_id: &str, capability: &str) -> Request {
 }
 
 #[test]
+fn fresh_receipt_survives_backlog_pruning_and_restart() {
+    const TARGET: usize = 3_072;
+    const TTL: u64 = 86_400;
+    let policy = TrustPolicy::with_trusted_executor("worker").unwrap();
+    for backlog in [TARGET, TARGET + 1, 4_096] {
+        let dir = TempDir::new("retention");
+        let store = QueueStore::in_state_dir(&dir.path);
+        let first = sample_request("first", "lean4:l1");
+        let receipt = store
+            .transact(|q| {
+                q.enqueue(first.clone())?;
+                for i in 1..backlog {
+                    q.enqueue(sample_request(&format!("waiting-{i}"), "lean4:l1"))?;
+                }
+                let lease = q.claim("worker", &[], 100, 60)?.unwrap();
+                let receipt = Receipt::from_request_and_lease(
+                    &first,
+                    &lease,
+                    Outcome::Passed,
+                    None,
+                    true,
+                    None,
+                );
+                q.complete(receipt.clone(), &policy, 101)?;
+                Ok(receipt)
+            })
+            .unwrap();
+
+        let restarted = QueueStore::in_state_dir(&dir.path);
+        let admission = restarted.transact(|q| {
+            assert!(q.prune_completed(102, TTL, TARGET).is_empty(), "{backlog}");
+            q.enqueue(sample_request("next", "lean4:l1"))
+        });
+        if backlog == 4_096 {
+            assert_eq!(admission, Err(QueueError::CapacityExceeded("jobs")));
+        } else {
+            assert!(matches!(admission, Ok(EnqueueResult::Enqueued { .. })));
+        }
+        restarted
+            .transact(|q| {
+                assert!(q.prune_completed(100 + TTL, TTL, TARGET).is_empty());
+                assert_eq!(q.status("first")?.receipt, Some(receipt));
+                assert!(matches!(q.enqueue(first)?, EnqueueResult::Replayed { .. }));
+                assert_eq!(q.prune_completed(101 + TTL, TTL, TARGET), ["first"]);
+                assert!(!q.receipts.contains_key("first"));
+                assert_eq!(q.status("waiting-1")?.state, JobState::Queued);
+                q.enqueue(sample_request("after-expiry", "lean4:l1"))
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn retention_counts_only_settled_jobs_and_uses_finish_time() {
+    let mut q = QueueState::new(1).unwrap();
+    for id in ["slow", "timeout", "running", "waiting"] {
+        q.enqueue(sample_request(id, "lean4:l1")).unwrap();
+    }
+    let slow = q.claim("worker", &[], 100, 60).unwrap().unwrap();
+    q.claim("other", &[], 101, 1).unwrap().unwrap();
+    assert_eq!(q.reap_expired(102).unwrap().exhausted, ["timeout"]);
+    q.claim("other", &[], 103, 60).unwrap().unwrap();
+    let receipt = Receipt::from_request_and_lease(
+        &sample_request("slow", "lean4:l1"),
+        &slow,
+        Outcome::Passed,
+        None,
+        true,
+        None,
+    );
+    let policy = TrustPolicy::with_trusted_executor("worker").unwrap();
+    q.complete(receipt, &policy, 110).unwrap();
+
+    // Even settled history above the target cannot shorten a nonzero TTL.
+    assert!(q.prune_completed(111, 10, 1).is_empty());
+    let mut count_only = q.clone();
+    assert_eq!(count_only.prune_completed(111, 0, 1), ["timeout"]);
+    assert!(count_only.prune_completed(111, 0, 1).is_empty());
+    assert_eq!(q.prune_completed(112, 10, 1), ["timeout"]);
+    assert_eq!(q.prune_completed(120, 10, 1), ["slow"]);
+    assert_eq!(q.status("running").unwrap().state, JobState::Leased);
+    assert_eq!(q.status("waiting").unwrap().state, JobState::Queued);
+    q.validate_invariants().unwrap();
+}
+
+#[test]
 fn max_len_ids_and_colon_separators_never_overflow_or_hijack_renew() {
     let mut queue = QueueState::default();
 

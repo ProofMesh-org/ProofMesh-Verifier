@@ -1073,34 +1073,33 @@ impl QueueState {
         })
     }
 
-    /// Prune settled (`Completed` / `Exhausted`) jobs older than `retention_secs`
-    /// or beyond `max_retained` total jobs (oldest `enqueue_seq` first). Never
-    /// removes active `Queued` or `Leased` entries. Returns pruned `request_id`s
-    /// so callers can clean up sidecar files after persistence commits.
+    /// Keep settled jobs for the full `retention_secs` after their last attempt.
+    /// The Host does not acknowledge consumption, so a full queue must refuse new
+    /// work before evicting unexpired results. With time expiry disabled (zero),
+    /// keep the latest `max_retained` settled jobs. Return IDs for sidecar cleanup.
     pub fn prune_completed(
         &mut self,
         now: u64,
         retention_secs: u64,
         max_retained: usize,
     ) -> Vec<String> {
-        let mut settled: Vec<(u64, u64, String)> = self
+        let mut candidates: Vec<_> = self
             .jobs
             .values()
             .filter(|job| matches!(job.state, JobState::Completed | JobState::Exhausted))
-            .map(|job| {
+            .filter_map(|job| {
                 let finished_at = job.attempt_history.last().map_or(0, |a| a.recorded_at);
-                (job.enqueue_seq, finished_at, job.request.request_id.clone())
+                (now.saturating_sub(finished_at) >= retention_secs)
+                    .then(|| (finished_at, job.enqueue_seq, job.request.request_id.clone()))
             })
             .collect();
-        settled.sort_by_key(|(seq, _, _)| *seq);
+        candidates.sort_unstable();
+        if retention_secs == 0 {
+            candidates.truncate(candidates.len().saturating_sub(max_retained));
+        }
 
-        let mut pruned = Vec::new();
-        for (_, finished_at, request_id) in settled {
-            let expired = retention_secs > 0 && now.saturating_sub(finished_at) >= retention_secs;
-            let over_cap = self.jobs.len() > max_retained;
-            if !expired && !over_cap {
-                continue;
-            }
+        let mut pruned = Vec::with_capacity(candidates.len());
+        for (_, _, request_id) in candidates {
             self.jobs.remove(&request_id);
             self.receipts.remove(&request_id);
             pruned.push(request_id);

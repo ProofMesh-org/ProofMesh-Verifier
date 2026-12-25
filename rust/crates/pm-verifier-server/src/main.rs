@@ -656,7 +656,7 @@ async fn run() -> Result<(), StartupError> {
         );
     }
 
-    // Background periodic pruner to keep queue.json well below 4096 entries.
+    // Periodically reclaim expired results even when no new jobs arrive.
     let prune_cfg = loaded.cfg.clone();
     let prune_stop = shutdown.clone();
     tokio::spawn(async move {
