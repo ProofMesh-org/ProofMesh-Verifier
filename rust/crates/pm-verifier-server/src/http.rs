@@ -1701,6 +1701,15 @@ async fn complete(
     if r.capability != cfg.cap {
         return Err(ApiError::new(Code::FORBIDDEN, "scope_mismatch"));
     }
+    // `not_run` is the offline protocol tool's "未执行" marker (it cannot be trusted).
+    // A trusted queue must only settle real execution outcomes: accepting it here
+    // would burn an attempt, close the job as Completed, and mint an HMAC-signed
+    // receipt for work that never ran. Workers report execution failures as
+    // infra_fault (+ failure_class) instead, which the queue requeues while budget
+    // remains. DraftQueue rejects `not_run` the same way.
+    if r.outcome == Outcome::NotRun {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_receipt"));
+    }
 
     // Mandatory fresh PAT re-verification right before HMAC signing so a
     // revoked or demoted PAT can NEVER mint a signed acceptance receipt.

@@ -61,6 +61,7 @@ PM_VERIFY_TOOLKIT_REPO=/srv/goldbach-proofs
 - **租约过期回收**：活跃租约到达 `expires_at <= now` 后，会在下一次 `claim` / `resource-claim`（离线队列还支持 `POST /v1/reap`）触发 `reap_expired`，在 `attempt_history` 追加一条 `infra_fault` / `timeout`（`detail="lease_expired"`）：未达 `max_attempts` 回到 `queued` 换发新 `epoch` 与 `lease_id`，达到 `max_attempts` 进入终态 `exhausted`。
 - **执行前资源退回（不消耗尝试次数）**：在 `POST /v1/start` 之前调用 `POST /v1/decline` 会回退 `attempts` 并将任务放回 `queued`；`reason="temporary"` 对该 Worker 退避 `30` 秒，`reason="permanent"` 排除该 Worker 的当前 `config_id`（直至配置指纹变化）。已调用 `POST /v1/start` 后不得再 `decline`，执行期故障一律走回执。
 - **终态与幂等边界**：`passed`、`failed`（`proof_rejected`）、离线 `not_run` 及达到 `max_attempts` 的 `infra_fault` 回执均为终态 `completed`；`exhausted` **仅**由持久队列租约过期达到上限产生，没有回执，不等同于证明失败。同回执重放返回 `replayed`，同请求提交不同回执返回 `409 receipt_conflict`，旧租约/旧 `epoch` 返回 `409 stale_lease`。
+- **受信队列不接受 `not_run`**：`POST /v1/complete` 收到 `outcome="not_run"` 返回 `400 invalid_receipt`，不改任务状态、不写回执也不签名（`pm-verifier-server` 只在真实执行结果上结算）。`not_run` 只属于离线协议工具（`pm-verifier-contract serve`）；执行端未能运行时上报 `infra_fault` 加对应 `failure_class`，按上面的尝试预算重排。草稿队列同样拒绝 `not_run`。
 - **结算记录清理**：`pm-verifier-server` 每 `600` 秒后台清理一次已结算条目（入队达到保留阈值时也会触发），按 `PM_VERIFY_RETENTION_SECS`（默认 `86400` 秒，上限 365 天）与 `3072` 条保留上限（低于 `queue.json` 的 `4096` 硬上限）只回收 `completed` / `exhausted`，绝不删除 `queued` / `leased`。
 
 ### 内存草稿队列（`lean4:l1-draft`，仅统一 L1 池启用）
