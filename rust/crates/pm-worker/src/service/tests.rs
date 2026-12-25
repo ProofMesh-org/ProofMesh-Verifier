@@ -1649,6 +1649,33 @@ echo 'ProofMeshSelfcheckLean:4.36.0'
         "{:?}",
         res.detail
     );
+
+    // An undeclared missing import remains a proof/input rejection. It must
+    // not trigger environment retry merely because Lean reports an unknown
+    // module prefix.
+    let unknown_source = "import Missing.Module\ntheorem goal : True := by trivial\n";
+    let unknown_req = Request {
+        content_sha256: hex::encode(Sha256::digest(unknown_source.as_bytes())),
+        ..req.clone()
+    };
+    let unknown_plan = LeanPlan {
+        request: unknown_req.clone(),
+        source: unknown_source.into(),
+        signatures: vec!["theorem goal : True".into()],
+        allowed_imports: BTreeSet::from(["Missing.Module".into()]),
+        required_modules: BTreeSet::new(),
+        ..plan()
+    };
+    let res = dispatch_plan(Plan::Lean(unknown_plan), &unknown_req, &cfg, &stop);
+    assert_eq!(
+        (res.outcome, res.failure, res.withdraw_modules),
+        (
+            Outcome::Failed,
+            Some(FailureClass::ProofRejected),
+            BTreeSet::new()
+        )
+    );
+
     // Source-specific guard EnvFault (@[simp]) must not withdraw healthy modules.
     let simp_source = "import Toy.Base\n-- @[simp]\ntheorem goal : True := by trivial\n";
     let simp_req = Request {
