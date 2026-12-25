@@ -12,7 +12,7 @@ use crate::{
         acquire_worker_dispatch, claim_once_for_worker_locked, now, parse_worker_version,
         worker_enroll, ApiError, App, ClaimMetadata, ClaimedDispatch, ClaimedKind,
     },
-    registry::{CompatBinding, CompatTarget},
+    registry::{ClaimCapacityState, CompatBinding, CompatTarget},
 };
 use axum::{
     extract::State,
@@ -85,6 +85,15 @@ pub async fn draft_plan(
         let Some(w) = reg.touch(&identity, t) else {
             return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_workers"));
         };
+        match w.claim_capacity_state(t) {
+            ClaimCapacityState::Legacy => {}
+            ClaimCapacityState::Paused => {
+                return Err(ApiError::new(Code::CONFLICT, "capacity_paused"));
+            }
+            ClaimCapacityState::Live { .. } | ClaimCapacityState::Expired => {
+                return Err(ApiError::new(Code::CONFLICT, "capacity_required"));
+            }
+        }
         w.client_sets_memory_mb = client_sets_memory_mb;
         if client_sets_memory_mb {
             w.send_memory_mb = false;

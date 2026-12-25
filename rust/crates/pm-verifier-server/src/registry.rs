@@ -3,6 +3,8 @@
 
 mod claim;
 
+pub use claim::{ClaimCapacityState, ResolvedClaimConfig};
+
 use crate::{
     auth::WorkerIdentity,
     canary::{CanaryEngine, CanaryKind},

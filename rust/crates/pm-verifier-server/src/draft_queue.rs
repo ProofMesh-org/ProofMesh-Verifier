@@ -32,9 +32,12 @@ const MAX_TEMPORARY_DECLINES_PER_ATTEMPT: u32 = 8;
 const SAME_WORKER_RETRY_GRACE_SECS: u64 = 10;
 pub const FAILED_WORKER_BACKOFF_SECS: u64 = 30;
 
-fn insert_bounded<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, value: V) {
+fn insert_bounded<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, value: V) -> bool {
     if map.len() < MAX_TRACKED_WORKERS_PER_DRAFT || map.contains_key(&key) {
         map.insert(key, value);
+        true
+    } else {
+        false
     }
 }
 

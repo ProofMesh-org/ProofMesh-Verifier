@@ -30,21 +30,27 @@ impl DraftQueue {
         }
         let active = self.active.remove(request_id).unwrap();
         let mut job = active.job;
-        if permanent {
-            job.attempts = job.attempts.saturating_sub(1);
-        }
-        if let Some(count) = job.decline_counts.get_mut(worker_id) {
+        let tracked_decline = if let Some(count) = job.decline_counts.get_mut(worker_id) {
             *count = count.saturating_add(1);
+            true
         } else if job.decline_counts.len() < MAX_TRACKED_WORKERS_PER_DRAFT {
             job.decline_counts.insert(worker_id.to_owned(), 1);
-        }
-        let mut settle = false;
+            true
+        } else {
+            false
+        };
+        let mut settle_detail: Option<&'static str> = None;
         if permanent {
-            insert_bounded(
+            let tracked_permanent = insert_bounded(
                 &mut job.permanent_workers,
                 worker_id.to_owned(),
                 active.config_id.unwrap_or_default(),
             );
+            if tracked_permanent && tracked_decline {
+                job.attempts = job.attempts.saturating_sub(1);
+            } else {
+                settle_detail = Some("no compatible verifier worker available");
+            }
         } else {
             let next_temporary_declines = job.temporary_declines.saturating_add(1);
             insert_bounded(
@@ -54,22 +60,21 @@ impl DraftQueue {
             );
             if next_temporary_declines >= MAX_TEMPORARY_DECLINES_PER_ATTEMPT {
                 job.temporary_declines = 0;
-                if job.attempts.saturating_add(1) >= DRAFT_MAX_ATTEMPTS {
-                    job.attempts = DRAFT_MAX_ATTEMPTS;
-                    settle = true;
+                if job.attempts >= DRAFT_MAX_ATTEMPTS {
+                    settle_detail = Some("draft temporary decline budget exhausted");
                 }
             } else {
                 job.temporary_declines = next_temporary_declines;
                 job.attempts = job.attempts.saturating_sub(1);
             }
         }
-        if settle {
+        if let Some(detail) = settle_detail {
             self.settled.record(
                 job,
                 worker_id.to_owned(),
                 Outcome::InfraFault,
                 Some(FailureClass::ResourceLimit),
-                Some("draft temporary decline budget exhausted".into()),
+                Some(detail.into()),
                 None,
                 None,
                 now,

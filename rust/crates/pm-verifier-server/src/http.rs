@@ -16,7 +16,10 @@ use crate::{
         MAX_RUNNER_PAYLOAD_BYTES,
     },
     quarantine::{trigger_host_quarantine_notify, QuarantineRecord, QuarantineStore},
-    registry::{is_worker_fault, CompatTarget, SyntheticKind, WorkerRegistry, WorkerState},
+    registry::{
+        is_worker_fault, ClaimCapacityState, CompatTarget, ResolvedClaimConfig, SyntheticKind,
+        WorkerRegistry, WorkerState,
+    },
     signing::ReceiptSigner,
 };
 use axum::{
@@ -877,9 +880,8 @@ pub(crate) async fn claim_once_for_worker_locked(
     let resource_mode = metadata.resource_mode;
     let modules = worker_lean_modules(headers)?;
     let generation = resource_config.as_ref().map(|(_, _, g)| *g);
-    // Enforce active-lease admission cap per worker across compat, draft,
-    // and durable trusted queues (1 for legacy /v1/claim, admission_slots for
-    // /v1/resource-claim, bounded to max_slots <= 64).
+    // Count active leases across queues. Workers without a capacity report
+    // get one slot. Both claim endpoints honor the reported slot limit.
     let worker = identity.worker_id.clone();
     if !allow_compat_binding
         && cfg
@@ -915,8 +917,12 @@ pub(crate) async fn claim_once_for_worker_locked(
         let Some(w) = reg.touch(identity, t) else {
             return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_workers"));
         };
-        if generation.is_some_and(|g| !w.accepts_generation(g, t)) {
-            return Ok(None);
+        if !w.accepts_claim_generation(generation, t) {
+            return if generation.is_none() && w.capacity_paused(t) {
+                Err(ApiError::new(Code::CONFLICT, "capacity_paused"))
+            } else {
+                Ok(None)
+            };
         }
         if resource_mode {
             w.verified_modules = modules.clone();
@@ -1037,14 +1043,14 @@ pub(crate) async fn claim_once_for_worker_locked(
                     }) {
                         return Ok((None, false));
                     }
-                    if generation.is_some_and(|g| {
-                        !c.registry
-                            .lock()
-                            .unwrap()
-                            .workers
-                            .get(&wid)
-                            .is_some_and(|w| w.accepts_generation(g, t))
-                    }) {
+                    if !c
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .workers
+                        .get(&wid)
+                        .is_some_and(|w| w.accepts_claim_generation(generation, t))
+                    {
                         return Ok((None, false));
                     }
                     let submitters = if !is_static && !c.allow_self_verify {
@@ -1164,14 +1170,14 @@ pub(crate) async fn claim_once_for_worker_locked(
         let draft_claimed = {
             let mut dq = cfg.draft_queue.lock().unwrap();
             let t = now();
-            if generation.is_some_and(|g| {
-                !cfg.registry
-                    .lock()
-                    .unwrap()
-                    .workers
-                    .get(&identity.worker_id)
-                    .is_some_and(|w| w.accepts_generation(g, t))
-            }) {
+            if !cfg
+                .registry
+                .lock()
+                .unwrap()
+                .workers
+                .get(&identity.worker_id)
+                .is_some_and(|w| w.accepts_claim_generation(generation, t))
+            {
                 return Ok(None);
             }
             if let Some((request, lease, payload)) = dq.claim_with_resources_and_cap(
@@ -1258,33 +1264,37 @@ async fn claim_inner(
     let mut display_name = claim_display_name(&headers, &identity)?;
     let mut worker_version = parse_worker_version(&headers)?;
 
-    if !resource_mode {
-        let reg = cfg.registry.lock().unwrap();
-        if reg.capacity_paused_for(&identity.worker_id, now()) {
-            return Err(ApiError::new(Code::CONFLICT, "capacity_paused"));
-        }
-    }
-
-    // Only legacy clients may receive a transitional binding.
+    // Legacy /v1/claim enforces reported capacity and only serves compat
+    // bindings to pre-capacity workers.
     if !resource_mode {
         let mut reg = cfg.registry.lock().unwrap();
-        if let Some(w) = reg.compat_worker_mut(&identity.worker_id, now()) {
-            if let Some(binding) = w.compat.as_mut() {
-                if binding.claimed {
-                    return Err(ApiError::new(Code::CONFLICT, "already_claimed"));
+        let t = now();
+        match reg.claim_capacity_state_for(&identity.worker_id, t) {
+            ClaimCapacityState::Paused => {
+                return Err(ApiError::new(Code::CONFLICT, "capacity_paused"));
+            }
+            ClaimCapacityState::Expired => return Ok(Json(Value::Null)),
+            ClaimCapacityState::Live { .. } => {}
+            ClaimCapacityState::Legacy => {
+                if let Some(w) = reg.compat_worker_mut(&identity.worker_id) {
+                    if let Some(binding) = w.compat.as_mut() {
+                        if binding.claimed {
+                            return Err(ApiError::new(Code::CONFLICT, "already_claimed"));
+                        }
+                        binding.claimed = true;
+                        w.last_seen = t;
+                        if let Some(name) = display_name.take() {
+                            w.display_name = name;
+                        }
+                        if let Some(version) = worker_version.take() {
+                            w.worker_version = Some(version);
+                        }
+                        return Ok(Json(json!({
+                            "request": binding.wire_request(),
+                            "lease": binding.wire_lease(),
+                        })));
+                    }
                 }
-                binding.claimed = true;
-                w.last_seen = now();
-                if let Some(name) = display_name.take() {
-                    w.display_name = name;
-                }
-                if let Some(version) = worker_version.take() {
-                    w.worker_version = Some(version);
-                }
-                return Ok(Json(json!({
-                    "request": binding.wire_request(),
-                    "lease": binding.wire_lease(),
-                })));
             }
         }
     }
@@ -1325,7 +1335,7 @@ async fn claim_inner(
             _long_poll_permit = Some(permit);
         }
         w.capacity_claimed = true;
-        let poll = (w.capacity_generation, Arc::clone(&w.capacity_notify));
+        let poll = (Some(w.capacity_generation), Arc::clone(&w.capacity_notify));
         drop(registry);
         if _long_poll_permit.is_some() {
             _worker_lp_guard = Some(WorkerLongPollGuard {
@@ -1334,33 +1344,34 @@ async fn claim_inner(
             });
         }
         Some(poll)
-    } else {
-        if wait_secs > 0 {
-            let mut registry = cfg.registry.lock().unwrap();
-            let t = now();
-            registry.reap(t);
-            let Some(w) = registry.touch(&identity, t) else {
-                return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_workers"));
-            };
-            if w.long_poll_active >= 1 {
-                return Err(ApiError::new(
-                    Code::TOO_MANY_REQUESTS,
-                    "long_poll_in_flight",
-                ));
-            }
-            let permit = cfg
-                .long_poll_slots
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| ApiError::new(Code::TOO_MANY_REQUESTS, "long_poll_saturated"))?;
-            w.long_poll_active = w.long_poll_active.saturating_add(1);
-            _long_poll_permit = Some(permit);
-            drop(registry);
-            _worker_lp_guard = Some(WorkerLongPollGuard {
-                cfg: cfg.clone(),
-                worker_id: identity.worker_id.clone(),
-            });
+    } else if wait_secs > 0 {
+        let mut registry = cfg.registry.lock().unwrap();
+        let t = now();
+        registry.reap(t);
+        let Some(w) = registry.touch(&identity, t) else {
+            return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_workers"));
+        };
+        if w.long_poll_active >= 1 {
+            return Err(ApiError::new(
+                Code::TOO_MANY_REQUESTS,
+                "long_poll_in_flight",
+            ));
         }
+        let permit = cfg
+            .long_poll_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ApiError::new(Code::TOO_MANY_REQUESTS, "long_poll_saturated"))?;
+        w.long_poll_active = w.long_poll_active.saturating_add(1);
+        _long_poll_permit = Some(permit);
+        let notify = Arc::clone(&w.capacity_notify);
+        drop(registry);
+        _worker_lp_guard = Some(WorkerLongPollGuard {
+            cfg: cfg.clone(),
+            worker_id: identity.worker_id.clone(),
+        });
+        Some((None, notify))
+    } else {
         None
     };
     let supports_allow_sorry = worker_supports_allow_sorry(&headers, &identity);
@@ -1382,31 +1393,15 @@ async fn claim_inner(
         if capacity_poll.is_some() {
             capacity_notified.as_mut().enable();
         }
-        let resource_config = if let Some((generation, _)) = capacity_poll.as_ref() {
-            let generation = *generation;
-            let reg = cfg.registry.lock().unwrap();
-            let w = reg
-                .workers
-                .get(&identity.worker_id)
-                .ok_or_else(|| ApiError::new(Code::CONFLICT, "capacity_required"))?;
-            if generation != w.capacity_generation {
-                return Ok(Json(Value::Null));
-            }
-            if w.capacity_expires_at <= now() || w.capacity_available_slots == 0 {
-                return Err(ApiError::new(Code::CONFLICT, "capacity_required"));
-            }
-            Some((
-                w.capacity_config_id
-                    .clone()
-                    .ok_or_else(|| ApiError::new(Code::CONFLICT, "capacity_required"))?,
-                w.capacity_mathlib,
-                generation,
-            ))
-        } else if !resource_mode {
-            let reg = cfg.registry.lock().unwrap();
-            reg.live_resource_config_for(&identity.worker_id, now())
-        } else {
-            None
+        let resource_gen = capacity_poll.as_ref().and_then(|(g, _)| *g);
+        let resource_config = match cfg.registry.lock().unwrap().resolve_claim_config(
+            &identity.worker_id,
+            resource_gen,
+            now(),
+        ) {
+            ResolvedClaimConfig::Ready(rc) => rc,
+            ResolvedClaimConfig::Idle => return Ok(Json(Value::Null)),
+            ResolvedClaimConfig::Conflict(msg) => return Err(ApiError::new(Code::CONFLICT, msg)),
         };
         // Register before scanning so queue/requeue broadcasts cannot be
         // lost between the scan and the long-poll wait.

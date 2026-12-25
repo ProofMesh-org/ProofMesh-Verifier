@@ -2948,8 +2948,7 @@ async fn declared_modules_preserve_anti_self_and_legacy_plan_is_unaware() {
     let cfg = unified_test_app(td.path(), spawn_mock_host(state).await, 0, false);
     let internal = build_internal_router(cfg.clone());
     let worker = build_worker_router(cfg);
-    for token in [alice, bob] {
-        let probe = claim_as(&worker, token, &[], Code::OK).await;
+    let complete_probe = async |token: &str, probe: Value| {
         assert!(probe["request"]["request_id"]
             .as_str()
             .unwrap()
@@ -2963,7 +2962,11 @@ async fn declared_modules_preserve_anti_self_and_legacy_plan_is_unaware() {
         )
         .await;
         assert_eq!(code, Code::OK);
-    }
+    };
+    let (code, _, probe) = send_json(&worker, Method::POST, "/v1/claim", Some(bob), None).await;
+    assert_eq!(code, Code::OK);
+    complete_probe(bob, probe).await;
+
     let mut payload = sample_lean_payload(
         "self-module-job",
         "lean4:l1",
@@ -2981,17 +2984,7 @@ async fn declared_modules_preserve_anti_self_and_legacy_plan_is_unaware() {
     )
     .await;
     assert_eq!(code, Code::OK);
-    let alice_id = pat_worker_id(alice);
-    let bob_id = pat_worker_id(bob);
-    assert!(claim_as(
-        &worker,
-        alice,
-        &module_headers(&alice_id, "Mathlib"),
-        Code::OK
-    )
-    .await
-    .is_null());
-    assert!(claim_as(&worker, bob, &[], Code::OK).await.is_null());
+    let (alice_id, bob_id) = (pat_worker_id(alice), pat_worker_id(bob));
     let headers = module_headers(&bob_id, "Mathlib");
     let (code, _, _) = send_req(
         &worker,
@@ -3003,6 +2996,16 @@ async fn declared_modules_preserve_anti_self_and_legacy_plan_is_unaware() {
     )
     .await;
     assert_eq!(code, Code::NO_CONTENT);
+
+    // Reporting capacity requires each worker to pass a probe for that configuration.
+    for token in [alice, bob] {
+        complete_probe(token, claim_as(&worker, token, &[], Code::OK).await).await;
+    }
+    let alice_hdrs = module_headers(&alice_id, "Mathlib");
+    assert!(claim_as(&worker, alice, &alice_hdrs, Code::OK)
+        .await
+        .is_null());
+    assert!(claim_as(&worker, bob, &[], Code::OK).await.is_null());
     assert_eq!(
         claim_as(&worker, bob, &headers, Code::OK).await["request"]["request_id"],
         "self-module-job"
