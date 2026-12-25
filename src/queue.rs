@@ -15,7 +15,9 @@
 //!   `u64::checked_add(1)` for `epoch`/`lease_seq` prevent rollback, wrap, and
 //!   lease-collision bugs.
 
-use crate::fs_util::{atomic_write_bytes, create_private_dir_all};
+mod snapshot;
+
+use crate::fs_util::create_private_dir_all;
 use crate::protocol::{
     format_lease_id, is_valid_identifier, parse_lease_id_seq, ExecutionLease, FailureClass,
     Outcome, ProtocolError, Receipt, Request, DEFAULT_MAX_ATTEMPTS, MAX_ATTEMPTS_LIMIT,
@@ -212,6 +214,12 @@ pub struct JobRecord {
     pub active_lease: Option<ExecutionLease>,
     #[serde(default)]
     pub attempt_history: Vec<AttemptRecord>,
+    /// Opaque lease ID -> SHA-256 of the exact UTF-8 diagnostic. Status and
+    /// replay hydrate these on demand. Empty for legacy inline records.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    diagnostics: BTreeMap<String, String>,
+    #[serde(skip)]
+    storage: snapshot::Storage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resource: Option<ResourceLease>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -258,6 +266,8 @@ pub struct QueueState {
     pub next_lease_seq: u64,
     pub next_epoch: u64,
     pub jobs: BTreeMap<String, JobRecord>,
+    /// Snapshot metadata. Use [`QueueState::status`] for complete diagnostics
+    /// when reading a durable queue with externalized attempt details.
     pub receipts: BTreeMap<String, Receipt>,
 }
 
@@ -369,6 +379,7 @@ impl QueueState {
 
         let mut seen_enqueue_seqs = BTreeSet::new();
         for (key, job) in &self.jobs {
+            job.validate_diagnostics(self.receipts.get(key))?;
             job.request
                 .validate()
                 .map_err(|e| QueueError::CorruptState(format!("job '{key}': {e}")))?;
@@ -586,6 +597,8 @@ impl QueueState {
                 attempts: 0,
                 active_lease: None,
                 attempt_history: Vec::new(),
+                diagnostics: BTreeMap::new(),
+                storage: snapshot::Storage::default(),
                 resource: None,
                 declines: BTreeMap::new(),
                 dispatch: None,
@@ -811,6 +824,8 @@ impl QueueState {
                 count,
             },
         );
+        // A decline can grow the worker map without consuming an attempt.
+        job.storage.recheck_capacity = true;
         job.resource = None;
         job.active_lease = None;
         job.attempts -= 1;
@@ -923,8 +938,9 @@ impl QueueState {
 
         // Idempotent replay of an already-recorded terminal receipt.
         if let Some(existing) = self.receipts.get(&receipt.request_id) {
-            if existing == &receipt {
-                let replayed = existing.clone();
+            let mut replayed = existing.clone();
+            job.restore_receipt_detail(&mut replayed)?;
+            if replayed == receipt {
                 self.last_clock = now;
                 return Ok(CompleteResult::Replayed { receipt: replayed });
             }
@@ -1010,7 +1026,15 @@ impl QueueState {
         Ok(CompleteResult::Completed { receipt })
     }
 
+    /// Load the selected job's complete history and receipt, including any
+    /// external diagnostics. Other jobs' diagnostic files are never read.
     pub fn status(&self, request_id: &str) -> Result<JobStatusView, QueueError> {
+        let mut view = self.status_metadata(request_id)?;
+        self.jobs[request_id].restore_status_details(&mut view)?;
+        Ok(view)
+    }
+
+    fn status_metadata(&self, request_id: &str) -> Result<JobStatusView, QueueError> {
         if !is_valid_identifier(request_id) {
             return Err(QueueError::Protocol(format!(
                 "invalid request_id '{request_id}'"
@@ -1189,6 +1213,7 @@ pub struct QueueStore {
     default_max_attempts: u32,
     explicit_max_attempts: Option<u32>,
     stale_lock_age: Duration,
+    sweep_diagnostics: std::sync::Arc<std::sync::Once>,
 }
 
 impl QueueStore {
@@ -1199,6 +1224,7 @@ impl QueueStore {
             default_max_attempts: DEFAULT_MAX_ATTEMPTS,
             explicit_max_attempts: None,
             stale_lock_age: DEFAULT_STALE_LOCK_AGE,
+            sweep_diagnostics: Default::default(),
         }
     }
 
@@ -1212,6 +1238,7 @@ impl QueueStore {
             default_max_attempts: max_attempts,
             explicit_max_attempts: Some(max_attempts),
             stale_lock_age: DEFAULT_STALE_LOCK_AGE,
+            sweep_diagnostics: Default::default(),
         })
     }
 
@@ -1256,10 +1283,11 @@ impl QueueStore {
         }
         let raw = fs::read(&self.queue_path)
             .map_err(|e| QueueError::Io(format!("read {}: {e}", self.queue_path.display())))?;
-        let state: QueueState = serde_json::from_slice(&raw).map_err(|e| {
+        let mut state: QueueState = serde_json::from_slice(&raw).map_err(|e| {
             QueueError::CorruptState(format!("parse {}: {e}", self.queue_path.display()))
         })?;
         state.validate_invariants()?;
+        self.attach_diagnostics(&mut state);
         if let Some(requested) = self.explicit_max_attempts {
             if state.max_attempts != requested {
                 return Err(QueueError::MaxAttemptsMismatch {
@@ -1269,18 +1297,6 @@ impl QueueStore {
             }
         }
         Ok(state)
-    }
-
-    fn save_unlocked(&self, state: &QueueState) -> Result<(), QueueError> {
-        state.validate_invariants()?;
-        let mut bytes = serde_json::to_vec_pretty(state)
-            .map_err(|e| QueueError::Io(format!("serialize queue state: {e}")))?;
-        bytes.push(b'\n');
-        if bytes.len() as u64 > MAX_QUEUE_FILE_BYTES {
-            return Err(QueueError::CapacityExceeded("queue_file_bytes"));
-        }
-        atomic_write_bytes(&self.queue_path, &bytes)
-            .map_err(|e| QueueError::Io(format!("write {}: {e}", self.queue_path.display())))
     }
 
     /// Execute a read-only query under the cross-process lock.
@@ -1339,9 +1355,10 @@ impl QueueStore {
     {
         let _guard = FileLockGuard::acquire(self.lock_path.clone(), self.stale_lock_age)?;
         let mut state = self.load_unlocked()?;
+        let previous = snapshot::Baseline::capture(&state);
         let (out, changed) = f(&mut state)?;
         if changed {
-            if let Err(err) = self.save_unlocked(&state) {
+            if let Err(err) = self.save_unlocked(state, previous) {
                 on_save_error(&out);
                 return Err(err);
             }
@@ -1450,7 +1467,7 @@ mod tests {
                 .complete(receipt, &TrustPolicy::offline_only(), n as u64)
                 .unwrap();
             if n % 50 == 0
-                && serde_json::to_vec_pretty(&state).unwrap().len() as u64 > MAX_QUEUE_FILE_BYTES
+                && serde_json::to_vec(&state).unwrap().len() as u64 > MAX_QUEUE_FILE_BYTES
             {
                 break;
             }
@@ -1458,7 +1475,11 @@ mod tests {
 
         assert!(serde_json::to_vec_pretty(&state).unwrap().len() as u64 > MAX_QUEUE_FILE_BYTES);
         fs::write(store.queue_path(), b"previous-valid-snapshot").unwrap();
-        let error = store.save_unlocked(&state).unwrap_err();
+        assert!(serde_json::to_vec(&state).unwrap().len() as u64 > MAX_QUEUE_FILE_BYTES);
+        // Treat this as an existing inline snapshot, not newly staged details.
+        store.attach_diagnostics(&mut state);
+        let previous = snapshot::Baseline::capture(&state);
+        let error = store.save_unlocked(state, previous).unwrap_err();
         assert_eq!(error, QueueError::CapacityExceeded("queue_file_bytes"));
         assert_eq!(
             fs::read(store.queue_path()).unwrap(),
