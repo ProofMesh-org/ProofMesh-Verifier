@@ -4,6 +4,22 @@ This crate implements the Linux L1, template, AXIOMS, Lake, overlay, L2, and cer
 
 Run the lifecycle tests from the repository root with `cargo test --locked -p pm-executor`. To compare the same five fixtures with the Python verifier, set `PM_EXECUTOR_LEAN_BIN` to the absolute directory containing Lean and Lake 4.36.0, and `PM_EXECUTOR_PYTHON` to the Python interpreter. Run `cargo test --locked -p pm-executor --test lean_parity -- --ignored`. Only the valid declaration is accepted. The invalid proof, syntax error and placeholder are classified as Lean diagnostics.
 
+### Full Python comparison
+
+Use the [last Engine revision before the Python worker was retired](https://github.com/ProofMesh-org/ProofMesh/tree/05d53faa8c4778925dfb055ba56dea83df8ca566) as the reference.
+Set `PYTHONPATH` to that checkout and set both variables above. Run the four opt-in comparisons with
+
+```sh
+cargo test --locked -p pm-executor --no-fail-fast \
+  --test baseline --test lean_parity --test overlay --test verification \
+  -- --ignored --test-threads=1
+```
+
+The deliberately unfinished `exact (` fixture reaches the following command.
+The comparison checks the Python `#print` and Rust `section` tokens separately
+and requires matching source positions, rejection flags and remaining diagnostics.
+Other fixtures retain their exact comparison.
+
 ## Trusted baseline probes on Linux
 
 `run_baseline_probe` takes the existing `LeanProbe`, limits and cancellation flag and a `TrustedBaseline` supplied by the operator. It checks the canonical `leanprover/lean4:vX.Y.Z` (or `-rcN`) pin, SHA-256 of the exact manifest bytes, and the deployed revision when published. Revision precedence follows the Python verifier: `PROOFMESH_PROJECT_REVISION`, then `PROOFMESH_IMAGE_REVISION`, then `.proofmesh-revision`. A missing revision marker supplies no revision evidence and is accepted for Python compatibility. An unreadable marker fails the check.
