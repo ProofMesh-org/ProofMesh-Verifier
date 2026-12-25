@@ -2056,6 +2056,8 @@ async fn http_resource_limit_preserves_pat_worker_readiness_while_env_fault_cool
     assert!(!w2["cooldown_until"].is_null());
 }
 
+mod slot_capacity;
+
 #[tokio::test]
 async fn partial_capacity_limits_concurrent_trusted_and_draft_claims_and_stats() {
     let dir = tempfile::tempdir().unwrap();
@@ -2087,8 +2089,7 @@ async fn partial_capacity_limits_concurrent_trusted_and_draft_claims_and_stats()
     assert_eq!(post("/v1/capacity", Some(report(1))).await.0, Code::OK);
     let before = stats().await.2;
     assert_eq!(before["total_slots"], 2);
-    assert_eq!(before["workers"][0]["available_slots"], 1);
-    assert_eq!(before["available_slots"], 1);
+    slot_capacity::assert_available(&before, 1, 1);
 
     let claim = || post("/v1/resource-claim", None);
     let (first, second) = tokio::join!(claim(), claim());
@@ -2105,8 +2106,7 @@ async fn partial_capacity_limits_concurrent_trusted_and_draft_claims_and_stats()
     let busy = stats().await.2;
     assert_eq!(busy["leased_jobs"], 1);
     assert_eq!(busy["workers"][0]["active_jobs"], 1);
-    assert_eq!(busy["workers"][0]["available_slots"], 0);
-    assert_eq!(busy["available_slots"], 0);
+    slot_capacity::assert_available(&busy, 0, 0);
 
     assert_eq!(post("/v1/capacity", Some(report(2))).await.0, Code::OK);
     assert_eq!(claim().await.2["request"]["request_id"], "draft1");
