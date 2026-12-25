@@ -30,7 +30,7 @@ use pm_verifier_contract::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     io::{Read, Write},
     net::SocketAddr,
     path::Path,
@@ -284,7 +284,7 @@ async fn send_req(
     extra_headers: &[(&str, &str)],
     body: Option<Value>,
 ) -> (Code, axum::http::HeaderMap, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
+    let mut builder = Request::builder().method(method.clone()).uri(uri);
     if let Some(tok) = token {
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
     }
@@ -298,10 +298,26 @@ async fn send_req(
             .unwrap(),
         None => builder.body(Body::empty()).unwrap(),
     };
-    let resp = router.clone().oneshot(req).await.unwrap();
+    // Long-poll tests assert sub-2s wakeups and wrap the task in a 2s outer timeout,
+    // so bound the inner long-poll wait slightly below that; non-long-poll requests
+    // get a 10s ceiling so regressions fail instead of hanging the test process.
+    let is_long_poll = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("x-pm-wait-secs"));
+    let req_limit = Duration::from_secs(if is_long_poll { 2 } else { 10 });
+    let resp = timeout(req_limit, router.clone().oneshot(req))
+        .await
+        .unwrap_or_else(|_| panic!("HTTP request timed out after {req_limit:?}: {method} {uri}"))
+        .unwrap_or_else(|err| panic!("router oneshot failed for {method} {uri}: {err}"));
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = to_bytes(resp.into_body(), 1_048_576).await.unwrap();
+    let bytes = timeout(
+        Duration::from_secs(10),
+        to_bytes(resp.into_body(), 1_048_576),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("HTTP body read timed out after 10s: {method} {uri}"))
+    .expect("read HTTP response body");
     let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, headers, json)
 }
@@ -444,6 +460,75 @@ async fn queue_error_http_status_mapping_and_receipt_key_rotation() {
     mac.update(SIGNING_DOMAIN);
     mac.update(payload.as_bytes());
     assert!(mac.verify_slice(&hex::decode(mac_hex).unwrap()).is_ok());
+}
+
+#[tokio::test]
+async fn trusted_complete_rejects_not_run_without_signing_or_closing_the_job() {
+    let td = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(td.path(), KEY_V1, Some("key-v1")));
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue",
+        Some(HOST_TOKEN),
+        Some(sample_job("not-run-job", 'b')),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, claimed) =
+        send_json(&router, Method::POST, "/v1/claim", Some(WORKER_TOKEN), None).await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(claimed["request"]["request_id"], "not-run-job");
+
+    let receipt = make_receipt(&claimed, "not_run", None);
+    let (code, _, body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/complete",
+        Some(WORKER_TOKEN),
+        Some(receipt.clone()),
+    )
+    .await;
+    assert_eq!(code, Code::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_receipt");
+
+    // The job stays leased: no state transition, no receipt, no signed file.
+    let (code, _, status) = send_json(
+        &router,
+        Method::POST,
+        "/v1/status",
+        Some(HOST_TOKEN),
+        Some(json!({ "request_id": "not-run-job" })),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(status["state"], "leased");
+    assert_eq!(status["attempts"], 1, "{status}");
+    assert!(status["signed"].is_null(), "{status}");
+    assert!(status.get("receipt").is_none(), "{status}");
+
+    // A real outcome still completes afterwards on the same lease.
+    let passed = make_receipt(&claimed, "passed", None);
+    let (code, _, body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/complete",
+        Some(WORKER_TOKEN),
+        Some(passed),
+    )
+    .await;
+    assert_eq!(code, Code::OK, "{body}");
+    let (code, _, status) = send_json(
+        &router,
+        Method::POST,
+        "/v1/status",
+        Some(HOST_TOKEN),
+        Some(json!({ "request_id": "not-run-job" })),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(status["state"], "completed");
 }
 
 #[tokio::test]
@@ -1240,17 +1325,6 @@ async fn t7_t8_compat_draft_plan_and_queue_prune_completed() {
     assert!(q.jobs.contains_key("prune-4"));
     assert!(q.jobs.contains_key("prune-5"));
     q.validate_invariants().unwrap();
-    let _ = BTreeSet::<String>::new();
-    let _ = LeanPayload {
-        request: q.jobs["prune-4"].request.clone(),
-        source: String::new(),
-        signatures: vec![],
-        allowed_imports: Some(BTreeSet::new()),
-        required_modules: Default::default(),
-        target_module: None,
-        allow_sorry: false,
-        submitter_member_id: None,
-    };
 }
 
 #[tokio::test]
@@ -1413,9 +1487,15 @@ async fn long_poll_claim_wakes_immediately_on_shutdown() {
         .body(Body::empty())
         .unwrap();
     let started = std::time::Instant::now();
-    let resp = router.oneshot(req).await.unwrap();
+    let resp = timeout(Duration::from_secs(2), router.oneshot(req))
+        .await
+        .expect("long-poll claim must wake within 2s on shutdown")
+        .unwrap();
     assert_eq!(resp.status(), Code::OK);
-    let bytes = to_bytes(resp.into_body(), 4096).await.unwrap();
+    let bytes = timeout(Duration::from_secs(2), to_bytes(resp.into_body(), 4096))
+        .await
+        .expect("long-poll response body must arrive within 2s")
+        .unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&bytes).unwrap(),
         Value::Null
@@ -1977,6 +2057,63 @@ async fn http_resource_limit_preserves_pat_worker_readiness_while_env_fault_cool
 }
 
 #[tokio::test]
+async fn partial_capacity_limits_concurrent_trusted_and_draft_claims_and_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(dir.path(), KEY_V1, Some("k1")));
+    let draft = sample_lean_payload(
+        "draft1",
+        "lean4:l1-draft",
+        "theorem goal : True := by sorry\n",
+        true,
+        Some("alice"),
+    );
+    for (path, job) in [
+        ("/v1/enqueue", sample_job("trusted1", 'a')),
+        ("/v1/enqueue-lean", draft),
+    ] {
+        assert_eq!(
+            send_json(&router, Method::POST, path, Some(HOST_TOKEN), Some(job))
+                .await
+                .0,
+            Code::OK
+        );
+    }
+    let post = |op, body| send_json(&router, Method::POST, op, Some(WORKER_TOKEN), body);
+    let report = |slots: u8| {
+        json!({"protocol":1,"available_slots":slots,"max_slots":2,
+        "max_concurrency":2,"reason":"ready","config_id":"config-1","mathlib":true})
+    };
+    let stats = || send_json(&router, Method::GET, "/v1/stats", Some(HOST_TOKEN), None);
+    assert_eq!(post("/v1/capacity", Some(report(1))).await.0, Code::OK);
+    let before = stats().await.2;
+    assert_eq!(before["total_slots"], 2);
+    assert_eq!(before["workers"][0]["available_slots"], 1);
+    assert_eq!(before["available_slots"], 1);
+
+    let claim = || post("/v1/resource-claim", None);
+    let (first, second) = tokio::join!(claim(), claim());
+    let mut assigned = Vec::new();
+    for (code, _, job) in [first, second] {
+        assert_eq!(code, Code::OK);
+        if !job.is_null() {
+            assigned.push(job["request"]["request_id"].clone());
+        }
+    }
+    assert_eq!(assigned, [json!("trusted1")]);
+    // Retry after the short gate is released, with the trusted lease still live.
+    assert!(claim().await.2.is_null());
+    let busy = stats().await.2;
+    assert_eq!(busy["leased_jobs"], 1);
+    assert_eq!(busy["workers"][0]["active_jobs"], 1);
+    assert_eq!(busy["workers"][0]["available_slots"], 0);
+    assert_eq!(busy["available_slots"], 0);
+
+    assert_eq!(post("/v1/capacity", Some(report(2))).await.0, Code::OK);
+    assert_eq!(claim().await.2["request"]["request_id"], "draft1");
+    assert_eq!(stats().await.2["leased_jobs"], 2);
+}
+
+#[tokio::test]
 async fn another_capacity_report_cannot_double_dispatch_or_restart_a_lease() {
     let dir = tempfile::tempdir().unwrap();
     let router = build_router(static_test_app(dir.path(), KEY_V1, Some("k1")));
@@ -2506,6 +2643,220 @@ async fn declared_modules_filter_before_lease_and_survive_restart() {
     .await;
     assert_eq!(code, Code::OK);
     assert_eq!(completed["status"], "completed");
+}
+
+#[tokio::test]
+async fn issue_43_busy_ineligible_worker_waits_for_eligible_worker() {
+    fn app_for(dir: &Path, id: &str) -> App {
+        let mut cfg = static_test_app(dir, KEY_V1, None);
+        Arc::get_mut(&mut cfg).unwrap().auth = Authenticator::new(
+            Sha256::digest(HOST_TOKEN).into(),
+            Some(StaticWorkerAuth {
+                token_sha256: Sha256::digest(WORKER_TOKEN).into(),
+                worker_id: id.into(),
+            }),
+            None,
+        );
+        cfg
+    }
+
+    let td = tempfile::tempdir().unwrap();
+    let a = build_router(app_for(td.path(), "worker-a"));
+    let b = build_router(app_for(td.path(), "worker-b"));
+    let busy = sample_lean_payload(
+        "issue-43-busy",
+        "lean4:l1",
+        "import Mathlib\ntheorem goal : True := by trivial\n",
+        false,
+        None,
+    );
+    let mut target = sample_lean_payload(
+        "issue-43-target",
+        "lean4:l1",
+        "import Main\ntheorem goal : True := by trivial\n",
+        false,
+        None,
+    );
+    target["allowed_imports"] = json!(["Main"]);
+    target["required_modules"] = json!(["Main"]);
+    for payload in [busy, target] {
+        let (code, _, _) = send_json(
+            &a,
+            Method::POST,
+            "/v1/enqueue-lean",
+            Some(HOST_TOKEN),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
+
+    let busy_claim = claim_as(
+        &a,
+        WORKER_TOKEN,
+        &module_headers("worker-a", "Main"),
+        Code::OK,
+    )
+    .await;
+    assert_eq!(busy_claim["request"]["request_id"], "issue-43-busy");
+    assert!(claim_as(&b, WORKER_TOKEN, &[], Code::OK).await.is_null());
+
+    let (code, _, _) = send_json(
+        &a,
+        Method::POST,
+        "/v1/complete",
+        Some(WORKER_TOKEN),
+        Some(make_receipt(&busy_claim, "passed", None)),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let target_claim = claim_as(
+        &a,
+        WORKER_TOKEN,
+        &module_headers("worker-a", "Main"),
+        Code::OK,
+    )
+    .await;
+    assert_eq!(target_claim["request"]["request_id"], "issue-43-target");
+    let (code, _, completed) = send_json(
+        &a,
+        Method::POST,
+        "/v1/complete",
+        Some(WORKER_TOKEN),
+        Some(make_receipt(&target_claim, "passed", None)),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(completed["status"], "completed");
+}
+
+#[tokio::test]
+async fn issue_43_module_fault_switches_workers_without_replaying_faulted_worker() {
+    fn app_for(dir: &Path, id: &str) -> App {
+        let mut cfg = static_test_app(dir, KEY_V1, None);
+        Arc::get_mut(&mut cfg).unwrap().auth = Authenticator::new(
+            Sha256::digest(HOST_TOKEN).into(),
+            Some(StaticWorkerAuth {
+                token_sha256: Sha256::digest(WORKER_TOKEN).into(),
+                worker_id: id.into(),
+            }),
+            None,
+        );
+        cfg
+    }
+
+    let td = tempfile::tempdir().unwrap();
+    let b = build_router(app_for(td.path(), "worker-b"));
+    let a = build_router(app_for(td.path(), "worker-a"));
+    let mut payload = sample_lean_payload(
+        "issue-43-fault",
+        "lean4:l1",
+        "import Main\ntheorem goal : True := by trivial\n",
+        false,
+        None,
+    );
+    payload["allowed_imports"] = json!(["Main"]);
+    payload["required_modules"] = json!(["Main"]);
+    let (code, _, _) = send_json(
+        &b,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let first = claim_as(
+        &b,
+        WORKER_TOKEN,
+        &module_headers("worker-b", "Main"),
+        Code::OK,
+    )
+    .await;
+    let (code, _, requeued) = send_json(
+        &b,
+        Method::POST,
+        "/v1/complete",
+        Some(WORKER_TOKEN),
+        Some(make_receipt(&first, "infra_fault", Some("environment"))),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(requeued["status"], "requeued");
+    assert!(claim_as(
+        &b,
+        WORKER_TOKEN,
+        &module_headers("worker-b", "Main"),
+        Code::OK,
+    )
+    .await
+    .is_null());
+
+    let second = claim_as(
+        &a,
+        WORKER_TOKEN,
+        &module_headers("worker-a", "Main"),
+        Code::OK,
+    )
+    .await;
+    assert_eq!(second["lease"]["attempt"], 2);
+    let (code, _, completed) = send_json(
+        &a,
+        Method::POST,
+        "/v1/complete",
+        Some(WORKER_TOKEN),
+        Some(make_receipt(&second, "passed", None)),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(completed["status"], "completed");
+}
+
+#[tokio::test]
+async fn issue_43_no_eligible_worker_stays_queued_and_diagnostic() {
+    let td = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(td.path(), KEY_V1, None));
+    let mut payload = sample_lean_payload(
+        "issue-43-waiting",
+        "lean4:l1",
+        "import Main\ntheorem goal : True := by trivial\n",
+        false,
+        None,
+    );
+    payload["allowed_imports"] = json!(["Main"]);
+    payload["required_modules"] = json!(["Main"]);
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    for _ in 0..2 {
+        assert!(claim_as(&router, WORKER_TOKEN, &[], Code::OK)
+            .await
+            .is_null());
+    }
+    let (code, _, status) = send_json(
+        &router,
+        Method::POST,
+        "/v1/status",
+        Some(HOST_TOKEN),
+        Some(json!({"request_id":"issue-43-waiting"})),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(status["state"], "queued");
+    assert_eq!(status["attempts"], 0);
+    assert_eq!(status["scheduling"]["required_modules"], json!(["Main"]));
+    assert_eq!(
+        status["scheduling"]["reason"],
+        "waiting_for_eligible_worker"
+    );
 }
 
 #[tokio::test]
@@ -4595,10 +4946,11 @@ async fn invalid_input_and_not_run_preserve_readiness_and_invalid_input_does_not
     .await;
     assert_eq!(code, Code::OK);
 
-    // Enqueue 2 jobs: one completes with InvalidInput, one completes with NotRun.
-    for (rid, outcome, fc) in [
-        ("job-inv-1", "infra_fault", Some("invalid_input")),
-        ("job-notrun-1", "not_run", None),
+    // Enqueue 2 jobs: InvalidInput settles terminally with 200; NotRun is
+    // rejected with 400 on trusted /v1/complete (PR #68) without poisoning worker readiness.
+    for (rid, outcome, fc, expect_code) in [
+        ("job-inv-1", "infra_fault", Some("invalid_input"), Code::OK),
+        ("job-notrun-1", "not_run", None, Code::BAD_REQUEST),
     ] {
         let (code, _, _) = send_json(
             &internal,
@@ -4628,8 +4980,10 @@ async fn invalid_input_and_not_run_preserve_readiness_and_invalid_input_does_not
             Some(make_receipt(&claimed, outcome, fc)),
         )
         .await;
-        assert_eq!(code, Code::OK);
-        assert_eq!(comp["status"], "completed", "{rid} must be terminal");
+        assert_eq!(code, expect_code);
+        if expect_code == Code::OK {
+            assert_eq!(comp["status"], "completed", "{rid} must be terminal");
+        }
 
         let wid = pat_worker_id(pat);
         let reg = cfg.registry.lock().unwrap();

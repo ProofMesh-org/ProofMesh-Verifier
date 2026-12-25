@@ -719,6 +719,33 @@ pub struct ClaimedDispatch {
     pub payload: LeanPayload,
 }
 
+async fn active_jobs_for_worker(cfg: &App, worker_id: &str) -> Result<u64, ApiError> {
+    let worker = worker_id.to_owned();
+    let trusted = run_blocking(cfg.clone(), move |c| {
+        c.queue.read(|q| {
+            let now = now();
+            Ok(q.jobs
+                .values()
+                .filter(|job| {
+                    job.active_lease
+                        .as_ref()
+                        .is_some_and(|lease| lease.worker_id == worker && lease.expires_at > now)
+                })
+                .count() as u64)
+        })
+    })
+    .await?;
+    let draft = if cfg.supports_draft_queue() {
+        cfg.draft_queue
+            .lock()
+            .unwrap()
+            .active_count_for_worker(worker_id, now())
+    } else {
+        0
+    };
+    Ok(trusted.saturating_add(draft))
+}
+
 /// Permanent native worker enrollment & status check (`POST /v1/enroll`),
 /// also backing the transitional `POST /v1/draft/enroll` compatibility alias.
 pub async fn worker_enroll(
@@ -851,9 +878,9 @@ pub(crate) async fn claim_once_for_worker_locked(
     }
     let modules = worker_lean_modules(headers)?;
     let generation = resource_config.as_ref().map(|(_, _, g)| *g);
-
-    // Unconditionally enforce active-lease cap = 1 per worker across compat,
-    // draft, and durable trusted queues regardless of protocol generation.
+    // Enforce active-lease admission cap per worker across compat, draft,
+    // and durable trusted queues (1 for legacy /v1/claim, admission_slots for
+    // /v1/resource-claim, bounded to max_slots <= 64).
     let worker = identity.worker_id.clone();
     if !allow_compat_binding
         && cfg
@@ -866,28 +893,17 @@ pub(crate) async fn claim_once_for_worker_locked(
     {
         return Ok(None);
     }
-    if cfg
-        .draft_queue
-        .lock()
-        .unwrap()
-        .active_count_for_worker(&worker, now())
-        > 0
-    {
-        return Ok(None);
-    }
-    let worker_for_read = worker.clone();
-    if run_blocking(cfg.clone(), move |c| {
-        c.queue.read(|q| {
-            let t = now();
-            Ok(q.jobs.values().any(|job| {
-                job.active_lease
-                    .as_ref()
-                    .is_some_and(|l| l.worker_id == worker_for_read && l.expires_at > t)
-            }))
-        })
-    })
-    .await?
-    {
+    let admission_cap = if resource_config.is_some() {
+        cfg.registry
+            .lock()
+            .unwrap()
+            .workers
+            .get(&worker)
+            .map_or(0, |w| u64::from(w.admission_slots(now())))
+    } else {
+        1
+    };
+    if admission_cap == 0 || active_jobs_for_worker(cfg, &worker).await? >= admission_cap {
         return Ok(None);
     }
     let t = now();
@@ -926,14 +942,16 @@ pub(crate) async fn claim_once_for_worker_locked(
         }
         if w.is_cooling(t) || w.synthetic_retry_until > t || excluded {
             (true, None, false)
-        } else if let Some(existing) = w.synthetic.clone() {
+        } else if let Some(existing) = w.synthetic.as_mut() {
             // A retry may only recover its own protocol and configuration.
             if existing.resource_config_id.as_ref() != resource_config.as_ref().map(|(id, _, _)| id)
                 || existing.started
+                || existing.claimed
             {
                 return Ok(None);
             }
-            (false, Some(existing), false)
+            existing.claimed = true;
+            (false, Some(existing.clone()), false)
         } else if resource_config
             .as_ref()
             .is_some_and(|(_, mathlib, _)| !mathlib)
@@ -956,7 +974,10 @@ pub(crate) async fn claim_once_for_worker_locked(
                 .and_then(|w| w.synthetic.as_mut())
             {
                 active.resource_config_id = resource_config.as_ref().map(|(id, _, _)| id.clone());
+                active.claimed = true;
             }
+            let mut job = job;
+            job.claimed = true;
             (false, Some(job), false)
         } else {
             let w = reg.workers.get(&identity.worker_id).unwrap();
@@ -979,6 +1000,10 @@ pub(crate) async fn claim_once_for_worker_locked(
             payload: synth.payload,
         }));
     }
+
+    // Queue transaction is already serialized by `_dispatch` acquired by
+    // `claim_once_for_worker`, and the active-lease admission cap was enforced
+    // above before probing/dispatching.
 
     // 2. Trusted L1 queue (with fresh PAT verification + anti-self-verification).
     if trusted_eligible {
@@ -1137,13 +1162,14 @@ pub(crate) async fn claim_once_for_worker_locked(
         }) {
             return Ok(None);
         }
-        if let Some((request, lease, payload)) = dq.claim_with_resources(
+        if let Some((request, lease, payload)) = dq.claim_with_resources_and_cap(
             &identity.worker_id,
             supports_allow_sorry,
             resource_config.as_ref().map(|(id, _, _)| id.as_str()),
             resource_config.as_ref().is_some_and(|(_, m, _)| *m),
             t,
             cfg.lease_ttl_secs,
+            admission_cap,
         ) {
             return Ok(Some(ClaimedDispatch {
                 kind: ClaimedKind::Draft,
@@ -1162,14 +1188,28 @@ pub(crate) async fn claim_once_for_worker_locked(
 struct CapacityReport {
     protocol: u8,
     available_slots: u8,
+    #[serde(default)]
+    max_slots: Option<u8>,
+    #[serde(default)]
+    max_concurrency: Option<u8>,
     reason: String,
     config_id: String,
     mathlib: bool,
 }
 
-fn check_capacity_shape(report: &CapacityReport) -> Result<(), ApiError> {
+fn check_capacity_shape(report: &CapacityReport) -> Result<u8, ApiError> {
+    let max_slots = match (report.max_slots, report.max_concurrency) {
+        (Some(max), Some(concurrency)) if max != concurrency => {
+            return Err(ApiError::new(Code::BAD_REQUEST, "invalid_capacity"));
+        }
+        (Some(max), _) | (_, Some(max)) => max,
+        // Old Workers only report 0/1. Their implicit capacity remains one.
+        (None, None) => 1,
+    };
     if report.protocol != 1
-        || report.available_slots > 1
+        || report.available_slots > 64
+        || !(1..=64).contains(&max_slots)
+        || report.available_slots > max_slots
         || report.reason.len() > 256
         || report.config_id.len() < 8
         || report.config_id.len() > 128
@@ -1180,7 +1220,7 @@ fn check_capacity_shape(report: &CapacityReport) -> Result<(), ApiError> {
     {
         return Err(ApiError::new(Code::BAD_REQUEST, "invalid_capacity"));
     }
-    Ok(())
+    Ok(max_slots)
 }
 
 async fn capacity(
@@ -1193,7 +1233,7 @@ async fn capacity(
         .authenticate_worker(&headers, false)
         .await
         .map_err(|status| ApiError::new(status, "unauthorized"))?;
-    check_capacity_shape(&report)?;
+    let max_slots = check_capacity_shape(&report)?;
     check_specialized_scope_headers(&cfg, &headers, &identity)?;
     if cfg
         .quarantine
@@ -1212,7 +1252,7 @@ async fn capacity(
         w.worker_version = Some(version);
     }
     // Rate-limit distinct config_id rotations (burst 6 per 300s); same-config_id
-    // pause/resume (available_slots 0 <-> 1) is never penalized.
+    // pause/resume (available_slots changes) is never penalized.
     let config_changed = w
         .capacity_config_id
         .as_deref()
@@ -1233,11 +1273,18 @@ async fn capacity(
             w.capacity_config_changes = w.capacity_config_changes.saturating_add(1);
         }
     }
-    w.capacity_generation = w.capacity_generation.wrapping_add(1);
+    let changed = w.capacity_config_id.as_deref() != Some(report.config_id.as_str())
+        || w.capacity_mathlib != report.mathlib
+        || w.capacity_max_slots != max_slots
+        || w.capacity_available_slots != report.available_slots;
+    if changed {
+        w.capacity_generation = w.capacity_generation.wrapping_add(1);
+    }
     w.capacity_claimed = false;
     w.capacity_config_id = Some(report.config_id);
     w.capacity_mathlib = report.mathlib;
     w.capacity_available_slots = report.available_slots;
+    w.capacity_max_slots = max_slots;
     w.capacity_reason = Some(report.reason);
     w.capacity_expires_at = t.saturating_add(RESOURCE_CAPACITY_TTL_SECS);
     let notify = Arc::clone(&w.capacity_notify);
@@ -1257,7 +1304,7 @@ impl Drop for WorkerLongPollGuard {
     fn drop(&mut self) {
         if let Ok(mut reg) = self.cfg.registry.lock() {
             if let Some(w) = reg.workers.get_mut(&self.worker_id) {
-                w.long_poll_active = false;
+                w.long_poll_active = w.long_poll_active.saturating_sub(1);
             }
         }
     }
@@ -1341,18 +1388,16 @@ async fn claim_inner(
             .get_mut(&identity.worker_id)
             .filter(|w| w.capacity_expires_at > now() && w.capacity_available_slots > 0)
             .ok_or_else(|| ApiError::new(Code::CONFLICT, "capacity_required"))?;
-        // Even a busy dispatch returns a successful idle poll. Apply metadata first.
+        // Multiple polls are allowed. The short claim gate and active lease
+        // count enforce the reported admission limit when a queue transaction is attempted.
         if let Some(name) = display_name.take() {
             w.display_name = name;
         }
         if let Some(version) = worker_version.take() {
             w.worker_version = Some(version);
         }
-        if w.capacity_claimed {
-            return Ok(Json(Value::Null));
-        }
         if wait_secs > 0 {
-            if w.long_poll_active {
+            if w.long_poll_active >= w.max_slots() {
                 return Err(ApiError::new(
                     Code::TOO_MANY_REQUESTS,
                     "long_poll_in_flight",
@@ -1363,7 +1408,7 @@ async fn claim_inner(
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| ApiError::new(Code::TOO_MANY_REQUESTS, "long_poll_saturated"))?;
-            w.long_poll_active = true;
+            w.long_poll_active = w.long_poll_active.saturating_add(1);
             _long_poll_permit = Some(permit);
         }
         w.capacity_claimed = true;
@@ -1384,7 +1429,7 @@ async fn claim_inner(
             let Some(w) = registry.touch(&identity, t) else {
                 return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_workers"));
             };
-            if w.long_poll_active {
+            if w.long_poll_active >= 1 {
                 return Err(ApiError::new(
                     Code::TOO_MANY_REQUESTS,
                     "long_poll_in_flight",
@@ -1395,7 +1440,7 @@ async fn claim_inner(
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| ApiError::new(Code::TOO_MANY_REQUESTS, "long_poll_saturated"))?;
-            w.long_poll_active = true;
+            w.long_poll_active = w.long_poll_active.saturating_add(1);
             _long_poll_permit = Some(permit);
             drop(registry);
             _worker_lp_guard = Some(WorkerLongPollGuard {
@@ -2137,6 +2182,15 @@ async fn complete(
     if r.capability != cfg.cap {
         return Err(ApiError::new(Code::FORBIDDEN, "scope_mismatch"));
     }
+    // `not_run` is the offline protocol tool's "未执行" marker (it cannot be trusted).
+    // A trusted queue must only settle real execution outcomes: accepting it here
+    // would burn an attempt, close the job as Completed, and mint an HMAC-signed
+    // receipt for work that never ran. Workers report execution failures as
+    // infra_fault (+ failure_class) instead, which the queue requeues while budget
+    // remains. DraftQueue rejects `not_run` the same way.
+    if r.outcome == Outcome::NotRun {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_receipt"));
+    }
 
     // Mandatory fresh PAT re-verification right before HMAC signing so a
     // revoked or demoted PAT can NEVER mint a signed acceptance receipt.
@@ -2663,4 +2717,29 @@ pub fn build_worker_router(cfg: App) -> Router {
 /// (`AXIOMS`/`L2`/`BUILD_*`/`CERTIFICATE`/Runner and simple single-host L1).
 pub fn build_router(cfg: App) -> Router {
     build_internal_router(cfg.clone()).merge(build_worker_router(cfg))
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    fn report(available_slots: u8, max_slots: Option<u8>) -> CapacityReport {
+        CapacityReport {
+            protocol: 1,
+            available_slots,
+            max_slots,
+            max_concurrency: None,
+            reason: "ready".into(),
+            config_id: "config-123".into(),
+            mathlib: true,
+        }
+    }
+
+    #[test]
+    fn capacity_shape_accepts_multi_slot_and_legacy_reports() {
+        assert_eq!(check_capacity_shape(&report(4, Some(4))).unwrap(), 4);
+        assert_eq!(check_capacity_shape(&report(1, None)).unwrap(), 1);
+        assert!(check_capacity_shape(&report(5, Some(4))).is_err());
+        assert!(check_capacity_shape(&report(65, Some(65))).is_err());
+    }
 }

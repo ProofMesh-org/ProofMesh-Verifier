@@ -387,6 +387,9 @@ pub(super) fn failure_class_for_non_diag(
     diagnostic: &str,
 ) -> FailureClass {
     match class {
+        // Source/proof diagnostics must remain terminal input failures even if
+        // a future caller reaches this non-diagnostic fallback.
+        Some(ExecutionClass::LeanDiag) => FailureClass::ProofRejected,
         Some(ExecutionClass::ResourceLimit) => {
             if diagnostic.contains("time budget") || diagnostic.contains("deadline exceeded") {
                 FailureClass::Timeout

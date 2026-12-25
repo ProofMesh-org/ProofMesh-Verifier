@@ -14,6 +14,7 @@ pub mod capacity;
 #[cfg(target_os = "linux")]
 pub mod certificate;
 pub mod guard;
+mod lean_path;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]

@@ -598,14 +598,34 @@ fn drain_1st_sigterm_finishes_active_job_and_submits_receipt() {
     let lease = sample_lease(&request, 220);
     let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
     let drain_trigger = shutdown.clone();
+    let (done_tx, done_rx) = mpsc::channel();
     let server = thread::spawn(move || {
         let _on_failure = StopOnServerPanic(drain_trigger.clone());
         let mut renew_count = 0usize;
         let mut completed = None;
         let mut saw_draining = false;
+        let mut claim_count = 0usize;
+        let mut lease1_start_count = 0usize;
+        let mut non_lease1_start_count = 0usize;
+        let mut non_lease1_complete_count = 0usize;
+        let mut unexpected_paths = Vec::new();
+        let mut released = false;
+        let deadline = Instant::now() + TEST_HTTP_LIMIT;
         listener.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
+        loop {
+            if !released {
+                match done_rx.recv_timeout(Duration::from_millis(2)) {
+                    Ok(()) => released = true,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        released = true;
+                    }
+                }
+            }
+            assert!(
+                released || Instant::now() < deadline,
+                "HTTP fixture was not released within TEST_HTTP_LIMIT after run_loop"
+            );
             match listener.accept() {
                 Ok((stream, _)) => {
                     let (path, bytes, mut stream) = read_http_req(stream);
@@ -614,22 +634,34 @@ fn drain_1st_sigterm_finishes_active_job_and_submits_receipt() {
                             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                             if body["available_slots"] == 0 && body["reason"] == "draining" {
                                 saw_draining = true;
-                                write_http_json(&mut stream, "200 OK", &resource_ack());
-                                break;
                             }
                             write_http_json(&mut stream, "200 OK", &resource_ack());
                         }
                         "/v1/resource-claim" => {
-                            write_http_json(
-                                &mut stream,
-                                "200 OK",
-                                &json!({"request": request, "lease": lease}),
-                            );
+                            claim_count += 1;
+                            if claim_count == 1 {
+                                write_http_json(
+                                    &mut stream,
+                                    "200 OK",
+                                    &json!({"request": request, "lease": lease}),
+                                );
+                            } else {
+                                // Never hand out another lease; record and return empty.
+                                write_http_json(&mut stream, "200 OK", &serde_json::Value::Null);
+                            }
                         }
                         "/v1/start" => {
+                            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                            if body["lease_id"] == json!(lease.lease_id) {
+                                lease1_start_count += 1;
+                            } else {
+                                non_lease1_start_count += 1;
+                            }
                             write_http_json(&mut stream, "200 OK", &json!({"status": "started"}));
-                            // Trigger 1st SIGTERM drain while the job is running.
-                            drain_trigger.request_drain();
+                            // Trigger 1st SIGTERM drain while lease1 is running.
+                            if lease1_start_count == 1 && non_lease1_start_count == 0 {
+                                drain_trigger.request_drain();
+                            }
                         }
                         "/v1/renew" => {
                             renew_count += 1;
@@ -643,31 +675,81 @@ fn drain_1st_sigterm_finishes_active_job_and_submits_receipt() {
                         }
                         "/v1/complete" => {
                             let receipt: Receipt = serde_json::from_slice(&bytes).unwrap();
-                            completed = Some(receipt.outcome);
+                            if receipt.lease_id == lease.lease_id {
+                                completed = Some(receipt.outcome);
+                            } else {
+                                non_lease1_complete_count += 1;
+                            }
                             write_http_json(
                                 &mut stream,
                                 "200 OK",
                                 &json!({"status": "completed", "receipt": receipt}),
                             );
                         }
-                        other => panic!("unexpected {other}"),
+                        other => {
+                            unexpected_paths.push(other.to_owned());
+                            write_http_json(&mut stream, "200 OK", &json!({"status": "ok"}));
+                        }
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5))
+                    if released {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(2));
                 }
                 Err(e) => panic!("{e}"),
             }
         }
         assert!(saw_draining, "missing draining capacity report");
-        (renew_count, completed)
+        (
+            renew_count,
+            completed,
+            claim_count,
+            lease1_start_count,
+            non_lease1_start_count,
+            non_lease1_complete_count,
+            unexpected_paths,
+        )
     });
     let client = loopback_test_client(Duration::from_secs(5));
     let renew_client = build_renew_client(&cfg.base).unwrap();
-    assert_eq!(run_loop(&client, &renew_client, &cfg, &shutdown), Ok(()));
-    let (renew_count, completed) = join_test_http(server);
+    let run_result = run_loop(&client, &renew_client, &cfg, &shutdown);
+    // Observe the entire run_loop tail (post-complete and final draining report).
+    let _ = done_tx.send(());
+    drop(done_tx);
+    let (
+        renew_count,
+        completed,
+        claim_count,
+        lease1_start_count,
+        non_lease1_start_count,
+        non_lease1_complete_count,
+        unexpected_paths,
+    ) = join_test_http(server);
+    assert_eq!(run_result, Ok(()));
     assert!(renew_count >= 1, "renewer must keep renewing during drain");
     assert_eq!(completed, Some(Outcome::Passed));
+    assert_eq!(
+        claim_count, 1,
+        "draining worker must issue exactly one resource claim over run_loop"
+    );
+    assert_eq!(
+        lease1_start_count, 1,
+        "lease1 must be started exactly once and never re-started"
+    );
+    assert_eq!(
+        non_lease1_start_count, 0,
+        "no second or non-lease1 start may be sent during drain"
+    );
+    assert_eq!(
+        non_lease1_complete_count, 0,
+        "no receipt for a non-lease1 lease may be submitted during drain"
+    );
+    assert!(
+        unexpected_paths.is_empty(),
+        "unexpected requests during drain observation window: {unexpected_paths:?}"
+    );
     assert_eq!(cfg.ledger.used(), (0, 0, 0));
 }
 

@@ -1,8 +1,8 @@
 # Local compiler adapters and probes
 
-The [execution matrix](../../../docs/VERIFIER_EXECUTION_MATRIX.md) describes the Linux L1, template, AXIOMS, Lake, overlay, L2 and certificate adapters and their test coverage. These APIs require an independently admitted and isolated environment. Only use synthetic fixtures in the direct host tests. The caller supplies absolute paths and owns the trusted working directory. The process group receives an empty environment, anonymous stdin, an address-space ceiling per process, a deadline and a shared stdout/stderr budget. Cancellation and timeout terminate the group. Builds sharing a cache must use the same persistent lock path. Other operating systems return an unsupported error.
+This crate implements the Linux L1, template, AXIOMS, Lake, overlay, L2, and certificate adapters (see [docs/TRUSTED_LEAN_LANES.md](../../../docs/TRUSTED_LEAN_LANES.md) for lane contracts and [docs/RESOURCE_BUDGET.md](../../../docs/RESOURCE_BUDGET.md) for `#35` / `#36` resource limits). These APIs require an independently admitted and isolated environment. Only use synthetic fixtures in the direct host tests. The caller supplies absolute paths and owns the trusted working directory. The process group receives an empty environment, anonymous stdin, an optional per-process `RLIMIT_AS` ceiling (Lean execution passes `UNLIMITED_ADDRESS_SPACE` and relies on `-M` heap limits plus container cgroup memory ceilings), a deadline, and a shared stdout/stderr budget. Cancellation and timeout terminate the group. Builds sharing a cache must use the same persistent lock path. Other operating systems return an unsupported error.
 
-Run the lifecycle tests from the repository root with `cargo test --locked --manifest-path rust/Cargo.toml -p pm-executor`. To compare the same five fixtures with the Python verifier, set `PM_EXECUTOR_LEAN_BIN` to the absolute directory containing Lean and Lake 4.36.0, and `PM_EXECUTOR_PYTHON` to the Python interpreter. Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-executor --test lean_parity -- --ignored`. Only the valid declaration is accepted. The invalid proof, syntax error and placeholder are classified as Lean diagnostics.
+Run the lifecycle tests from the repository root with `cargo test --locked -p pm-executor`. To compare the same five fixtures with the Python verifier, set `PM_EXECUTOR_LEAN_BIN` to the absolute directory containing Lean and Lake 4.36.0, and `PM_EXECUTOR_PYTHON` to the Python interpreter. Run `cargo test --locked -p pm-executor --test lean_parity -- --ignored`. Only the valid declaration is accepted. The invalid proof, syntax error and placeholder are classified as Lean diagnostics.
 
 ## Trusted baseline probes on Linux
 
@@ -14,11 +14,11 @@ The standard test suite checks missing metadata, byte-level manifest drift, revi
 
 ```sh
 PM_EXECUTOR_LEAN_BIN=/absolute/path/to/lean-4.36.0/bin \
-  cargo test --locked --manifest-path rust/Cargo.toml -p pm-executor --test baseline -- --ignored
+  cargo test --locked -p pm-executor --test baseline -- --ignored
 ```
 
 ## Single-file source and import preflight
 
 `guard::check_import_header` inspects UTF-8 text without launching Lean or reading a workspace. It reports single-file size and character errors, ordered imports (including duplicates), and import-policy diagnostics. Use `Some(&allowlist)` and the expected target module to enable allowlist and self-import checks. As in the Python guard, `None` disables those checks. The distinct community-import limit applies either way.
 
-An empty error list covers only this phase. Forbidden tokens, scoped options, theorem and signature checks, fragment hygiene, and multi-file final submission policy still belong to the full guard. The preflight is independent of compiler execution and admission. Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-executor --test guard` for synthetic cases. Set `PM_GUARD_REFERENCE_PYTHON=python3` to compare the same inputs with `proofmesh.guard.check_lean_source` in single-file mode. The comparison checks the import sequence and ordered error strings; it never executes the text as Lean.
+An empty error list covers only this phase. Forbidden tokens, scoped options, theorem and signature checks, fragment hygiene, and multi-file final submission policy still belong to the full guard. The preflight is independent of compiler execution and admission. Run `cargo test --locked -p pm-executor --test guard` for synthetic cases. Set `PM_GUARD_REFERENCE_PYTHON=python3` to compare the same inputs with `proofmesh.guard.check_lean_source` in single-file mode. The comparison checks the import sequence and ordered error strings; it never executes the text as Lean.

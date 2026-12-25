@@ -140,7 +140,7 @@ jobs:
           done
       - name: External worker endpoint smoke check
         env:
-          STAGING_HEALTH_BASE: ${{ vars.STAGING_HEALTH_BASE || 'https://proofmesh.dwknowledge.cloud' }}
+          STAGING_HEALTH_BASE: ${{ vars.STAGING_HEALTH_BASE || 'https://proofmesh.atan2.cc' }}
         run: |
           set -euo pipefail
           base="${STAGING_HEALTH_BASE%/}"

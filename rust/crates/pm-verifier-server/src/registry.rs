@@ -55,6 +55,8 @@ pub struct SyntheticJob {
     pub payload: LeanPayload,
     /// Resource decline is legal only until this lease has started.
     pub started: bool,
+    /// A synthetic challenge occupies one slot and may only be handed out once.
+    pub claimed: bool,
     pub resource_config_id: Option<String>,
 }
 
@@ -126,15 +128,20 @@ pub struct WorkerState {
     pub capacity_config_id: Option<String>,
     pub capacity_mathlib: bool,
     pub capacity_available_slots: u8,
+    pub capacity_max_slots: u8,
     pub capacity_generation: u64,
     pub capacity_notify: std::sync::Arc<tokio::sync::Notify>,
+    /// Short claim gate. It serializes the queue transaction only, so it does
+    /// not serialize active executions on a multi-slot Worker.
     pub dispatch: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Compatibility observation flag for older diagnostics. It no longer
+    /// gates dispatch and therefore is not a capacity semaphore.
     pub capacity_claimed: bool,
     pub capacity_reason: Option<String>,
     pub capacity_expires_at: u64,
     pub capacity_config_changes_window_start: u64,
     pub capacity_config_changes: u32,
-    pub long_poll_active: bool,
+    pub long_poll_active: u8,
     pub synthetic_retry_until: u64,
     pub synthetic_excluded_config: Option<String>,
     pub synthetic_decline_count: u32,
@@ -144,6 +151,24 @@ pub struct WorkerState {
 }
 
 impl WorkerState {
+    pub fn max_slots(&self) -> u8 {
+        if self.capacity_config_id.is_some() {
+            self.capacity_max_slots.max(1)
+        } else {
+            1
+        }
+    }
+
+    pub fn admission_slots(&self, now: u64) -> u8 {
+        if self.capacity_config_id.is_none() {
+            1
+        } else if self.capacity_expires_at > now {
+            self.max_slots().min(self.capacity_available_slots)
+        } else {
+            0
+        }
+    }
+
     pub fn next_canary_threshold(canary_interval: u64) -> u64 {
         if canary_interval == 0 {
             return 0;
@@ -388,6 +413,7 @@ impl WorkerRegistry {
             lease,
             payload,
             started: false,
+            claimed: false,
             resource_config_id: None,
         };
         if let Some(w) = self.workers.get_mut(&identity.worker_id) {
@@ -428,6 +454,7 @@ impl WorkerRegistry {
             lease,
             payload,
             started: false,
+            claimed: false,
             resource_config_id: None,
         };
         if let Some(w) = self.workers.get_mut(&identity.worker_id) {
@@ -470,7 +497,9 @@ impl WorkerRegistry {
         let mut draft_workers = 0u64;
         let mut quarantined_workers = 0u64;
         let mut busy_slots = 0u64;
+        let mut available_slots = 0u64;
         let mut total_slots = 0u64;
+        let mut max_concurrency = 0u64;
         let mut seen_ids = BTreeSet::new();
         let empty_modules: BTreeSet<String> = BTreeSet::new();
         let backend = capability_backend(cap);
@@ -487,19 +516,22 @@ impl WorkerRegistry {
                     || (w.trusted && !w.trusted_ready)
                     || (canary_interval > 0 && !w.canary_verified));
             let capacity_reported = w.capacity_config_id.is_some();
-            let resource_slots = if !capacity_reported {
-                1
-            } else if w.capacity_expires_at > now {
-                w.capacity_available_slots
-            } else {
-                0
-            };
+            let max_slots = w.max_slots();
+            max_concurrency = max_concurrency.max(u64::from(max_slots));
+            let resource_slots = w.admission_slots(now);
             let ready = !quarantined && !cooling && !probing && resource_slots > 0;
             let trusted_dispatch = online && ready && w.trusted;
 
             let active_jobs = trusted_active_by_worker.get(wid).copied().unwrap_or(0)
                 + draft_active_by_worker.get(wid).copied().unwrap_or(0)
                 + u64::from(w.synthetic.is_some());
+
+            let available = if ready && online {
+                u64::from(resource_slots).saturating_sub(active_jobs)
+            } else {
+                0
+            };
+            available_slots += available;
 
             if quarantined {
                 quarantined_workers += 1;
@@ -511,8 +543,8 @@ impl WorkerRegistry {
                     draft_workers += 1;
                 }
                 if ready {
-                    total_slots += 1;
-                    busy_slots += active_jobs.min(1);
+                    total_slots += u64::from(max_slots);
+                    busy_slots += active_jobs.min(u64::from(max_slots));
                 }
             }
 
@@ -574,8 +606,10 @@ impl WorkerRegistry {
                 "capability": cap,
                 "environment_id": environment,
                 "active_jobs": active_jobs,
-                "max_concurrency": 1,
-                "available_slots": if ready && online && active_jobs == 0 { resource_slots } else { 0 },
+                "max_concurrency": max_slots,
+                "total_slots": max_slots,
+                "busy_slots": active_jobs.min(u64::from(max_slots)),
+                "available_slots": available,
                 "capacity_reason": if capacity_reported && w.capacity_expires_at > now { w.capacity_reason.as_deref() } else if capacity_reported { Some("capacity_expired") } else { None },
                 "capacity_expires_at": capacity_reported.then_some(w.capacity_expires_at),
                 "config_id": w.capacity_config_id,
@@ -624,6 +658,8 @@ impl WorkerRegistry {
                 "environment_id": environment,
                 "active_jobs": 0,
                 "max_concurrency": 1,
+                "total_slots": 1,
+                "busy_slots": 0,
                 "jobs_completed": 0,
                 "jobs_failed": 0,
                 "verification_checks": 0,
@@ -647,12 +683,64 @@ impl WorkerRegistry {
             "draft_workers": draft_workers,
             "quarantined_workers": quarantined_workers,
             "busy_slots": busy_slots,
+            "available_slots": available_slots,
             "total_slots": total_slots,
+            "max_concurrency": max_concurrency,
             "queued_jobs": trusted_queued.saturating_add(draft_queued),
             "queued_trusted_jobs": trusted_queued,
             "queued_draft_jobs": draft_queued,
             "leased_jobs": trusted_leased.saturating_add(draft_leased),
             "workers": workers_json,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn stats_account_for_multiple_worker_slots_and_busy_leases() {
+        let temp = tempfile::tempdir().unwrap();
+        let quarantine = QuarantineStore::load(temp.path()).unwrap();
+        let mut registry = WorkerRegistry::default();
+        let worker = WorkerState {
+            last_seen: 1_000,
+            ready: true,
+            trusted: true,
+            trusted_ready: true,
+            canary_verified: true,
+            capacity_config_id: Some("config-123".into()),
+            capacity_available_slots: 4,
+            capacity_max_slots: 4,
+            capacity_expires_at: 2_000,
+            capacity_notify: Arc::new(tokio::sync::Notify::new()),
+            ..Default::default()
+        };
+        registry.workers.insert("worker-1".into(), worker);
+        let payload = registry.build_stats_json(
+            1_000,
+            "lean4:l1",
+            "env",
+            Some("L1"),
+            true,
+            0,
+            0,
+            2,
+            &HashMap::from([(String::from("worker-1"), 2)]),
+            0,
+            0,
+            &HashMap::new(),
+            &quarantine,
+        );
+        assert_eq!(payload["max_concurrency"], 4);
+        assert_eq!(payload["total_slots"], 4);
+        assert_eq!(payload["busy_slots"], 2);
+        let row = &payload["workers"][0];
+        assert_eq!(row["max_concurrency"], 4);
+        assert_eq!(row["total_slots"], 4);
+        assert_eq!(row["busy_slots"], 2);
+        assert_eq!(row["available_slots"], 2);
     }
 }

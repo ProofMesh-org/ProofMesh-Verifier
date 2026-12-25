@@ -17,6 +17,13 @@ case "$1" in
   --version) echo 'Lean (version 4.36.0, fixture)' ;;
   -M)
     [ "$2" = 512 ] && [ "$3" = -j ] && [ "$4" = 1 ]
+    if [ "$7" = --stdin ]; then
+      [ "${LEAN_PATH:-}" = "$PWD/base" ]
+      cat >/dev/null
+      echo "'Conjectures.Demo.Test' does not depend on any axioms"
+      echo 'ProofMeshSelfcheckLean:4.36.0'
+      exit 0
+    fi
     [ "$7" = -R ] && [ "$9" = -o ]
     echo "$8" > last-root
     printf fixture > "${10}" ;;

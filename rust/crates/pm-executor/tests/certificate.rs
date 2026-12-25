@@ -20,6 +20,7 @@ fn only_return_rechecked_synthetic_artifacts() {
     ));
     let checker = dir.join(".lake/build/bin/checklemma");
     fs::create_dir_all(checker.parent().unwrap()).unwrap();
+    fs::create_dir_all(dir.join("base")).unwrap();
     fs::copy(tool, &checker).unwrap();
     let pin = "leanprover/lean4:v4.36.0";
     fs::write(dir.join("lean-toolchain"), pin).unwrap();

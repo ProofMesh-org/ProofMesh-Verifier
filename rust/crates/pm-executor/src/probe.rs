@@ -637,12 +637,13 @@ pub(crate) fn execute_targets(
             }) {
                 return fail(ExecutionClass::LeanDiag, diagnostic);
             }
-            audit_axiom_reports(&diagnostic, targets)
+            audit_axiom_reports(&diagnostic, targets, expected_version.is_some())
         }
     }
 }
 
-const AXIOM_FAULT_TAIL_BYTES: usize = 512;
+const AXIOM_FAULT_TAIL_BYTES: usize = 300;
+const AXIOM_FAULT_TAIL_LINES: usize = 4;
 
 #[derive(Debug, PartialEq, Eq)]
 struct AxiomReport<'a> {
@@ -651,132 +652,229 @@ struct AxiomReport<'a> {
 }
 
 fn format_axiom_fault(reason: &str, diagnostic: &str) -> String {
-    let filtered = diagnostic
+    let mut lines = diagnostic
         .lines()
         .filter(|line| !line.starts_with("ProofMeshSelfcheckLean:"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let trimmed = filtered.trim();
-    if trimmed.is_empty() {
+        .collect::<Vec<_>>();
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    let start = lines.len().saturating_sub(AXIOM_FAULT_TAIL_LINES);
+    let summary = lines[start..].join("\n");
+    if summary.trim().is_empty() {
         return format!("{reason} (empty compiler output)");
     }
-    let tail = if trimmed.len() <= AXIOM_FAULT_TAIL_BYTES {
-        trimmed
+    let tail = if summary.len() <= AXIOM_FAULT_TAIL_BYTES {
+        summary
     } else {
-        let mut start = trimmed.len() - AXIOM_FAULT_TAIL_BYTES;
-        while start < trimmed.len() && !trimmed.is_char_boundary(start) {
-            start += 1;
+        let mut offset = summary.len() - AXIOM_FAULT_TAIL_BYTES;
+        while offset < summary.len() && !summary.is_char_boundary(offset) {
+            offset += 1;
         }
-        &trimmed[start..]
+        summary[offset..].to_owned()
     };
     format!("{reason}\n{tail}")
 }
 
-/// Parse all Lean `#print axioms` reports from compiler output, handling both
-/// single-line reports and multi-line lists wrapped at Lean's 120-column
-/// `Std.Format.defWidth`. Fails closed on unclosed or malformed axiom lists.
-fn parse_axiom_reports(diagnostic: &str) -> Result<Vec<AxiomReport<'_>>, ()> {
-    let lines: Vec<&str> = diagnostic
-        .lines()
-        .filter(|line| !line.starts_with("ProofMeshSelfcheckLean:"))
-        .collect();
-    let mut reports = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i].trim_end();
-        if let Some(name) = line
-            .strip_prefix('\'')
-            .and_then(|s| s.strip_suffix("' does not depend on any axioms"))
-            .filter(|name| !name.is_empty() && !name.chars().any(char::is_whitespace))
-        {
-            reports.push(AxiomReport {
-                name,
-                axioms: Vec::new(),
-            });
-            i += 1;
-            continue;
-        }
-        if let Some((name, after_colon)) = line
-            .strip_prefix('\'')
-            .and_then(|s| s.split_once("' depends on axioms:"))
-            .filter(|(name, _)| !name.is_empty() && !name.chars().any(char::is_whitespace))
-        {
-            let rest = after_colon.trim();
-            let first_chunk = if rest.is_empty() {
-                i += 1;
-                if i >= lines.len() {
-                    return Err(());
-                }
-                lines[i].trim().strip_prefix('[').ok_or(())?
-            } else {
-                rest.strip_prefix('[').ok_or(())?
-            };
-            let mut body = String::new();
-            let mut current = first_chunk;
-            let mut closed = false;
-            loop {
-                if let Some((before, after)) = current.split_once(']') {
-                    if !after.trim().is_empty() {
-                        return Err(());
-                    }
-                    body.push_str(before);
-                    closed = true;
-                    break;
-                }
-                body.push_str(current);
-                body.push(' ');
-                i += 1;
-                if i >= lines.len() {
-                    break;
-                }
-                current = lines[i].trim();
-            }
-            if !closed || body.contains('[') {
-                return Err(());
-            }
-            let mut axioms = Vec::new();
-            for raw_item in body.split(',') {
-                let item = raw_item.trim();
-                if item.is_empty() || item.chars().any(char::is_whitespace) {
-                    return Err(());
-                }
-                axioms.push(item.to_owned());
-            }
-            if axioms.is_empty() {
-                return Err(());
-            }
-            reports.push(AxiomReport { name, axioms });
-            i += 1;
-            continue;
-        }
-        i += 1;
-    }
-    Ok(reports)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AxiomParseError {
+    Malformed,
+    Ambiguous,
 }
 
-fn audit_axiom_reports(diagnostic: &str, targets: &[&str]) -> ProbeOutcome {
+fn no_axiom_report_name(line: &str) -> Option<&str> {
+    line.trim_end()
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix("' does not depend on any axioms"))
+        .filter(|name| !name.is_empty() && !name.chars().any(char::is_whitespace))
+}
+
+fn axiom_report_header(line: &str) -> Option<(&str, &str)> {
+    line.trim_end()
+        .strip_prefix('\'')
+        .and_then(|s| s.split_once("' depends on axioms:"))
+        .filter(|(name, _)| !name.is_empty() && !name.chars().any(char::is_whitespace))
+}
+
+fn parse_axiom_block<'a>(block: &[&'a str]) -> Result<AxiomReport<'a>, AxiomParseError> {
+    let first = block.first().ok_or(AxiomParseError::Malformed)?.trim_end();
+    if let Some(name) = no_axiom_report_name(first) {
+        if block.len() != 1 {
+            return Err(AxiomParseError::Malformed);
+        }
+        return Ok(AxiomReport {
+            name,
+            axioms: Vec::new(),
+        });
+    }
+
+    let (name, after_colon) = axiom_report_header(first).ok_or(AxiomParseError::Malformed)?;
+    let initial = after_colon.trim();
+    if !initial.is_empty() && !initial.starts_with('[') {
+        return Err(AxiomParseError::Malformed);
+    }
+
+    // Lean may wrap immediately before a bracket, after an item, or before a
+    // comma. A single separator preserves the item boundary, while trimming
+    // each continuation handles indentation and commas on either line.
+    let mut payload = String::new();
+    payload.push_str(initial);
+    for line in &block[1..] {
+        let continuation = line.trim();
+        if continuation.is_empty() {
+            return Err(AxiomParseError::Malformed);
+        }
+        if !payload.is_empty() {
+            payload.push(' ');
+        }
+        payload.push_str(continuation);
+    }
+    let body = payload
+        .strip_prefix('[')
+        .ok_or(AxiomParseError::Malformed)?;
+    let (body, after_close) = body.split_once(']').ok_or(AxiomParseError::Malformed)?;
+    if !after_close.is_empty() || body.contains(['[', ']']) {
+        return Err(AxiomParseError::Malformed);
+    }
+    let axioms = body
+        .split(',')
+        .map(|raw| {
+            let item = raw.trim();
+            if item.is_empty() || item.chars().any(char::is_whitespace) {
+                return Err(AxiomParseError::Malformed);
+            }
+            Ok(item.to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if axioms.is_empty() {
+        return Err(AxiomParseError::Malformed);
+    }
+    Ok(AxiomReport { name, axioms })
+}
+
+fn is_axiom_report_start(line: &str) -> bool {
+    no_axiom_report_name(line).is_some() || axiom_report_header(line).is_some()
+}
+
+fn is_stdin_warning(line: &str) -> bool {
+    let Some(location) = line.trim_start().strip_prefix("<stdin>:") else {
+        return false;
+    };
+    let mut fields = location.splitn(3, ':');
+    let line_number = fields.next().unwrap_or("");
+    let column_number = fields.next().unwrap_or("");
+    let message = fields.next().unwrap_or("");
+    !line_number.is_empty()
+        && line_number.bytes().all(|byte| byte.is_ascii_digit())
+        && !column_number.is_empty()
+        && column_number.bytes().all(|byte| byte.is_ascii_digit())
+        && message.starts_with(" warning:")
+}
+
+fn is_known_axiom_tail_warning(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("lake: warning:") || line.starts_with("warning:") || is_stdin_warning(line)
+}
+
+/// Parse the exact report suffix emitted by the appended `#print axioms`
+/// commands. The compiler-version marker is the trusted tail anchor. Reports
+/// are consumed backwards in the expected target order, so a user-supplied
+/// prefix cannot replace or reorder the compiler's evidence.
+fn parse_axiom_reports<'a>(
+    diagnostic: &'a str,
+    targets: &[&str],
+    require_sentinel: bool,
+) -> Result<Vec<AxiomReport<'a>>, AxiomParseError> {
+    let lines: Vec<&str> = diagnostic.lines().collect();
+    let markers = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, line)| line.starts_with("ProofMeshSelfcheckLean:").then_some(idx))
+        .collect::<Vec<_>>();
+    let mut end = if require_sentinel || !markers.is_empty() {
+        if markers.is_empty() && require_sentinel {
+            return Err(AxiomParseError::Malformed);
+        }
+        if markers.len() > 1 {
+            return Err(AxiomParseError::Ambiguous);
+        }
+        let marker = markers[0];
+        if lines[marker + 1..]
+            .iter()
+            .any(|line| !line.trim().is_empty())
+        {
+            return Err(AxiomParseError::Malformed);
+        }
+        marker
+    } else {
+        lines.len()
+    };
+    while end > 0 && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+
+    let mut reports = Vec::with_capacity(targets.len());
+    for expected in targets.iter().rev() {
+        while end > 0 && is_known_axiom_tail_warning(lines[end - 1]) {
+            end -= 1;
+            while end > 0 && lines[end - 1].trim().is_empty() {
+                end -= 1;
+            }
+        }
+        if end == 0 {
+            return Err(AxiomParseError::Malformed);
+        }
+        let last = lines[end - 1];
+        let start = if no_axiom_report_name(last).is_some() {
+            end - 1
+        } else {
+            (0..end)
+                .rev()
+                .find(|&idx| axiom_report_header(lines[idx]).is_some())
+                .ok_or(AxiomParseError::Malformed)?
+        };
+        let report = parse_axiom_block(&lines[start..end])?;
+        if report.name != *expected {
+            return Err(AxiomParseError::Malformed);
+        }
+        reports.push(report);
+        end = start;
+        while end > 0 && lines[end - 1].trim().is_empty() {
+            end -= 1;
+        }
+    }
+
+    // Diagnostics before the server-appended report suffix are allowed, but a
+    // second report there is an ambiguous/spoofed evidence stream. In
+    // particular, never silently skip a user-printed report or a truncated
+    // report prefix.
+    if lines[..end].iter().any(|line| is_axiom_report_start(line)) {
+        return Err(AxiomParseError::Ambiguous);
+    }
+    Ok(reports.into_iter().rev().collect())
+}
+
+fn audit_axiom_reports(diagnostic: &str, targets: &[&str], require_sentinel: bool) -> ProbeOutcome {
     let fail = |class, msg| ProbeOutcome::Failed {
         class,
         diagnostic: msg,
     };
-    let Ok(reports) = parse_axiom_reports(diagnostic) else {
-        return fail(
-            ExecutionClass::EnvFault,
-            format_axiom_fault("missing Lean axiom report", diagnostic),
-        );
+    let reports = match parse_axiom_reports(diagnostic, targets, require_sentinel) {
+        Ok(reports) => reports,
+        Err(AxiomParseError::Ambiguous) => {
+            return fail(
+                ExecutionClass::EnvFault,
+                format_axiom_fault("ambiguous Lean axiom report", diagnostic),
+            )
+        }
+        Err(AxiomParseError::Malformed) => {
+            return fail(
+                ExecutionClass::EnvFault,
+                format_axiom_fault("missing Lean axiom report", diagnostic),
+            )
+        }
     };
-    if reports.len() > targets.len() {
-        return fail(
-            ExecutionClass::EnvFault,
-            format_axiom_fault("ambiguous Lean axiom report", diagnostic),
-        );
-    }
-    if reports.len() < targets.len()
-        || reports
-            .iter()
-            .zip(targets.iter())
-            .any(|(report, &expected)| report.name != expected)
-    {
+    if reports.len() != targets.len() {
         return fail(
             ExecutionClass::EnvFault,
             format_axiom_fault("missing Lean axiom report", diagnostic),
@@ -798,6 +896,10 @@ fn audit_axiom_reports(diagnostic: &str, targets: &[&str]) -> ProbeOutcome {
 mod tests {
     use super::{audit_axiom_reports, format_axiom_fault, insert_frozen_bindings, ProbeOutcome};
     use pm_verifier_domain::ExecutionClass;
+
+    fn audit(diagnostic: &str, targets: &[&str]) -> ProbeOutcome {
+        audit_axiom_reports(diagnostic, targets, true)
+    }
 
     #[test]
     fn shared_wrapper_rejects_root_gap_before_outer_end() {
@@ -910,7 +1012,7 @@ mod tests {
 
     #[test]
     fn multiline_wrapped_axiom_report_passes_and_rejects_unapproved() {
-        let target = "ProofMesh.Node_p375_exclude_two_smooth_divisors_60_61_hi_no37_no41_div43_div47_div31_div53.goal";
+        let target = "ProofMesh.Node_p375_exclude_two_smooth_divisors_60_61_hi_no37_no41_div43_div47_div31_no53.goal";
         let wrapped = format!(
             "<stdin>:416:50: warning: Variable name `hcop` is not explicitly referenced.\n\
              '{target}' depends on axioms: [Classical.choice,\n\
@@ -918,21 +1020,35 @@ mod tests {
               propext]\n\
              ProofMeshSelfcheckLean:4.36.0\n"
         );
+        assert!(matches!(audit(&wrapped, &[target]), ProbeOutcome::Checked));
+
+        let next_line_bracket = format!(
+            "'{target}' depends on axioms:\n\
+             [Classical.choice,\n\
+              propext]\n\
+             ProofMeshSelfcheckLean:4.36.0\n"
+        );
         assert!(matches!(
-            audit_axiom_reports(&wrapped, &[target]),
+            audit(&next_line_bracket, &[target]),
             ProbeOutcome::Checked
         ));
 
-        let next_line_bracket = format!(
-            "ProofMeshSelfcheckLean:4.36.0\n\
-             '{target}' depends on axioms:\n\
-             [Classical.choice,\n\
-              propext]\n"
-        );
-        assert!(matches!(
-            audit_axiom_reports(&next_line_bracket, &[target]),
-            ProbeOutcome::Checked
-        ));
+        for malformed in [
+            format!(
+                "'{target}' depends on axioms: [prop\n ext]\nProofMeshSelfcheckLean:4.36.0\n"
+            ),
+            format!(
+                "'{target}' depends on axioms: [propext\n Classical.choice]\nProofMeshSelfcheckLean:4.36.0\n"
+            ),
+        ] {
+            assert!(matches!(
+                audit(&malformed, &[target]),
+                ProbeOutcome::Failed {
+                    class: ExecutionClass::EnvFault,
+                    ..
+                }
+            ));
+        }
 
         let forbidden_multiline = format!(
             "'{target}' depends on axioms: [Classical.choice,\n\
@@ -941,7 +1057,7 @@ mod tests {
              ProofMeshSelfcheckLean:4.36.0\n"
         );
         assert!(matches!(
-            audit_axiom_reports(&forbidden_multiline, &[target]),
+            audit(&forbidden_multiline, &[target]),
             ProbeOutcome::Failed {
                 class: ExecutionClass::LeanDiag,
                 ..
@@ -950,14 +1066,153 @@ mod tests {
     }
 
     #[test]
+    fn single_line_empty_axioms_and_windows_line_endings_pass() {
+        assert!(matches!(
+            audit(
+                "'short.goal' depends on axioms: [propext, Classical.choice, Quot.sound]\nProofMeshSelfcheckLean:4.36.0\n",
+                &["short.goal"]
+            ),
+            ProbeOutcome::Checked
+        ));
+        assert!(matches!(
+            audit(
+                "'short.goal' does not depend on any axioms\r\nProofMeshSelfcheckLean:4.36.0\r\n",
+                &["short.goal"]
+            ),
+            ProbeOutcome::Checked
+        ));
+        assert!(matches!(
+            audit(
+                "'short.goal' depends on axioms: [propext\r\n, Classical.choice,\r\n Quot.sound]\r\nProofMeshSelfcheckLean:4.36.0\r\n",
+                &["short.goal"]
+            ),
+            ProbeOutcome::Checked
+        ));
+    }
+
+    #[test]
+    fn mixed_targets_are_consumed_in_reverse_output_order() {
+        let long = "ProofMesh.Node_p375_exclude_two_smooth_divisors_60_61_hi_no37_no41_div43_div47_div31_no53.goal";
+        let diag = format!(
+            "'short.goal' does not depend on any axioms\n\
+             '{long}' depends on axioms: [propext\n\
+             , Classical.choice,\n\
+             Quot.sound]\n\
+             ProofMeshSelfcheckLean:4.36.0\n"
+        );
+        assert!(matches!(
+            audit(&diag, &["short.goal", long]),
+            ProbeOutcome::Checked
+        ));
+    }
+
+    #[test]
+    fn folded_forbidden_axioms_are_rejected_on_any_continuation_line() {
+        let target = "long.goal";
+        for report in [
+            "'long.goal' depends on axioms: [propext,\n sorryAx,\n Quot.sound]\nProofMeshSelfcheckLean:4.36.0\n",
+            "'long.goal' depends on axioms: [propext,\n Classical.choice,\n customAx]\nProofMeshSelfcheckLean:4.36.0\n",
+            "'long.goal' depends on axioms: [propext,\n Classical.choice,\n Lean.trustCompiler]\nProofMeshSelfcheckLean:4.36.0\n",
+        ] {
+            assert!(matches!(
+                audit(report, &[target]),
+                ProbeOutcome::Failed {
+                    class: ExecutionClass::LeanDiag,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn report_suffix_and_prefix_spoofing_fail_closed() {
+        for (diag, expected) in [
+            (
+                "'goal' depends on axioms: [propext,\nProofMeshSelfcheckLean:4.36.0\n",
+                "missing Lean axiom report",
+            ),
+            (
+                "'goal' depends on axioms: [propext]\nunknown trailing output\nProofMeshSelfcheckLean:4.36.0\n",
+                "missing Lean axiom report",
+            ),
+            (
+                "'goal' does not depend on any axioms\n'goal' depends on axioms: [propext]\nProofMeshSelfcheckLean:4.36.0\n",
+                "ambiguous Lean axiom report",
+            ),
+            (
+                "'other' does not depend on any axioms\nProofMeshSelfcheckLean:4.36.0\n",
+                "missing Lean axiom report",
+            ),
+            (
+                "'goal' depends on axioms: [propext]\nProofMeshSelfcheckLean:4.36.0\nunknown tail\n",
+                "missing Lean axiom report",
+            ),
+        ] {
+            let outcome = audit(diag, &["goal"]);
+            assert!(
+                matches!(
+                    outcome,
+                    ProbeOutcome::Failed {
+                        class: ExecutionClass::EnvFault,
+                        ref diagnostic
+                    } if diagnostic.starts_with(expected)
+                ),
+                "case={diag:?} got={outcome:?}"
+            );
+        }
+    }
+
+    #[test]
     fn trailing_warnings_and_stderr_noise_do_not_hide_axiom_report() {
         let diag = "'goal' depends on axioms: [propext, Classical.choice, Quot.sound]\n\
                     <stdin>:99:0: warning: `Nat.old` has been deprecated\n\
                     lake: warning: cache notice\n\
                     ProofMeshSelfcheckLean:4.36.0\n";
+        assert!(matches!(audit(diag, &["goal"]), ProbeOutcome::Checked));
         assert!(matches!(
-            audit_axiom_reports(diag, &["goal"]),
+            audit(
+                "'goal' depends on axioms: [propext, Classical.choice, Quot.sound]\n\
+                 warning: cache notice\n\
+                 ProofMeshSelfcheckLean:4.36.0\n",
+                &["goal"]
+            ),
             ProbeOutcome::Checked
+        ));
+    }
+
+    #[test]
+    fn stdin_warning_shape_is_strict_and_only_tail_warnings_are_skipped() {
+        for warning in [
+            "<stdin>:99:0 warning: missing separator",
+            "<stdin>:line:0: warning: non-numeric line",
+            "<stdin>:99:column: warning: non-numeric column",
+            "<stdin>:99:0:warning: missing space",
+            "<stdin>:99:0: warning missing final colon",
+        ] {
+            let diag = format!(
+                "'goal' depends on axioms: [propext, Classical.choice, Quot.sound]\n\
+                 {warning}\n\
+                 ProofMeshSelfcheckLean:4.36.0\n"
+            );
+            assert!(matches!(
+                audit(&diag, &["goal"]),
+                ProbeOutcome::Failed {
+                    class: ExecutionClass::EnvFault,
+                    ..
+                }
+            ));
+        }
+
+        let warning_inside_report = "'goal' depends on axioms: [propext,\n\
+                                     <stdin>:99:0: warning: forged continuation\n\
+                                     Classical.choice, Quot.sound]\n\
+                                    ProofMeshSelfcheckLean:4.36.0\n";
+        assert!(matches!(
+            audit(warning_inside_report, &["goal"]),
+            ProbeOutcome::Failed {
+                class: ExecutionClass::EnvFault,
+                ..
+            }
         ));
     }
 
@@ -965,42 +1220,42 @@ mod tests {
     fn spoofed_duplicate_and_malformed_axiom_reports_fail_closed() {
         for (diag, targets, expected_msg) in [
             (
-                "'goal' does not depend on any axioms\n'goal' depends on axioms: [sorryAx]\n",
+                "'goal' does not depend on any axioms\n'goal' depends on axioms: [sorryAx]\nProofMeshSelfcheckLean:4.36.0\n",
                 &["goal"][..],
                 "ambiguous Lean axiom report",
             ),
             (
-                "'other' does not depend on any axioms\n'goal' does not depend on any axioms\n",
+                "'other' does not depend on any axioms\n'goal' does not depend on any axioms\nProofMeshSelfcheckLean:4.36.0\n",
                 &["goal"][..],
                 "ambiguous Lean axiom report",
             ),
             (
-                "'two' does not depend on any axioms\n'one' does not depend on any axioms\n",
+                "'two' does not depend on any axioms\n'one' does not depend on any axioms\nProofMeshSelfcheckLean:4.36.0\n",
                 &["one", "two"][..],
                 "missing Lean axiom report",
             ),
             (
-                "'goal' depends on axioms: [Classical.choice,\n propext\n",
+                "'goal' depends on axioms: [Classical.choice,\n propext\nProofMeshSelfcheckLean:4.36.0\n",
                 &["goal"][..],
                 "missing Lean axiom report",
             ),
             (
-                "'goal' depends on axioms: []\n",
+                "'goal' depends on axioms: []\nProofMeshSelfcheckLean:4.36.0\n",
                 &["goal"][..],
                 "missing Lean axiom report",
             ),
             (
-                "'goal' depends on axioms: [propext] trailing\n",
+                "'goal' depends on axioms: [propext] trailing\nProofMeshSelfcheckLean:4.36.0\n",
                 &["goal"][..],
                 "missing Lean axiom report",
             ),
             (
-                "'goal' depends on axioms: [propext,\n<stdin>:1:0: warning: note [x]\n",
+                "'goal' depends on axioms: [propext,\n<stdin>:1:0: warning: note [x]\nProofMeshSelfcheckLean:4.36.0\n",
                 &["goal"][..],
                 "missing Lean axiom report",
             ),
         ] {
-            let outcome = audit_axiom_reports(diag, targets);
+            let outcome = audit(diag, targets);
             assert!(
                 matches!(
                     outcome,
@@ -1024,13 +1279,14 @@ mod tests {
             "missing Lean axiom report (empty compiler output)"
         );
         let long_diag = format!(
-            "ProofMeshSelfcheckLean:4.36.0\n{}tail-marker-ℕ→Prop\n",
+            "old-1\nold-2\nold-3\nold-4\nold-5\n{}tail-marker-ℕ→Prop\nProofMeshSelfcheckLean:4.36.0\n",
             "警告".repeat(300)
         );
         let msg = format_axiom_fault("missing Lean axiom report", &long_diag);
         assert!(msg.starts_with("missing Lean axiom report\n"));
         assert!(!msg.contains("ProofMeshSelfcheckLean:"));
         assert!(msg.ends_with("tail-marker-ℕ→Prop"));
-        assert!(msg.len() <= "missing Lean axiom report\n".len() + 512);
+        assert!(msg.lines().count() <= 5);
+        assert!(msg.len() <= "missing Lean axiom report\n".len() + 300);
     }
 }

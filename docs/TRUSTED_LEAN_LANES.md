@@ -4,7 +4,7 @@
 
 | 档位 | capability | 必备条件与通过含义 |
 | --- | --- | --- |
-| AXIOMS | `lean4:axioms` | 校验冻结签名，编译后对指定声明运行传递公理检查。 |
+| AXIOMS | `lean4:axioms` | 校验冻结签名，编译后对指定声明运行传递公理检查（严格解析 Lean 多行换行公理报告并跳过带位置信息的编译警告）。 |
 | L2 | `lean4:l2` | Lean 和 Lake 加本地 toolkit。完整预检包括上游守卫和公理检查。 |
 | BUILD_L1 | `lean4:module-build` | 签名环境以 `:build-l1` 结尾。在该环境的独占锁下构建已部署模块。 |
 | BUILD_L2 | `lean4:module-build` | 签名环境以 `:build-l2` 结尾。在独立的 L2 基线上执行同一 Lake 构建协议。 |
@@ -15,8 +15,8 @@
 ## 部署一个队列
 
 1. 固定通过审核的二进制、Lean、Lake、项目和所有外部工具，单独配置进程权限、网络隔离、资源上限和工作空间。用不同的队列目录、地址、Worker ID 和凭据隔离项目与档位。不要把 Host 数据库、成员凭据或签名密钥挂给 Worker。
-2. 服务端设置 `PM_VERIFY_BIND`、`PM_VERIFY_STATE`。与 Worker 共用 `PM_VERIFY_CAPABILITY`、`PM_VERIFY_ENVIRONMENT`、`PM_VERIFY_WORKER_ID`、`PM_VERIFY_WORKER_TOKEN`。服务端与 Host 共用 `PM_VERIFY_SUBMIT_TOKEN` 和 `PM_VERIFY_RECEIPT_KEY`。三类密钥均独立生成，每个至少 32 个可见 ASCII 字符。先启动队列。
-3. Worker 设 `PM_VERIFY_URL`，指向本队列。使用下面的基线和各档配置。先执行 `pm-worker --service-once` 做准入验证，再以 `pm-worker --service` 持续轮询。重启时检查心跳路径与工作目录权限。
+2. 服务端设置 `PM_VERIFY_BIND`、`PM_VERIFY_STATE`。专用档位与单节点实例另与 Worker 共用 `PM_VERIFY_CAPABILITY`、`PM_VERIFY_ENVIRONMENT`、`PM_VERIFY_WORKER_ID`、`PM_VERIFY_WORKER_TOKEN`（统一 L1 池配置 `PM_VERIFY_HOST_URL` 启用 PAT 鉴权后，静态 `PM_VERIFY_WORKER_TOKEN` / `PM_VERIFY_WORKER_ID` 为可选配对项，详见 [deploy/README.md](../deploy/README.md)）。服务端与 Host 共用 `PM_VERIFY_SUBMIT_TOKEN` 和 `PM_VERIFY_RECEIPT_KEY`。所有静态密钥均须独立互异、至少 32 个可见 ASCII 字符且不得以 `pmt_` 开头（`pmt_` 保留给参与方 PAT）。先启动队列。
+3. Worker 设 `PM_VERIFY_URL`，指向本队列（令牌支持 `PM_VERIFY_WORKER_TOKEN` 或绝对路径文件 `PM_VERIFY_WORKER_TOKEN_FILE`；PAT 节点可通过 `--display-name` / `PM_VERIFY_DISPLAY_NAME` 设置显示名且应省略 `--worker-id`）。使用下面的基线和各档配置。先执行 `pm-worker --service-once` 做准入验证，再以 `pm-worker --service` 持续轮询。重启时检查心跳路径与工作目录权限。
 
 ```dotenv
 # 示例为 L2，服务与 Worker 的前三项必须一致
@@ -46,11 +46,51 @@ PM_VERIFY_TOOLKIT_REPO=/srv/goldbach-proofs
 
 使用 `POST /v1/enqueue-lean` 发送 11 字段 `request`、`source`、`signatures`、`target_module` 和 `allowed_imports`。证明类仅一个冻结签名，构建类的签名和导入列表均为空。每次重试保持请求 ID、摘要、目标和全部载荷一致。专用档位拒绝无正文的 `/v1/enqueue`，不接收命令、工具路径或草稿标志。
 
-先按[部署说明](../deploy/README.md#resource-protocol-v1)升级 Server 和反向代理。新 Worker 经容量协商后使用 `POST /v1/resource-claim`，旧 Worker 使用 `POST /v1/claim`。两者均使用 Worker 令牌，专用档位还核对 `X-PM-Capability`、`X-PM-Environment`、`X-PM-Worker-Id`。不匹配返回 422，保留原任务的尝试次数。先核对鉴权后的 `GET /v1/stats` 中 `effective_kinds` 和在线时间，再用合成输入验证 `/v1/status` 的签名回执。只有真实工具完成正反例才开放正式流量。
+先按[部署说明](../deploy/README.md#resource-protocol-v1)升级 Server 和反向代理。新 Worker 经容量协商后使用 `POST /v1/resource-claim`，旧 Worker 使用 `POST /v1/claim`。两者均使用 Worker 令牌，专用档位还核对 `X-PM-Capability`、`X-PM-Environment`、`X-PM-Worker-Id`。不匹配返回 422，保留原任务的尝试次数。先核对鉴权后的 `GET /v1/stats` 中 `effective_kinds`、`worker_version`（来自 `X-PM-Worker-Version`）、`backend` 和在线时间，再用合成输入验证 `/v1/status` 的签名回执。只有真实工具完成正反例才开放正式流量。
 
 运行仓库回归时使用 `cargo build --workspace --bins --locked`，然后执行 `python3 tests/service_e2e.py target/debug/pm-verifier-server target/debug/pm-worker /opt/lean/bin/lean`。此套件使用真实 Lean 和 Lake，守卫与证书工具使用合成夹具。搭配主仓的 `scripts/e2e_verifier_lanes.py` 可指定真实守卫和证书工作区。
 
 灰度按项目逐档打开。异常时先停止 Host 对该档的派发，排空或冻结该队列，保留状态、载荷目录和用于核对旧回执的密钥。恢复时沿用原环境和请求 ID，重查 `status` 后继续。任何离线、超时或工具不可用的结果都不能替代通过回执。
+
+## 租约、重排与终态
+
+### 持久队列（受信 L1 与五个专用档位）
+
+- **租约 TTL 与续租**：服务端通过 `PM_VERIFY_LEASE_TTL_SECS` 配置租约时长（默认 `120` 秒，范围 `5–3600`）。Worker 默认按 `(ttl / 3).clamp(1, 40).min(ttl - 1)` 自动周期性调用 `POST /v1/renew` 续租，也可通过 `--renew-secs` 或 `PM_VERIFY_RENEW_SECS` 在 `1–60` 秒内显式指定；长任务依靠自动续租保活，无需盲目拉大 TTL。`POST /v1/complete` 期间保持 `10s` 独立超时续约客户端活跃以保护短 TTL 租约。
+- **尝试上限与 `InfraFault` 重排**：持久队列沿用 `QueueStore` 默认 `max_attempts = 3`（协议范围 `1–32`；离线 `pm-verifier-contract serve` 可用 `--max-attempts` 调整，`pm-verifier-server` 当前不提供环境变量覆盖）。每次 `InfraFault` 回执（`resource_limit` / `timeout` / `environment`）消耗一次尝试：`attempts < max_attempts` 时清空租约回到 `queued` 并返回 `requeued`；达到 `max_attempts` 的当次尝试不再重排，直接按终态 `completed` 落盘并签发该故障回执。
+- **租约过期回收**：活跃租约到达 `expires_at <= now` 后，会在下一次 `claim` / `resource-claim`（离线队列还支持 `POST /v1/reap`）触发 `reap_expired`，在 `attempt_history` 追加一条 `infra_fault` / `timeout`（`detail="lease_expired"`）：未达 `max_attempts` 回到 `queued` 换发新 `epoch` 与 `lease_id`，达到 `max_attempts` 进入终态 `exhausted`。
+- **执行前资源退回（不消耗尝试次数）**：在 `POST /v1/start` 之前调用 `POST /v1/decline` 会回退 `attempts` 并将任务放回 `queued`；`reason="temporary"` 对该 Worker 退避 `30` 秒，`reason="permanent"` 排除该 Worker 的当前 `config_id`（直至配置指纹变化）。已调用 `POST /v1/start` 后不得再 `decline`，执行期故障一律走回执。
+- **终态与幂等边界**：`passed`、`failed`（`proof_rejected`）、离线 `not_run` 及达到 `max_attempts` 的 `infra_fault` 回执均为终态 `completed`；`exhausted` **仅**由持久队列租约过期达到上限产生，没有回执，不等同于证明失败。同回执重放返回 `replayed`，同请求提交不同回执返回 `409 receipt_conflict`，旧租约/旧 `epoch` 返回 `409 stale_lease`。
+- **受信队列不接受 `not_run`**：`POST /v1/complete` 收到 `outcome="not_run"` 返回 `400 invalid_receipt`，不改任务状态、不写回执也不签名（`pm-verifier-server` 只在真实执行结果上结算）。`not_run` 只属于离线协议工具（`pm-verifier-contract serve`）；执行端未能运行时上报 `infra_fault` 加对应 `failure_class`，按上面的尝试预算重排。草稿队列同样拒绝 `not_run`。
+- **结算记录清理**：`pm-verifier-server` 每 `600` 秒后台清理一次已结算条目（入队达到保留阈值时也会触发），按 `PM_VERIFY_RETENTION_SECS`（默认 `86400` 秒，上限 365 天）与 `3072` 条保留上限（低于 `queue.json` 的 `4096` 硬上限）只回收 `completed` / `exhausted`，绝不删除 `queued` / `leased`。
+
+### 内存草稿队列（`lean4:l1-draft`，仅统一 L1 池启用）
+
+- **隔离与上限**：纯内存队列，不写 `queue.json`，不调用 `ReceiptSigner`，回执始终 `trusted: false`、`signed: null`。总容量上限 `2048`（含排队、在途、已结算），排队与已结算记录均在 `1800` 秒（30 分钟）后过期，尝试上限固定为 `3` 次（`DRAFT_MAX_ATTEMPTS = 3`）。
+- **失败时间退避与健康节点唤醒（`#54` / `#58`）**：草稿任务收到 `InfraFault`（未达 3 次，重排至队尾）或租约过期回收（未达 3 次，重排至队头）时，均按**失败/回收时刻**记录该 Worker 的 `30` 秒退避（`FAILED_WORKER_BACKOFF_SECS = 30`），同时广播 `notify_draft.notify_waiters()` 唤醒等待中的健康节点立即认领，避免故障节点立即抢回同一任务。
+- **执行前退回**：草稿同样支持 `POST /v1/start` 前的 `POST /v1/decline`（不消耗尝试次数并广播唤醒）；`temporary` 对该 Worker 退避 `10` 秒，`permanent` 排除当前 `config_id`。
+- **终态差异**：草稿达到 3 次上限时（无论是 `InfraFault` 回执还是租约过期回收），均进入 `state: "completed"` 并写入 `draft_result`（租约过期记为 `outcome="infra_fault"`、`failure_class="timeout"`、`detail="draft verification lease expired"`、`trusted=false`），**不使用 `exhausted` 状态**。
+
+### PAT 节点冷却与负向金丝雀
+
+- 非静态 PAT 节点发生环境类故障会触发冷却：首次 `15` 秒，连续 `>= 2` 次 `300` 秒；任务预算故障（`resource_limit` / `timeout`）记录统计但不会重置节点的 `ready` / `trusted_ready` 状态。
+- 负向金丝雀默认每完成 `PM_VERIFY_CANARY_INTERVAL=10` 项任务触发一次（`0` 关闭），从实证语料或内置种子生成 `sorry_injection` / `forbidden_axiom` / `type_mismatch` 三类必败样本。任何节点误报 `passed` 会被 `0ms` 内存+磁盘（`quarantined.json`）隔离并异步回调 Host `POST /internal/verifiers/quarantine`。
+
+## 与 Host 的责任划分
+
+表责与主仓对账基线见 [QUEUE_BRIDGE.md](QUEUE_BRIDGE.md)（Host 侧契约由主仓维护，关联 [ProofMesh#1165](https://github.com/ProofMesh-org/ProofMesh/issues/1165)，本仓不重复复制 Host 表结构与迁移细节）：
+
+- **PM Host**：项目、交付、成员角色/PAT 与派发对账的唯一权威；决定单节点固定 `PM_VERIFY_WORKER_ID` 或多节点池 `PM_VERIFY_WORKER_ID=*` 及 `PM_VERIFY_REQUIRED_MODULES`；验收独立服务签发的 HMAC 回执后更新交付证明状态。
+- **`pm-verifier-server`**：独立承载执行队列、租约、重排、终态、HMAC 签名回执（`PM_VERIFY_RECEIPT_KEY` / `PM_VERIFY_RECEIPT_KEY_ID`）、防自验证（`PM_VERIFY_ALLOW_SELF_VERIFY=0`）与负向金丝雀隔离；配置回环 `PM_VERIFY_HOST_URL` 时通过 `GET /api/health` 校验 PAT（空闲长轮询最多复用 10 秒缓存，受信 L1 派发前要求缓存不超过 2 秒，受信续租与签发回执强制 0 缓存实时核验）并在触发隔离时通知 `POST /internal/verifiers/quarantine`；绝不读写 PM 数据库。
+- **`pm-worker`**：负责资源准入、认领、执行、续租、上报回执、有界排空（详见 [deploy/README.md](../deploy/README.md#bounded-drain--long-poll-wakeup)）及健康心跳；不持有 Host 或 PM 数据库凭据，也不回写 Host 状态。
+
+## 资源配置（`#35` / `#36` 之后）
+
+完整准入算法、内存断路器与 Personal 模式说明以 [RESOURCE_BUDGET.md](RESOURCE_BUDGET.md) 和 [deploy/README.md](../deploy/README.md#resource-protocol-v1) 为准，核心约束摘要如下：
+
+- **地址空间与内存**：执行器不再根据物理内存给 Lean 设置固定 `RLIMIT_AS`（沿用进程既有地址空间限制），物理内存由 Lean `-M` 堆上限与容器 cgroup 约束；外部 Lab Runner 仍单独强制 `RLIMIT_AS`（`PM_VERIFY_RUNNER_MAX_MEM_BYTES`，默认 `4 GiB`，允许 `64 MiB–64 GiB`）。
+- **Lean 超时与堆**：默认超时 `180` 秒（`PM_VERIFY_LEAN_TIMEOUT_SECS`，范围 `1–600`）。普通任务默认堆 `1024 MiB`；允许导入含 `Mathlib`（或子模块，或导入元数据缺失）时默认至少 `8192 MiB`，显式配置更小会被拒绝；`PM_VERIFY_LEAN_MEMORY_MB` 允许 `256–32768`。
+- **Lean 线程**：默认按有效 CPU 配额（进程亲和性与可见祖先 cgroup 配额交集）向上取整并封顶 `16`；显式 `PM_VERIFY_LEAN_THREADS` 允许 `1–64` 且不得超过可分配线程数。
 
 ## 可信 L1 的项目依赖
 
