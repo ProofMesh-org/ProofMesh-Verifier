@@ -49,6 +49,7 @@ use tower::ServiceExt;
 
 mod queue_capacity;
 mod queue_index;
+mod trusted_completion;
 
 const HOST_TOKEN: &str = "host-token-0123456789abcdef0123456789";
 const WORKER_TOKEN: &str = "worker-token-0123456789abcdef01234567";
