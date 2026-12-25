@@ -7,11 +7,6 @@ on:
       - '.github/workflows/deploy-production.yml'
       - 'deploy/proofmesh-verifier-deploy.sh'
   workflow_dispatch:
-    inputs:
-      skip_tests:
-        description: 'Skip unit tests when commit already passed CI (fast production deploy)'
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -44,7 +39,6 @@ jobs:
       - name: Validate receiver script syntax
         run: bash -n deploy/proofmesh-verifier-deploy.sh
       - name: Run unit tests for pm-verifier-server
-        if: "!(github.event_name == 'workflow_dispatch' && inputs.skip_tests)"
         run: cargo test --locked -p pm-verifier-server
       - name: Build static pm-verifier-server release binary
         env:
@@ -86,7 +80,8 @@ jobs:
     needs: [build]
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'ProofMesh-org/ProofMesh-Verifier'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: prod-deploy
