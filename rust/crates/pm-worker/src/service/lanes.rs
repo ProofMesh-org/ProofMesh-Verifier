@@ -4,7 +4,6 @@ use super::{
     plan::{is_safe_abs_path, LocalLeanConfig},
     ServiceError,
 };
-use pm_domain::ExecutionClass;
 use pm_executor::{
     certificate,
     preflight::Toolkit,
@@ -15,6 +14,7 @@ use pm_verifier_contract::{
     lean::{valid_module_name, LeanLane},
     protocol::{FailureClass, Outcome, Request},
 };
+use pm_verifier_domain::ExecutionClass;
 use std::{
     collections::BTreeSet,
     os::unix::fs::PermissionsExt,

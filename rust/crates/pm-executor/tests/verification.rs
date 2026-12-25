@@ -1,9 +1,9 @@
 #![cfg(target_os = "linux")]
-use pm_domain::ExecutionClass::*;
 use pm_executor::{
     verification::{Module, Verifier},
     Limits, ProbeOutcome, TrustedBaseline,
 };
+use pm_verifier_domain::ExecutionClass::*;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,

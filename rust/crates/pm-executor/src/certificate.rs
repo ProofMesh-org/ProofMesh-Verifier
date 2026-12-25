@@ -5,7 +5,7 @@ use crate::{
     probe::valid_declaration,
     verification::{Module, Verifier},
 };
-use pm_domain::{
+use pm_verifier_domain::{
     CertificateArtifact, CertificateDependency,
     ExecutionClass::{self, EnvFault, ResourceLimit},
 };

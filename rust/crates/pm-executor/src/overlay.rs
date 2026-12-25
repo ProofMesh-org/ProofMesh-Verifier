@@ -1,7 +1,7 @@
 //! Linux private overlay cache for independently authorized, pinned manifests.
 //! The caller supplies the measured local inventory and owns process isolation.
 use crate::{guard, probe, verification::Verifier, workspace_lock, Limits, Termination};
-use pm_domain::ExecutionClass::{self, EnvFault, ResourceLimit, Transport};
+use pm_verifier_domain::ExecutionClass::{self, EnvFault, ResourceLimit, Transport};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{

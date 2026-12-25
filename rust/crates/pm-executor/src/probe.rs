@@ -1,5 +1,5 @@
 use crate::{run_with_lean_env, LeanEnv, Limits, RunOptions, SandboxPolicy, Termination};
-use pm_domain::ExecutionClass;
+use pm_verifier_domain::ExecutionClass;
 use std::{ffi::OsStr, path::Path, process::ExitStatus, sync::atomic::AtomicBool};
 
 /// A trusted local Lean probe. For untrusted submissions the Worker must first
@@ -797,7 +797,7 @@ fn audit_axiom_reports(diagnostic: &str, targets: &[&str]) -> ProbeOutcome {
 #[cfg(test)]
 mod tests {
     use super::{audit_axiom_reports, format_axiom_fault, insert_frozen_bindings, ProbeOutcome};
-    use pm_domain::ExecutionClass;
+    use pm_verifier_domain::ExecutionClass;
 
     #[test]
     fn shared_wrapper_rejects_root_gap_before_outer_end() {

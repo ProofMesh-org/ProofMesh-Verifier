@@ -1,6 +1,5 @@
 //! Local plan loading, validation, Lean 4 verification, and hardened Lab Runner v1 execution.
 use super::ServiceConfig;
-use pm_domain::ExecutionClass;
 use pm_executor::{
     verification::{Module, Verifier},
     Limits, TrustedBaseline,
@@ -12,6 +11,7 @@ use pm_verifier_contract::protocol::{
 use pm_verifier_contract::runner::{
     validate_runner_job_json, validate_runner_result_json, ParsedRunnerJob, MAX_RUNNER_JOB_BYTES,
 };
+use pm_verifier_domain::ExecutionClass;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{

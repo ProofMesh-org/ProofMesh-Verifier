@@ -4,6 +4,7 @@
 //! `HMAC-SHA256(key, "pm-verifier-v1\n" || payload)` hex-encoded in `signed.mac`.
 use hmac::{Hmac, Mac};
 use pm_verifier_contract::{
+    fs_util::atomic_write_bytes,
     protocol::{is_valid_identifier, is_valid_sha256_hex, Receipt},
     queue::QueueError,
 };
@@ -12,15 +13,13 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs::{self, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 
 pub const SIGNING_DOMAIN: &[u8] = b"pm-verifier-v1\n";
 const MAX_SIGNED_RECEIPT_BYTES: u64 = 65_536;
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +81,7 @@ impl ReceiptSigner {
             .map_err(|e| QueueError::Io(format!("serialize signed receipt: {e}")))?;
         bytes.push(b'\n');
         atomic_write_bytes(&self.receipt_path(request_id), &bytes)
+            .map_err(|e| QueueError::Io(format!("write signed receipt: {e}")))
     }
 
     pub fn remove(&self, request_id: &str) {
@@ -200,72 +200,6 @@ fn open_sidecar_file(path: &Path) -> Result<Option<fs::File>, QueueError> {
         )),
         Err(err) => Err(QueueError::Io(format!("open signed receipt: {err}"))),
     }
-}
-
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), QueueError> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(dir) = parent {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder
-            .create(dir)
-            .map_err(|e| QueueError::Io(format!("create signed_receipts dir: {e}")))?;
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| QueueError::Io("signed receipt path has no file name".into()))?;
-    let pid = std::process::id();
-    let mut attempt = 0u32;
-    let (temp_path, mut file) = loop {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let candidate = path.with_file_name(format!(".{file_name}.tmp-{pid}-{nanos}-{seq}"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&candidate) {
-            Ok(file) => break (candidate, file),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 32 => {
-                attempt += 1;
-            }
-            Err(err) => {
-                return Err(QueueError::Io(format!(
-                    "create signed receipt temp file: {err}"
-                )));
-            }
-        }
-    };
-
-    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&temp_path);
-        return Err(QueueError::Io(format!("write/sync signed receipt: {err}")));
-    }
-    if let Err(err) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(QueueError::Io(format!("rename signed receipt: {err}")));
-    }
-    #[cfg(unix)]
-    {
-        if let Ok(dir) = fs::File::open(parent.unwrap_or_else(|| Path::new("."))) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
 }
 
 #[cfg(all(test, unix))]

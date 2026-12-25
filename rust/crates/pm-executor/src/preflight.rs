@@ -1,6 +1,6 @@
 //! Local L2 adapter for a separately admitted, isolated heavy environment.
 use crate::{verification::Module, Limits, RunOptions, SandboxPolicy, Termination};
-use pm_domain::ExecutionClass::{self, EnvFault, ResourceLimit, Transport};
+use pm_verifier_domain::ExecutionClass::{self, EnvFault, ResourceLimit, Transport};
 use std::{ffi::OsStr, fs, path::Path, sync::atomic::AtomicBool, time::Duration};
 
 /// Both paths are deployment configuration. Never take these from job input.

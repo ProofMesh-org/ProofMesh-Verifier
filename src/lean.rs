@@ -548,7 +548,7 @@ fn forbidden_lean_token(line: &str) -> Option<&str> {
 }
 
 /// Strict single-file Lean token guard (code and comments), shared with
-/// `pm-verifier-server` (e.g. canary corpus admission) and `pm-domain`.
+/// `pm-verifier-server` (e.g. canary corpus admission) and `pm-verifier-domain`.
 pub fn strict_lean_tokens(source: &str) -> Vec<String> {
     let mut errors = Vec::new();
     let masked = mask_allowed_set_options(source, &mut errors, 1).replace("@[local simp]", " ");

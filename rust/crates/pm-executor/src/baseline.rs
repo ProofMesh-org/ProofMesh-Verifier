@@ -1,6 +1,6 @@
 //! Workspace checks for a trusted, operator-provided Lean probe.
 use crate::{probe::execute, LeanProbe, Limits, ProbeOutcome};
-use pm_domain::ExecutionClass;
+use pm_verifier_domain::ExecutionClass;
 use sha2::{Digest, Sha256};
 use std::{
     env, fs, io,

@@ -1,10 +1,10 @@
 #![cfg(target_os = "linux")]
-use pm_domain::ExecutionClass::{EnvFault, Transport};
 use pm_executor::{
     overlay::{prepare, Inventory},
     verification::{Module, Verifier},
     Limits, TrustedBaseline,
 };
+use pm_verifier_domain::ExecutionClass::{EnvFault, Transport};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{

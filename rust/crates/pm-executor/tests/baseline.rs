@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
-use pm_domain::ExecutionClass;
 use pm_executor::{run_baseline_probe, LeanProbe, Limits, ProbeOutcome, TrustedBaseline};
+use pm_verifier_domain::ExecutionClass;
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,

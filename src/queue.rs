@@ -15,6 +15,7 @@
 //!   `u64::checked_add(1)` for `epoch`/`lease_seq` prevent rollback, wrap, and
 //!   lease-collision bugs.
 
+use crate::fs_util::{atomic_write_bytes, create_private_dir_all};
 use crate::protocol::{
     format_lease_id, is_valid_identifier, parse_lease_id_seq, ExecutionLease, FailureClass,
     Outcome, ProtocolError, Receipt, Request, DEFAULT_MAX_ATTEMPTS, MAX_ATTEMPTS_LIMIT,
@@ -1219,83 +1220,6 @@ impl Drop for FileLockGuard {
     }
 }
 
-fn create_private_dir_all(dir: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dir)
-}
-
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), QueueError> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(dir) = parent {
-        create_private_dir_all(dir)
-            .map_err(|e| QueueError::Io(format!("create dir {}: {e}", dir.display())))?;
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| QueueError::Io("queue path has no file name".into()))?;
-    let pid = std::process::id();
-    let mut attempt = 0u32;
-    let (temp_path, mut file) = loop {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let candidate = path.with_file_name(format!(".{file_name}.tmp-{pid}-{nanos}-{seq}"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&candidate) {
-            Ok(file) => break (candidate, file),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 32 => {
-                attempt += 1;
-            }
-            Err(err) => {
-                return Err(QueueError::Io(format!(
-                    "create temp file {}: {err}",
-                    candidate.display()
-                )));
-            }
-        }
-    };
-
-    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&temp_path);
-        return Err(QueueError::Io(format!(
-            "write/sync {}: {err}",
-            temp_path.display()
-        )));
-    }
-    if let Err(err) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(QueueError::Io(format!(
-            "rename {} -> {}: {err}",
-            temp_path.display(),
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        if let Ok(dir) = fs::File::open(parent.unwrap_or_else(|| Path::new("."))) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
-}
-
 /// Cross-process-locked durable wrapper over `<state_dir>/queue.json`.
 #[derive(Debug, Clone)]
 pub struct QueueStore {
@@ -1395,6 +1319,7 @@ impl QueueStore {
             return Err(QueueError::CapacityExceeded("queue_file_bytes"));
         }
         atomic_write_bytes(&self.queue_path, &bytes)
+            .map_err(|e| QueueError::Io(format!("write {}: {e}", self.queue_path.display())))
     }
 
     /// Execute a read-only query under the cross-process lock.

@@ -9,26 +9,25 @@
 //! notifications persist in `pending_host_callbacks` and retry with exponential
 //! backoff across `503 host_maintenance` and restarts until acknowledged.
 
-use pm_verifier_contract::queue::QueueError;
+use pm_verifier_contract::{fs_util::atomic_write_bytes, queue::QueueError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::sync::Notify;
 
 const MAX_QUARANTINE_FILE_BYTES: u64 = 1024 * 1024;
 const CALLBACK_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const CALLBACK_MAX_BACKOFF: Duration = Duration::from_secs(60);
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn normalize_member_key(member_id: &str) -> Option<String> {
     let trimmed = member_id.trim();
@@ -206,7 +205,8 @@ impl QuarantineStore {
         let mut bytes = serde_json::to_vec_pretty(&file)
             .map_err(|e| QueueError::Io(format!("serialize quarantined.json: {e}")))?;
         bytes.push(b'\n');
-        atomic_write_bytes(path, &bytes)?;
+        atomic_write_bytes(path, &bytes)
+            .map_err(|e| QueueError::Io(format!("write quarantined.json: {e}")))?;
         guard.dirty = false;
         Ok(())
     }
@@ -526,59 +526,6 @@ fn open_regular_readonly(path: &Path) -> Result<Option<fs::File>, QueueError> {
     }
 }
 
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), QueueError> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| QueueError::Io("quarantine path has no file name".into()))?;
-    let pid = std::process::id();
-    let mut attempt = 0u32;
-    let (temp_path, mut file) = loop {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let candidate = path.with_file_name(format!(".{file_name}.tmp-{pid}-{nanos}-{seq}"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&candidate) {
-            Ok(file) => break (candidate, file),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 32 => {
-                attempt += 1;
-            }
-            Err(err) => {
-                return Err(QueueError::Io(format!(
-                    "create quarantine temp file: {err}"
-                )));
-            }
-        }
-    };
-    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&temp_path);
-        return Err(QueueError::Io(format!("write quarantined.json: {err}")));
-    }
-    if let Err(err) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(QueueError::Io(format!("rename quarantined.json: {err}")));
-    }
-    #[cfg(unix)]
-    {
-        if let Ok(dir) = fs::File::open(parent.unwrap_or_else(|| Path::new("."))) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,9 +623,12 @@ mod tests {
     #[test]
     fn disk_write_error_fails_closed_without_rolling_back_in_memory_quarantine() {
         let td = tempfile::tempdir().unwrap();
-        let missing = td.path().join("nonexistent-dir");
+        let blocked = td.path().join("blocked-state-dir");
+        // Occupy the parent path with a regular file so atomic_write_bytes fails
+        // even when running as root and even with 0o700 dir auto-creation.
+        fs::write(&blocked, b"not-a-directory").unwrap();
         let store = QuarantineStore {
-            path: missing.join("quarantined.json"),
+            path: blocked.join("quarantined.json"),
             state: Mutex::new(QuarantineState::default()),
             callback_notify: Arc::new(Notify::new()),
             worker_started: AtomicBool::new(false),
@@ -697,13 +647,20 @@ mod tests {
             .is_err());
         assert!(store.is_quarantined("draft-faildisk"));
 
-        // Once the directory becomes writable, a retry flush persists the quarantine cleanly.
-        fs::create_dir_all(&missing).unwrap();
+        // Once the directory becomes writable, a retry flush creates it (0o700)
+        // and persists quarantined.json (0o600) cleanly.
+        fs::remove_file(&blocked).unwrap();
         {
             let mut guard = store.state.lock().unwrap();
             QuarantineStore::flush_locked(&store.path, &mut guard).unwrap();
         }
-        let reloaded = QuarantineStore::load(&missing).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(&blocked).unwrap().mode() & 0o777, 0o700);
+            assert_eq!(fs::metadata(&store.path).unwrap().mode() & 0o777, 0o600);
+        }
+        let reloaded = QuarantineStore::load(&blocked).unwrap();
         assert!(reloaded.is_quarantined("draft-faildisk"));
         assert!(reloaded.is_identity_quarantined("draft-eve-2", Some("eve")));
         assert_eq!(reloaded.pending_callback_count(), 1);

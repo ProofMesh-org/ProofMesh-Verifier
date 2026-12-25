@@ -1,10 +1,10 @@
 #![cfg(target_os = "linux")]
-use pm_domain::ExecutionClass::{EnvFault, ResourceLimit, Transport};
 use pm_executor::{
     certificate::export,
     verification::{Module, Verifier},
     Limits, TrustedBaseline,
 };
+use pm_verifier_domain::ExecutionClass::{EnvFault, ResourceLimit, Transport};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fs, path::Path, sync::atomic::AtomicBool, time::Duration};
 fn sha(bytes: &[u8]) -> String {

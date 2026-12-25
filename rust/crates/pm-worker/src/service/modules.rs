@@ -124,7 +124,8 @@ pub(super) fn measure_with_options(
                 result.verified.insert(name.clone());
             }
             Err(
-                pm_domain::ExecutionClass::ResourceLimit | pm_domain::ExecutionClass::Transport,
+                pm_verifier_domain::ExecutionClass::ResourceLimit
+                | pm_verifier_domain::ExecutionClass::Transport,
             ) => {
                 result.retry.push(name.clone());
             }

@@ -14,8 +14,8 @@ use super::{
     Options, SandboxMode, ServiceConfig, ServiceError, ShutdownControl, ShutdownPhase,
     TickOutcome, DEFAULT_DRAIN_TIMEOUT_SECS, DEFAULT_RUNNER_MAX_MEM_BYTES,
 };
-use pm_domain::ExecutionClass;
 use pm_verifier_contract::protocol::{ExecutionLease, FailureClass, Outcome, Receipt, Request};
+use pm_verifier_domain::ExecutionClass;
 use reqwest::blocking::Client;
 use serde_json::json;
 use sha2::{Digest, Sha256};

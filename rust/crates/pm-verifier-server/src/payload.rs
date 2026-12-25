@@ -2,6 +2,7 @@
 //! `POST /v1/payload`). Only source, frozen declarations, and import allowlists
 //! cross the network; executable and workspace paths stay pinned on the worker.
 use pm_verifier_contract::{
+    fs_util::atomic_write_bytes,
     lean::{valid_module_name, LeanLane},
     protocol::{is_valid_sha256_hex, Request},
     queue::QueueError,
@@ -11,10 +12,9 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs::{self, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 
 pub const MAX_LEAN_PAYLOAD_BYTES: usize = 2_621_440;
@@ -24,8 +24,6 @@ const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SIGNATURES: usize = 128;
 const MAX_SIGNATURE_BYTES: usize = 16_384;
 const MAX_ALLOWED_IMPORTS: usize = 256;
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -184,6 +182,7 @@ impl RunnerPayloadStore {
             ));
         }
         atomic_write_bytes(&self.payload_path(&payload.request.request_id), &bytes)
+            .map_err(|e| QueueError::Io(format!("write runner payload: {e}")))
     }
 
     pub fn load(&self, expected: &Request) -> Result<Option<RunnerPayload>, QueueError> {
@@ -301,6 +300,7 @@ impl PayloadStore {
             ));
         }
         atomic_write_bytes(&self.payload_path(&payload.request.request_id), &bytes)
+            .map_err(|e| QueueError::Io(format!("write lean payload: {e}")))
     }
 
     /// Check the sidecar against the durable scheduling record. Missing
@@ -389,72 +389,6 @@ fn open_sidecar_file(path: &Path) -> Result<Option<fs::File>, QueueError> {
         )),
         Err(err) => Err(QueueError::Io(format!("open lean payload: {err}"))),
     }
-}
-
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), QueueError> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(dir) = parent {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder
-            .create(dir)
-            .map_err(|e| QueueError::Io(format!("create lean_payloads dir: {e}")))?;
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| QueueError::Io("lean payload path has no file name".into()))?;
-    let pid = std::process::id();
-    let mut attempt = 0u32;
-    let (temp_path, mut file) = loop {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let candidate = path.with_file_name(format!(".{file_name}.tmp-{pid}-{nanos}-{seq}"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&candidate) {
-            Ok(file) => break (candidate, file),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 32 => {
-                attempt += 1;
-            }
-            Err(err) => {
-                return Err(QueueError::Io(format!(
-                    "create lean payload temp file: {err}"
-                )));
-            }
-        }
-    };
-
-    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&temp_path);
-        return Err(QueueError::Io(format!("write/sync lean payload: {err}")));
-    }
-    if let Err(err) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(QueueError::Io(format!("rename lean payload: {err}")));
-    }
-    #[cfg(unix)]
-    {
-        if let Ok(dir) = fs::File::open(parent.unwrap_or_else(|| Path::new("."))) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
 }
 
 #[cfg(all(test, unix))]
