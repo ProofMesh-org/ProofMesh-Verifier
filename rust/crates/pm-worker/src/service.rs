@@ -459,6 +459,7 @@ impl ServiceConfig {
             options.drain_timeout_secs,
             optional_env_var("PM_VERIFY_DRAIN_TIMEOUT_SECS")?,
         )?;
+        pm_executor::resources::max_concurrency_limit().map_err(ServiceError::Config)?;
 
         let runner_allowlist = parse_runner_allowlist_env(env::var("PM_VERIFY_RUNNER_ALLOWLIST"))?;
         let runner_max_mem_bytes =
@@ -481,8 +482,11 @@ impl ServiceConfig {
             &local_lean,
             runner_max_mem_bytes,
         );
-        let (budget, _memory_sample) =
-            pm_executor::resources::sample_budget(Path::new("/proc"), Path::new("/sys/fs/cgroup"));
+        let (budget, _memory_sample) = pm_executor::resources::sample_budget_with_threads(
+            Path::new("/proc"),
+            Path::new("/sys/fs/cgroup"),
+            local_lean.as_ref().map_or(1, |lean| lean.threads),
+        );
         if let Some(lean) = &local_lean {
             eprintln!(
                 "Lean configuration: memory={} MiB ({}), threads={}, timeout={}s",
@@ -500,7 +504,12 @@ impl ServiceConfig {
                 lean.timeout_secs
             );
         }
-        eprintln!("Worker budget: {} millicores, {} bytes, serial admission; shared RSS attribution unavailable", budget.cpu_millis,budget.memory_bytes);
+        eprintln!(
+            "Worker budget: {} millicores, {} bytes, {} execution slots; shared RSS attribution unavailable",
+            budget.cpu_millis,
+            budget.memory_bytes,
+            budget.slots
+        );
         let ledger = ReservationLedger::new(budget);
         Ok(Self {
             base,
@@ -873,7 +882,18 @@ fn capacity_url(cfg: &ServiceConfig) -> Result<reqwest::Url, ServiceError> {
 
 fn current_capacity(cfg: &ServiceConfig) -> Result<MemorySample, &'static str> {
     let mut pressure = cfg.pressure.lock().unwrap_or_else(|e| e.into_inner());
-    let (budget, sample) = pm_executor::resources::sample_budget(&cfg.proc_path, &cfg.cgroups_path);
+    let configured = cfg.ledger.budget();
+    let (mut budget, sample) = pm_executor::resources::sample_budget_with_threads(
+        &cfg.proc_path,
+        &cfg.cgroups_path,
+        cfg.local_lean.as_ref().map_or(1, |lean| lean.threads),
+    );
+    // A preconfigured one-slot ledger is an explicit serial compatibility
+    // mode. This also preserves the legacy Worker fixture contract while
+    // sampled high-capacity nodes still use their calculated slot count.
+    if configured.slots == 1 {
+        budget.slots = 1;
+    }
     cfg.ledger.update_budget(budget);
     pressure.update(Instant::now(), || {
         if budget.cpu_millis == 0 || budget.memory_bytes == 0 {
@@ -960,8 +980,8 @@ fn scoped_request(
 fn capacity_payload(cfg: &ServiceConfig, available_slots: u8, reason: &str) -> serde_json::Value {
     let budget = cfg.ledger.budget();
     let config_id = hex::encode(Sha256::digest(format!(
-        "{}:{}:{}",
-        cfg.config_id, budget.cpu_millis, budget.memory_bytes
+        "{}:{}:{}:{}",
+        cfg.config_id, budget.cpu_millis, budget.memory_bytes, budget.slots
     )));
     let mathlib = cfg.mathlib
         && pm_executor::resources::lean_need(
@@ -979,6 +999,8 @@ fn capacity_payload(cfg: &ServiceConfig, available_slots: u8, reason: &str) -> s
     json!({
         "protocol": 1,
         "available_slots": available_slots,
+        "max_slots": budget.slots.min(64),
+        "max_concurrency": budget.slots.min(64),
         "reason": reason,
         "config_id": config_id,
         "mathlib": mathlib,
@@ -1724,7 +1746,14 @@ fn tick(
         touch_heartbeat(&cfg.heartbeat_file);
         measured = true;
     };
-    let Some(capacity_reply) = announce_capacity(client, cfg, 1, "ready", shutdown)? else {
+    let Some(capacity_reply) = announce_capacity(
+        client,
+        cfg,
+        cfg.ledger.budget().slots.min(64) as u8,
+        "ready",
+        shutdown,
+    )?
+    else {
         return Ok(TickOutcome::Stopped);
     };
     let negotiated_decline = capacity_reply.resource_decline;
@@ -2215,46 +2244,65 @@ fn run_loop(
     shutdown: &ShutdownControl,
 ) -> Result<(), ServiceError> {
     touch_heartbeat(&cfg.heartbeat_file);
-    let mut backoff = cfg.poll_interval;
-    while shutdown.phase() == ShutdownPhase::Running {
-        touch_heartbeat(&cfg.heartbeat_file);
-        match tick(client, renew_client, cfg, shutdown, true) {
-            Ok(TickOutcome::Processed) => {
-                backoff = cfg.poll_interval;
-            }
-            Ok(TickOutcome::Idle) => {
-                backoff = cfg.poll_interval;
-                if cfg.wait_secs == 0 {
-                    sleep_interruptible(cfg.poll_interval, shutdown);
+    let slots = usize::from(cfg.ledger.budget().slots.max(1));
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            let client = client.clone();
+            let renew_client = renew_client.clone();
+            handles.push(scope.spawn(move || {
+                let mut backoff = cfg.poll_interval;
+                while shutdown.phase() == ShutdownPhase::Running {
+                    touch_heartbeat(&cfg.heartbeat_file);
+                    match tick(&client, &renew_client, cfg, shutdown, true) {
+                        Ok(TickOutcome::Processed) => {
+                            backoff = cfg.poll_interval;
+                        }
+                        Ok(TickOutcome::Idle) => {
+                            backoff = cfg.poll_interval;
+                            if cfg.wait_secs == 0 {
+                                sleep_interruptible(cfg.poll_interval, shutdown);
+                            }
+                        }
+                        Ok(TickOutcome::Stopped) => break,
+                        Ok(TickOutcome::Paused) => {
+                            touch_heartbeat(&cfg.heartbeat_file);
+                            sleep_interruptible(
+                                cfg.poll_interval.max(Duration::from_secs(1)),
+                                shutdown,
+                            );
+                        }
+                        Err(ServiceError::LeaseLost) => {
+                            eprintln!("verifier service warning: lease lost during execution");
+                            if shutdown.phase() != ShutdownPhase::Running {
+                                break;
+                            }
+                            backoff = cfg.poll_interval;
+                        }
+                        Err(err) if err.is_transient() => {
+                            eprintln!("{err}");
+                            if shutdown.phase() != ShutdownPhase::Running {
+                                break;
+                            }
+                            sleep_interruptible(backoff, shutdown);
+                            backoff = (backoff * 2).min(Duration::from_secs(MAX_BACKOFF_SECS));
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
-            }
-            Ok(TickOutcome::Stopped) => break,
-            Ok(TickOutcome::Paused) => {
-                touch_heartbeat(&cfg.heartbeat_file);
-                sleep_interruptible(cfg.poll_interval.max(Duration::from_secs(1)), shutdown);
-            }
-            Err(ServiceError::LeaseLost) => {
-                eprintln!("verifier service warning: lease lost during execution");
-                if shutdown.phase() != ShutdownPhase::Running {
-                    break;
+                if matches!(shutdown.phase(), ShutdownPhase::Draining { .. }) {
+                    announce_draining_best_effort(&renew_client, cfg, shutdown);
                 }
-                backoff = cfg.poll_interval;
-            }
-            Err(err) if err.is_transient() => {
-                eprintln!("{err}");
-                if shutdown.phase() != ShutdownPhase::Running {
-                    break;
-                }
-                sleep_interruptible(backoff, shutdown);
-                backoff = (backoff * 2).min(Duration::from_secs(MAX_BACKOFF_SECS));
-            }
-            Err(err) => return Err(err),
+                Ok(())
+            }));
         }
-    }
-    if matches!(shutdown.phase(), ShutdownPhase::Draining { .. }) {
-        announce_draining_best_effort(renew_client, cfg, shutdown);
-    }
-    Ok(())
+        for handle in handles {
+            handle.join().unwrap_or(Err(ServiceError::Unavailable(
+                "worker execution slot panicked",
+            )))?;
+        }
+        Ok(())
+    })
 }
 
 pub fn run(options: Options, continuous: bool) -> Result<(), ServiceError> {
