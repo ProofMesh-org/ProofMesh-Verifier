@@ -295,9 +295,9 @@ impl Verifier<'_> {
         if stop.load(Ordering::Acquire) {
             return finish(true, false, Some(Transport), "verification cancelled");
         }
+        let standalone_l1 = matches!(mode, Check::Strict) && module.target_module.is_none();
         if (module.signatures.is_empty() && !matches!(mode, Check::Axioms(_)))
-            || module.signatures.len() > 128
-            || module.signatures.iter().any(|s| s.len() > 16384)
+            || !pm_verifier_contract::lean::valid_signature_sizes(module.signatures, standalone_l1)
         {
             return finish(
                 false,

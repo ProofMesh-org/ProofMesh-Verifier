@@ -134,6 +134,18 @@ impl LeanLane {
     }
 }
 
+/// Size policy shared by data-only enqueue and local execution. A standalone
+/// L1 glue theorem binds every child proposition and the parent in one
+/// signature. Keep the old 128 × 16 KiB bound for multi-declaration jobs.
+pub fn valid_signature_sizes(signatures: &[impl AsRef<str>], standalone_l1: bool) -> bool {
+    let max_bytes = if standalone_l1 && signatures.len() == 1 {
+        64 * 1024
+    } else {
+        16 * 1024
+    };
+    signatures.len() <= 128 && signatures.iter().all(|s| s.as_ref().len() <= max_bytes)
+}
+
 pub fn valid_module_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 256
@@ -581,6 +593,21 @@ pub fn strict_lean_tokens(source: &str) -> Vec<String> {
 mod tests {
     use super::LeanLane::*;
     use super::{mask_comments, mask_comments_with_line_depths, strict_lean_tokens};
+
+    #[test]
+    fn signature_limits_count_bytes_and_only_expand_single_l1() {
+        use super::valid_signature_sizes as valid;
+        let mut wide = "α".repeat(32 * 1024);
+        assert!(valid(&[wide.as_str()], true));
+        assert!(!valid(&[wide.as_str()], false));
+        assert!(!valid(&[wide.as_str(), "small"], true));
+        wide.push('a');
+        assert!(!valid(&[wide], true));
+        let old_limit = "a".repeat(16 * 1024);
+        assert!(valid(&[old_limit.as_str(); 128], true));
+        assert!(valid(&[old_limit.as_str()], false));
+        assert!(!valid(&["x"; 129], true));
+    }
 
     #[test]
     fn builds_have_disjoint_environments_and_no_theorem_claims() {
