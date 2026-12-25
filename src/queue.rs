@@ -15,6 +15,7 @@
 //!   `u64::checked_add(1)` for `epoch`/`lease_seq` prevent rollback, wrap, and
 //!   lease-collision bugs.
 
+mod index;
 mod snapshot;
 
 use crate::fs_util::create_private_dir_all;
@@ -1214,6 +1215,7 @@ pub struct QueueStore {
     explicit_max_attempts: Option<u32>,
     stale_lock_age: Duration,
     sweep_diagnostics: std::sync::Arc<std::sync::Once>,
+    snapshots: index::Cache,
 }
 
 impl QueueStore {
@@ -1225,6 +1227,7 @@ impl QueueStore {
             explicit_max_attempts: None,
             stale_lock_age: DEFAULT_STALE_LOCK_AGE,
             sweep_diagnostics: Default::default(),
+            snapshots: Default::default(),
         }
     }
 
@@ -1233,12 +1236,9 @@ impl QueueStore {
             return Err(QueueError::InvalidMaxAttempts(max_attempts));
         }
         Ok(Self {
-            queue_path: state_dir.join("queue.json"),
-            lock_path: state_dir.join("queue.json.lock"),
             default_max_attempts: max_attempts,
             explicit_max_attempts: Some(max_attempts),
-            stale_lock_age: DEFAULT_STALE_LOCK_AGE,
-            sweep_diagnostics: Default::default(),
+            ..Self::in_state_dir(state_dir)
         })
     }
 
@@ -1255,11 +1255,14 @@ impl QueueStore {
         &self.lock_path
     }
 
-    fn load_unlocked(&self) -> Result<QueueState, QueueError> {
+    fn load_unlocked(&self) -> Result<std::sync::Arc<index::Snapshot>, QueueError> {
+        if let Some(hit) = self.current_snapshot() {
+            return Ok(hit);
+        }
         let meta = match fs::metadata(&self.queue_path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return QueueState::new(self.default_max_attempts);
+                return Ok(self.index_snapshot(QueueState::new(self.default_max_attempts)?, None));
             }
             Err(err) => {
                 return Err(QueueError::Io(format!(
@@ -1281,13 +1284,8 @@ impl QueueStore {
                 meta.len()
             )));
         }
-        let raw = fs::read(&self.queue_path)
-            .map_err(|e| QueueError::Io(format!("read {}: {e}", self.queue_path.display())))?;
-        let mut state: QueueState = serde_json::from_slice(&raw).map_err(|e| {
-            QueueError::CorruptState(format!("parse {}: {e}", self.queue_path.display()))
-        })?;
+        let (state, file) = self.read_snapshot(&meta)?;
         state.validate_invariants()?;
-        self.attach_diagnostics(&mut state);
         if let Some(requested) = self.explicit_max_attempts {
             if state.max_attempts != requested {
                 return Err(QueueError::MaxAttemptsMismatch {
@@ -1296,7 +1294,7 @@ impl QueueStore {
                 });
             }
         }
-        Ok(state)
+        Ok(self.index_snapshot(state, Some(file)))
     }
 
     /// Execute a read-only query under the cross-process lock.
@@ -1305,8 +1303,8 @@ impl QueueStore {
         F: FnOnce(&QueueState) -> Result<T, QueueError>,
     {
         let _guard = FileLockGuard::acquire(self.lock_path.clone(), self.stale_lock_age)?;
-        let state = self.load_unlocked()?;
-        f(&state)
+        let snapshot = self.load_unlocked()?;
+        f(&snapshot.state)
     }
 
     /// Execute a mutating transaction under the cross-process lock. Persists
@@ -1354,7 +1352,9 @@ impl QueueStore {
         F: FnOnce(&mut QueueState) -> Result<(T, bool), QueueError>,
     {
         let _guard = FileLockGuard::acquire(self.lock_path.clone(), self.stale_lock_age)?;
-        let mut state = self.load_unlocked()?;
+        // A callback may mutate even on a no-op or error. Never expose its
+        // speculative state to readers of the last committed snapshot.
+        let mut state = self.load_unlocked()?.state.clone();
         let previous = snapshot::Baseline::capture(&state);
         let (out, changed) = f(&mut state)?;
         if changed {

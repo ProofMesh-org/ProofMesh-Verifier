@@ -48,6 +48,7 @@ use tokio::{
 use tower::ServiceExt;
 
 mod queue_capacity;
+mod queue_index;
 
 const HOST_TOKEN: &str = "host-token-0123456789abcdef0123456789";
 const WORKER_TOKEN: &str = "worker-token-0123456789abcdef01234567";

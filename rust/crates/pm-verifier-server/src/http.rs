@@ -626,8 +626,7 @@ async fn status(
     }
     let req_id = id.request_id.clone();
     let trusted_res = run_blocking(cfg.clone(), move |c| {
-        c.queue.read(|q| {
-            let view = q.status(&req_id)?;
+        c.queue.read_status(&req_id, |view| {
             let signed = match view.receipt.as_ref() {
                 Some(receipt) => match c.signer.load(&req_id, receipt)? {
                     Some(existing) => Some(existing),
@@ -707,17 +706,7 @@ pub struct ClaimedDispatch {
 async fn active_jobs_for_worker(cfg: &App, worker_id: &str) -> Result<u64, ApiError> {
     let worker = worker_id.to_owned();
     let trusted = run_blocking(cfg.clone(), move |c| {
-        c.queue.read(|q| {
-            let now = now();
-            Ok(q.jobs
-                .values()
-                .filter(|job| {
-                    job.active_lease
-                        .as_ref()
-                        .is_some_and(|lease| lease.worker_id == worker && lease.expires_at > now)
-                })
-                .count() as u64)
-        })
+        c.queue.active_count_for_worker(&worker, now)
     })
     .await?;
     let draft = if cfg.supports_draft_queue() {
@@ -1012,6 +1001,9 @@ pub(crate) async fn claim_once_for_worker_locked(
             let is_static = fresh_id.is_static;
             let trusted_resource_config = resource_config.clone();
             let claimed = run_blocking(cfg.clone(), move |c| {
+                if !c.queue.claim_may_change(now()) {
+                    return Ok(None);
+                }
                 c.queue.transact_maybe(|q: &mut QueueState| {
                     let t = now();
                     if q.jobs.values().any(|job| {
