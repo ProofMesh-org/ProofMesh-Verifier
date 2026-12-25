@@ -2,6 +2,7 @@
 //! `POST /v1/payload`). Only source, frozen declarations, and import allowlists
 //! cross the network; executable and workspace paths stay pinned on the worker.
 use pm_verifier_contract::{
+    fs_util::atomic_write_bytes,
     lean::{valid_module_name, LeanLane},
     protocol::{is_valid_sha256_hex, Request},
     queue::QueueError,
@@ -11,19 +12,18 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs::{self, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 
 pub const MAX_LEAN_PAYLOAD_BYTES: usize = 2_621_440;
+pub const MAX_RUNNER_PAYLOAD_BYTES: usize = 1_048_576;
+const MAX_RUNNER_PAYLOAD_STORAGE_BYTES: usize = MAX_RUNNER_PAYLOAD_BYTES + 65_536;
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SIGNATURES: usize = 128;
 const MAX_SIGNATURE_BYTES: usize = 16_384;
 const MAX_ALLOWED_IMPORTS: usize = 256;
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -50,9 +50,12 @@ pub struct LeanPayload {
 
 impl LeanPayload {
     pub fn requires_mathlib(&self) -> bool {
-        self.allowed_imports
-            .as_ref()
-            .is_none_or(pm_verifier_contract::protocol::needs_mathlib)
+        match &self.allowed_imports {
+            Some(imports) => {
+                pm_verifier_contract::protocol::needs_mathlib_in_source(&self.source, imports, true)
+            }
+            None => true,
+        }
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -121,6 +124,155 @@ impl LeanPayload {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerPayload {
+    pub request: Request,
+    pub job_json: String,
+}
+
+impl RunnerPayload {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.request.validate().map_err(|_| "invalid request")?;
+        if self.request.capability.starts_with("lean4:") {
+            return Err("lean4 capability not allowed for runner payload");
+        }
+        if self.job_json.is_empty()
+            || self.job_json.len() > MAX_RUNNER_PAYLOAD_BYTES
+            || self.job_json.as_bytes().contains(&0)
+        {
+            return Err("invalid runner job_json");
+        }
+        let digest = hex::encode(Sha256::digest(self.job_json.as_bytes()));
+        if !is_valid_sha256_hex(&digest) || digest != self.request.content_sha256 {
+            return Err("job_json sha256 mismatch");
+        }
+        pm_verifier_contract::runner::validate_runner_job_json(
+            &self.job_json,
+            Some(&self.request),
+        )?;
+        Ok(())
+    }
+}
+
+pub struct RunnerPayloadStore {
+    dir: PathBuf,
+}
+
+impl RunnerPayloadStore {
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            dir: state_dir.join("runner_payloads"),
+        }
+    }
+
+    fn payload_path(&self, request_id: &str) -> PathBuf {
+        self.dir.join(format!(
+            "{}.json",
+            hex::encode(Sha256::digest(request_id.as_bytes()))
+        ))
+    }
+
+    pub fn store(&self, payload: &RunnerPayload) -> Result<(), QueueError> {
+        let mut bytes = serde_json::to_vec(payload)
+            .map_err(|e| QueueError::Io(format!("serialize runner payload: {e}")))?;
+        bytes.push(b'\n');
+        if bytes.len() > MAX_RUNNER_PAYLOAD_STORAGE_BYTES {
+            return Err(QueueError::Protocol(
+                "serialized runner payload exceeds limit".into(),
+            ));
+        }
+        atomic_write_bytes(&self.payload_path(&payload.request.request_id), &bytes)
+            .map_err(|e| QueueError::Io(format!("write runner payload: {e}")))
+    }
+
+    pub fn load(&self, expected: &Request) -> Result<Option<RunnerPayload>, QueueError> {
+        let path = self.payload_path(&expected.request_id);
+        let Some(file) = open_sidecar_file(&path)? else {
+            return Ok(None);
+        };
+        let meta = file
+            .metadata()
+            .map_err(|e| QueueError::Io(format!("stat runner payload: {e}")))?;
+        if !meta.is_file() {
+            return Err(QueueError::CorruptState(
+                "runner payload entry is not a regular file".into(),
+            ));
+        }
+        if meta.len() > MAX_RUNNER_PAYLOAD_STORAGE_BYTES as u64 {
+            return Err(QueueError::CorruptState(
+                "runner payload exceeds size limit".into(),
+            ));
+        }
+        let mut raw = Vec::new();
+        file.take(MAX_RUNNER_PAYLOAD_STORAGE_BYTES as u64 + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| QueueError::Io(format!("read runner payload: {e}")))?;
+        if raw.len() > MAX_RUNNER_PAYLOAD_STORAGE_BYTES {
+            return Err(QueueError::CorruptState(
+                "runner payload exceeded size limit while reading".into(),
+            ));
+        }
+        let payload: RunnerPayload = serde_json::from_slice(&raw)
+            .map_err(|e| QueueError::CorruptState(format!("parse runner payload: {e}")))?;
+        if payload.request != *expected || payload.validate().is_err() {
+            return Err(QueueError::CorruptState(
+                "runner payload diverges from queue request".into(),
+            ));
+        }
+        Ok(Some(payload))
+    }
+
+    pub fn remove(&self, request_id: &str) {
+        let _ = fs::remove_file(self.payload_path(request_id));
+    }
+
+    /// Sweep orphan regular `*.json` runner payload sidecars not present in
+    /// `live_request_ids` and stale `.tmp-*` files older than 5 minutes.
+    /// Must be invoked while `queue.json.lock` is held.
+    pub fn gc_orphans(&self, live_request_ids: &BTreeSet<String>) -> usize {
+        gc_orphan_sidecars(&self.dir, live_request_ids)
+    }
+}
+
+fn gc_orphan_sidecars(dir: &Path, live_request_ids: &BTreeSet<String>) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let live_names: BTreeSet<String> = live_request_ids
+        .iter()
+        .map(|id| format!("{}.json", hex::encode(Sha256::digest(id.as_bytes()))))
+        .collect();
+    let now_sys = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let should_remove = if name.ends_with(".json") && !name.starts_with('.') {
+            !live_names.contains(&name)
+        } else if name.starts_with('.') && name.contains(".tmp-") {
+            meta.modified()
+                .ok()
+                .and_then(|m| now_sys.duration_since(m).ok())
+                .is_some_and(|age| age >= Duration::from_secs(300))
+        } else {
+            false
+        };
+        if should_remove && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub struct PayloadStore {
     dir: PathBuf,
 }
@@ -149,6 +301,7 @@ impl PayloadStore {
             ));
         }
         atomic_write_bytes(&self.payload_path(&payload.request.request_id), &bytes)
+            .map_err(|e| QueueError::Io(format!("write lean payload: {e}")))
     }
 
     /// Check the sidecar against the durable scheduling record. Missing
@@ -211,6 +364,13 @@ impl PayloadStore {
     pub fn remove(&self, request_id: &str) {
         let _ = fs::remove_file(self.payload_path(request_id));
     }
+
+    /// Sweep orphan regular `*.json` payload sidecars not present in
+    /// `live_request_ids` and stale `.tmp-*` files older than 5 minutes.
+    /// Must be invoked while `queue.json.lock` is held.
+    pub fn gc_orphans(&self, live_request_ids: &BTreeSet<String>) -> usize {
+        gc_orphan_sidecars(&self.dir, live_request_ids)
+    }
 }
 
 fn open_sidecar_file(path: &Path) -> Result<Option<fs::File>, QueueError> {
@@ -230,72 +390,6 @@ fn open_sidecar_file(path: &Path) -> Result<Option<fs::File>, QueueError> {
         )),
         Err(err) => Err(QueueError::Io(format!("open lean payload: {err}"))),
     }
-}
-
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), QueueError> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(dir) = parent {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder
-            .create(dir)
-            .map_err(|e| QueueError::Io(format!("create lean_payloads dir: {e}")))?;
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| QueueError::Io("lean payload path has no file name".into()))?;
-    let pid = std::process::id();
-    let mut attempt = 0u32;
-    let (temp_path, mut file) = loop {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let candidate = path.with_file_name(format!(".{file_name}.tmp-{pid}-{nanos}-{seq}"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&candidate) {
-            Ok(file) => break (candidate, file),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 32 => {
-                attempt += 1;
-            }
-            Err(err) => {
-                return Err(QueueError::Io(format!(
-                    "create lean payload temp file: {err}"
-                )));
-            }
-        }
-    };
-
-    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&temp_path);
-        return Err(QueueError::Io(format!("write/sync lean payload: {err}")));
-    }
-    if let Err(err) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(QueueError::Io(format!("rename lean payload: {err}")));
-    }
-    #[cfg(unix)]
-    {
-        if let Ok(dir) = fs::File::open(parent.unwrap_or_else(|| Path::new("."))) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -369,5 +463,127 @@ mod tests {
             "lean": "/bin/sh"
         });
         assert!(serde_json::from_value::<LeanPayload>(with_lean_path).is_err());
+    }
+
+    #[test]
+    fn requires_mathlib_inspects_comment_masked_source_and_missing_allowlist() {
+        let mut init_only =
+            sample_payload("init-1", "import Init\ntheorem goal : True := by trivial\n");
+        init_only.allowed_imports = Some(BTreeSet::from(["Init".into()]));
+        assert!(!init_only.requires_mathlib());
+
+        // Commented-out Mathlib import does not force Mathlib heap.
+        let mut commented = sample_payload(
+            "init-2",
+            "/- import Mathlib -/\nimport Init\ntheorem goal : True := by trivial\n",
+        );
+        commented.allowed_imports = Some(BTreeSet::from(["Init".into()]));
+        assert!(!commented.requires_mathlib());
+
+        // Real Mathlib import in source (including Basic.lean:578-585 close) forces Mathlib.
+        let mut hidden_mathlib = sample_payload(
+            "mathlib-1",
+            "/-/- -/\nimport Mathlib\n-- -/\ntheorem goal : True := by trivial\n",
+        );
+        hidden_mathlib.allowed_imports = Some(BTreeSet::from(["Init".into()]));
+        assert!(hidden_mathlib.requires_mathlib());
+
+        // Unbalanced comment or omitted allowed_imports fails closed to Mathlib=true.
+        let mut unbalanced = sample_payload(
+            "mathlib-2",
+            "/- unclosed\ntheorem goal : True := by trivial\n",
+        );
+        unbalanced.allowed_imports = Some(BTreeSet::from(["Init".into()]));
+        assert!(unbalanced.requires_mathlib());
+
+        let mut missing_allowlist =
+            sample_payload("mathlib-3", "theorem goal : True := by trivial\n");
+        missing_allowlist.allowed_imports = None;
+        assert!(missing_allowlist.requires_mathlib());
+    }
+
+    #[test]
+    fn gc_orphans_removes_unreferenced_sidecars_and_keeps_live_ones() {
+        let td = tempfile::tempdir().unwrap();
+        let store = PayloadStore::new(td.path());
+        let live = sample_payload("live-job", "theorem goal : True := by trivial\n");
+        let orphan = sample_payload("orphan-job", "theorem goal : True := by trivial\n");
+        store.store(&live).unwrap();
+        store.store(&orphan).unwrap();
+        let live_ids = BTreeSet::from(["live-job".to_owned()]);
+        assert_eq!(store.gc_orphans(&live_ids), 1);
+        assert!(store.load(&live.request).unwrap().is_some());
+        assert!(store.load(&orphan.request).unwrap().is_none());
+    }
+
+    fn sample_runner_payload(request_id: &str, job_json: &str) -> RunnerPayload {
+        RunnerPayload {
+            request: Request {
+                schema_version: 1,
+                request_id: request_id.into(),
+                project_id: "alpha".into(),
+                bench_id: "parity-725".into(),
+                manifest_version: "0.1.0".into(),
+                work_id: "w-1".into(),
+                work_version: 1,
+                delivery_id: "d-1".into(),
+                capability: "lab725:holdout-check".into(),
+                environment_id: "runner-v1".into(),
+                content_sha256: hex::encode(Sha256::digest(job_json.as_bytes())),
+            },
+            job_json: job_json.into(),
+        }
+    }
+
+    #[test]
+    fn runner_payload_store_validates_schema_enforces_0600_and_gc_orphans() {
+        let td = tempfile::tempdir().unwrap();
+        let store = RunnerPayloadStore::new(td.path());
+        let job_json = r#"{"schema_version":1,"job_id":"run-1","runner_kind":"lab_probe","params":{"n":10},"timeout_secs":30,"resource_limits":{"max_memory_mb":256,"max_cpus":1,"max_output_bytes":65536,"network":"none"},"request_id":"run-1"}"#;
+        let payload = sample_runner_payload("run-1", job_json);
+        payload.validate().unwrap();
+        store.store(&payload).unwrap();
+
+        assert_eq!(fs::metadata(&store.dir).unwrap().mode() & 0o777, 0o700);
+        let path = store.payload_path("run-1");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(store.load(&payload.request).unwrap(), Some(payload.clone()));
+
+        // Symlink rejected via O_NOFOLLOW.
+        let target = td.path().join("target.json");
+        fs::write(&target, b"{}").unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(matches!(
+            store.load(&payload.request),
+            Err(QueueError::CorruptState(_))
+        ));
+
+        // Validation rejects lean4:* capability, digest mismatch, network:false, dup keys, request_id mismatch.
+        let mut lean_cap = payload.clone();
+        lean_cap.request.capability = "lean4:l1".into();
+        assert!(lean_cap.validate().is_err());
+
+        let mut bad_hash = payload.clone();
+        bad_hash.job_json = format!("{job_json} ");
+        assert!(bad_hash.validate().is_err());
+
+        let bad_net = sample_runner_payload("run-1", &job_json.replace("\"none\"", "false"));
+        assert!(bad_net.validate().is_err());
+
+        let wrong_rid = sample_runner_payload("run-2", job_json);
+        assert!(wrong_rid.validate().is_err());
+
+        // gc_orphans sweeps unreferenced runner payloads.
+        store.remove("run-1");
+        let live_json = job_json.replace("run-1", "run-live");
+        let orphan_json = job_json.replace("run-1", "run-orphan");
+        let live = sample_runner_payload("run-live", &live_json);
+        let orphan = sample_runner_payload("run-orphan", &orphan_json);
+        store.store(&live).unwrap();
+        store.store(&orphan).unwrap();
+        assert_eq!(store.gc_orphans(&BTreeSet::from(["run-live".into()])), 1);
+        assert!(store.load(&live.request).unwrap().is_some());
+        assert!(store.load(&orphan.request).unwrap().is_none());
     }
 }

@@ -8,18 +8,15 @@ license.workspace = true
 [dependencies]
 pm-verifier-contract = { path = "../../.." }
 serde.workspace = true
-pm-domain.workspace = true
+pm-verifier-domain.workspace = true
 serde_json.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 sha2.workspace = true
-rusqlite = { version = "0.32.1", features = ["bundled"] }
-thiserror.workspace = true
 reqwest = { workspace = true, features = ["blocking", "json", "gzip"] }
 pm-executor = { path = "../pm-executor" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["fs"] }
 libc = "0.2"
 
 [dev-dependencies]

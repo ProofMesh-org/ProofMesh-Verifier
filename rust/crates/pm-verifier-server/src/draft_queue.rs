@@ -18,6 +18,7 @@ use std::collections::{HashMap, VecDeque};
 pub const MAX_DRAFT_JOBS: usize = 2_048;
 pub const DRAFT_TTL_SECS: u64 = 1_800;
 pub const DRAFT_MAX_ATTEMPTS: u32 = 3;
+const MAX_DECLINES_PER_WORKER_PER_JOB: u32 = 2;
 const SAME_WORKER_RETRY_GRACE_SECS: u64 = 10;
 pub const FAILED_WORKER_BACKOFF_SECS: u64 = 30;
 
@@ -43,6 +44,7 @@ struct DraftJob {
     failed_workers: HashMap<String, u64>,
     permanent_workers: HashMap<String, String>,
     retry_after: HashMap<String, u64>,
+    decline_counts: HashMap<String, u32>,
 }
 
 #[derive(Clone)]
@@ -159,6 +161,7 @@ impl DraftQueue {
             failed_workers: HashMap::new(),
             permanent_workers: HashMap::new(),
             retry_after: HashMap::new(),
+            decline_counts: HashMap::new(),
         });
         Ok("enqueued")
     }
@@ -181,6 +184,7 @@ impl DraftQueue {
         )
     }
 
+    #[cfg(test)]
     pub fn claim_with_resources(
         &mut self,
         worker_id: &str,
@@ -190,7 +194,33 @@ impl DraftQueue {
         now: u64,
         lease_ttl_secs: u64,
     ) -> Option<(Request, ExecutionLease, LeanPayload)> {
+        self.claim_with_resources_and_cap(
+            worker_id,
+            supports_allow_sorry,
+            config_id,
+            mathlib,
+            now,
+            lease_ttl_secs,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_with_resources_and_cap(
+        &mut self,
+        worker_id: &str,
+        supports_allow_sorry: bool,
+        config_id: Option<&str>,
+        mathlib: bool,
+        now: u64,
+        lease_ttl_secs: u64,
+        max_active: u64,
+    ) -> Option<(Request, ExecutionLease, LeanPayload)> {
         self.reap(now);
+        // Hard cap: bounded by the worker's reported admission slots (default 1).
+        if self.active_count_for_worker(worker_id, now) >= max_active {
+            return None;
+        }
         let sorry_compatible = |j: &DraftJob| {
             supports_allow_sorry
                 || !(j.payload.allow_sorry && contains_sorry_word(&j.payload.source))
@@ -198,6 +228,8 @@ impl DraftQueue {
         let eligible = |j: &DraftJob| {
             sorry_compatible(j)
                 && (config_id.is_none() || mathlib || !j.payload.requires_mathlib())
+                && j.decline_counts.get(worker_id).copied().unwrap_or(0)
+                    < MAX_DECLINES_PER_WORKER_PER_JOB
                 && j.permanent_workers
                     .get(worker_id)
                     .is_none_or(|old| config_id.is_some_and(|id| id != old))
@@ -305,6 +337,8 @@ impl DraftQueue {
         let active = self.active.remove(request_id).unwrap();
         let mut job = active.job;
         job.attempts = job.attempts.saturating_sub(1);
+        let count = job.decline_counts.entry(worker_id.to_owned()).or_insert(0);
+        *count = count.saturating_add(1);
         if permanent {
             job.permanent_workers
                 .insert(worker_id.to_owned(), active.config_id.unwrap_or_default());
@@ -391,7 +425,10 @@ impl DraftQueue {
             return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
         }
         let mut job = self.active.remove(&receipt.request_id).unwrap().job;
-        if receipt.outcome == Outcome::InfraFault && job.attempts < DRAFT_MAX_ATTEMPTS {
+        if receipt.outcome == Outcome::InfraFault
+            && receipt.failure_class != Some(FailureClass::InvalidInput)
+            && job.attempts < DRAFT_MAX_ATTEMPTS
+        {
             job.failed_workers.insert(worker_id.to_owned(), now);
             self.pending.push_back(job);
             return Ok(DraftCompleteOutcome::Requeued);
@@ -931,5 +968,53 @@ mod tests {
         assert_eq!(status["state"], "completed");
         assert_eq!(status["attempts"], 3);
         assert_eq!(status["draft_result"]["outcome"], "infra_fault");
+    }
+
+    #[test]
+    fn draft_queue_enforces_single_active_lease_and_decline_cap() {
+        let mut q = DraftQueue::default();
+        q.enqueue(
+            sample_draft("draft-cap-1", "theorem goal : True := by trivial\n", false),
+            100,
+        )
+        .unwrap();
+        q.enqueue(
+            sample_draft("draft-cap-2", "theorem goal : True := by trivial\n", false),
+            100,
+        )
+        .unwrap();
+
+        let (r1, l1, _) = q
+            .claim_with_resources("w1", true, Some("cfg-1"), true, 101, 120)
+            .unwrap();
+        assert_eq!(r1.request_id, "draft-cap-1");
+        // Worker with an active draft lease cannot claim a 2nd draft lease.
+        assert!(q
+            .claim_with_resources("w1", true, Some("cfg-1"), true, 101, 120)
+            .is_none());
+        assert!(q.claim("w1", true, 101, 120).is_none());
+
+        // 1st decline with cfg-1, 2nd decline with cfg-2 -> cfg-3 is permanently excluded from draft-cap-1.
+        q.decline(&r1.request_id, &l1.lease_id, "w1", 102, true)
+            .unwrap();
+        let (r1b, l1b, _) = q
+            .claim_with_resources("w1", true, Some("cfg-2"), true, 103, 120)
+            .unwrap();
+        assert_eq!(r1b.request_id, "draft-cap-1");
+        assert_eq!(l1b.attempt, 1);
+        q.decline(&r1b.request_id, &l1b.lease_id, "w1", 104, true)
+            .unwrap();
+
+        let (next_req, _, _) = q
+            .claim_with_resources("w1", true, Some("cfg-3"), true, 105, 120)
+            .unwrap();
+        assert_eq!(next_req.request_id, "draft-cap-2");
+
+        // Honest worker w2 still claims draft-cap-1 at attempt 1.
+        let (w2_req, w2_lease, _) = q
+            .claim_with_resources("w2", true, Some("cfg-1"), true, 105, 120)
+            .unwrap();
+        assert_eq!(w2_req.request_id, "draft-cap-1");
+        assert_eq!(w2_lease.attempt, 1);
     }
 }

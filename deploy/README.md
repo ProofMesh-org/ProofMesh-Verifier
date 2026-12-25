@@ -18,7 +18,10 @@ PM_VERIFY_SUBMIT_TOKEN=<32+ random ASCII>
 PM_VERIFY_RECEIPT_KEY=<32+ random ASCII>
 PM_VERIFY_RECEIPT_KEY_ID=key-2026-12
 PM_VERIFY_HOST_URL=http://127.0.0.1:8788
-PM_VERIFY_HOST_CALLBACK_TOKEN=<32+ random ASCII>
+PM_VERIFY_QUARANTINE_TOKEN=<32+ random ASCII>
+# Deprecated alias (still accepted with a startup warning if PM_VERIFY_QUARANTINE_TOKEN is unset;
+# setting both to different values or omitting both while PM_VERIFY_HOST_URL is set fails startup):
+# PM_VERIFY_HOST_CALLBACK_TOKEN=<32+ random ASCII>
 PM_VERIFY_ALLOW_SELF_VERIFY=0
 PM_VERIFY_CANARY_INTERVAL=10
 PM_VERIFY_ENABLE_DRAFT_COMPAT=1
@@ -26,6 +29,8 @@ PM_VERIFY_ENABLE_DRAFT_COMPAT=1
 # PM_VERIFY_LEASE_TTL_SECS=120         # range [5, 3600]
 # PM_VERIFY_RETENTION_SECS=86400       # settled-job pruning TTL (max 365d; cap 3072 jobs, pruned every 600s)
 # PM_VERIFY_ALLOW_NON_LOOPBACK=0       # set 1 only behind TLS proxy
+# Optional worker connection cap (128..=8192, default 2560; clamped to RLIMIT_NOFILE - 512):
+# PM_VERIFY_MAX_CONNECTIONS=2560
 # Optional static core operator worker (required only when PM_VERIFY_HOST_URL is unset):
 # PM_VERIFY_WORKER_TOKEN=<32+ random ASCII>
 # PM_VERIFY_WORKER_ID=trusted-core-1
@@ -35,14 +40,16 @@ All configured static secrets (`PM_VERIFY_SUBMIT_TOKEN`, `PM_VERIFY_RECEIPT_KEY`
 
 ## Reverse proxy boundary
 
-Expose **only** the Worker listener (`127.0.0.1:8792`) behind TLS on `POST /v1/capacity`, `POST /v1/resource-claim`, `POST /v1/start`, `POST /v1/decline`, `POST /v1/claim`, `POST /v1/payload`, `POST /v1/renew`, `POST /v1/complete` (plus transitional `POST /v1/draft/enroll` and `POST /v1/draft/plan` while older containers upgrade). Never proxy `127.0.0.1:8791` or `/internal/*`.
+Expose **only** the Worker listener (`127.0.0.1:8792`) behind TLS on `POST /v1/enroll`, `POST /v1/capacity`, `POST /v1/resource-claim`, `POST /v1/start`, `POST /v1/decline`, `POST /v1/claim`, `POST /v1/payload`, `POST /v1/runner-payload`, `POST /v1/renew`, `POST /v1/complete` (plus transitional `POST /v1/draft/enroll` and `POST /v1/draft/plan` while older containers upgrade — 12 worker POST routes total). Never proxy `127.0.0.1:8791` or `/internal/*`.
+
+Configure the reverse proxy with a `64 KiB` request body limit on the Worker surface and an upstream read timeout of `>= 60s` (exceeding the `25s` long-poll window and `40s` server connection timeout). Ensure `LimitNOFILE=16384` (configured in `deploy/pm-verifier-server.service`) so `PM_VERIFY_MAX_CONNECTIONS` is not clamped by the default `1024` FD limit.
 
 ## Security invariants
 
-- Internal routes (`GET /healthz` unauthenticated; authenticated `POST /v1/enqueue`, `POST /v1/enqueue-lean`, `POST /v1/status`, `GET /v1/stats`, `POST /v1/workers/unquarantine`) exist only on `PM_VERIFY_BIND` (`:8791`). Staging (`https://proofmesh.atan2.cc`) and production (`https://proofmesh.goldbach.tech`) deploy checks verify anonymous `POST /v1/claim` returns `401` and public `GET /v1/stats` returns `404`.
+- Internal routes (`GET /healthz` unauthenticated; authenticated `POST /v1/enqueue`, `POST /v1/enqueue-lean`, `POST /v1/enqueue-runner`, `POST /v1/status`, `GET /v1/stats`, `POST /v1/workers/unquarantine`) exist only on `PM_VERIFY_BIND` (`:8791`). Staging (`https://proofmesh.atan2.cc`) and production (`https://proofmesh.goldbach.tech`) deploy checks verify anonymous `POST /v1/claim` returns `401` and public `GET /v1/stats` returns `404`.
 - `lean4:l1-draft` jobs live strictly in memory (capacity `2048`, `30 min` TTL, max `3` attempts, `30s` failure-time backoff per failing worker with healthy-waiter broadcast wakeup via `notify_waiters`), are never written to `queue.json` or signed, and settle as `completed` with `draft_result` (`trusted: false`, `signed: null`).
 - PAT verification against `GET /api/health` reuses a `10s` cache for idle polls, requires a fresh check (`<= 2s` cache age) immediately before trusted L1 dispatch, and forces a zero-cache synchronous re-verification (`fresh = true`) on trusted lease renewal and HMAC receipt signing while enforcing `QuarantineStore` (`state_dir/quarantined.json`).
-- Any worker reporting `passed` on a provably-failing negative canary is quarantined immediately in memory and on disk (`0ms` local block) and reported to `pm-host` (`POST /internal/verifiers/quarantine`).
+- Any worker reporting `passed` on a provably-failing negative canary is quarantined immediately in memory and on disk (`0ms` local block across all PATs belonging to that member) and reported durably to `pm-host` (`POST /internal/verifiers/quarantine` with persisted outbox retry across `503` / restarts).
 - `GET /v1/stats` reports per-worker `worker_version` (from `X-PM-Worker-Version`), `backend` (`lean` or capability prefix), `effective_kinds`, online/ready state, and capacity metadata.
 
 ## Resource protocol v1

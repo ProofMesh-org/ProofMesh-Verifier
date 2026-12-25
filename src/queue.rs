@@ -15,6 +15,7 @@
 //!   `u64::checked_add(1)` for `epoch`/`lease_seq` prevent rollback, wrap, and
 //!   lease-collision bugs.
 
+use crate::fs_util::{atomic_write_bytes, create_private_dir_all};
 use crate::protocol::{
     format_lease_id, is_valid_identifier, parse_lease_id_seq, ExecutionLease, FailureClass,
     Outcome, ProtocolError, Receipt, Request, DEFAULT_MAX_ATTEMPTS, MAX_ATTEMPTS_LIMIT,
@@ -179,12 +180,20 @@ struct ResourceLease {
     started: bool,
 }
 
+const MAX_DECLINES_PER_WORKER_PER_JOB: u32 = 2;
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Decline {
     lease_id: String,
     retry_at: u64,
     excluded_config: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,7 +219,8 @@ impl JobRecord {
     /// An unversioned retry cannot establish that an incompatible configuration changed.
     pub fn resource_eligible(&self, worker: &str, config: Option<&str>, now: u64) -> bool {
         self.declines.get(worker).is_none_or(|d| {
-            now >= d.retry_at
+            d.count < MAX_DECLINES_PER_WORKER_PER_JOB
+                && now >= d.retry_at
                 && d.excluded_config
                     .as_deref()
                     .is_none_or(|old| config.is_some_and(|current| old != current))
@@ -829,12 +839,18 @@ impl QueueState {
         } else {
             now.saturating_add(30)
         };
+        let count = job
+            .declines
+            .get(worker)
+            .map_or(0, |d| d.count.max(1))
+            .saturating_add(1);
         job.declines.insert(
             worker.into(),
             Decline {
                 lease_id: lease.into(),
                 retry_at,
                 excluded_config,
+                count,
             },
         );
         job.resource = None;
@@ -989,8 +1005,9 @@ impl QueueState {
         if job.resource.as_ref().is_some_and(|r| !r.started) {
             return Err(QueueError::StaleLease(receipt.lease_id.clone()));
         }
-        let will_requeue =
-            receipt.outcome == Outcome::InfraFault && job.attempts < self.max_attempts;
+        let will_requeue = receipt.outcome == Outcome::InfraFault
+            && receipt.failure_class != Some(FailureClass::InvalidInput)
+            && job.attempts < self.max_attempts;
         if !will_requeue && self.receipts.len() >= MAX_QUEUE_RECEIPTS {
             return Err(QueueError::CapacityExceeded("receipts"));
         }
@@ -1158,17 +1175,20 @@ impl FileLockGuard {
 
     fn acquire(lock_path: PathBuf, stale_age: Duration) -> Result<Self, QueueError> {
         if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(|e| {
+            create_private_dir_all(parent).map_err(|e| {
                 QueueError::Io(format!("create lock dir {}: {e}", parent.display()))
             })?;
         }
         let deadline = Instant::now() + LOCK_TIMEOUT;
         loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&lock_path) {
                 Ok(mut file) => {
                     let _ = writeln!(file, "pid={}", std::process::id());
                     let _ = file.sync_all();
@@ -1198,69 +1218,6 @@ impl Drop for FileLockGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
-}
-
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), QueueError> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(dir) = parent {
-        fs::create_dir_all(dir)
-            .map_err(|e| QueueError::Io(format!("create dir {}: {e}", dir.display())))?;
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| QueueError::Io("queue path has no file name".into()))?;
-    let pid = std::process::id();
-    let mut attempt = 0u32;
-    let (temp_path, mut file) = loop {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let candidate = path.with_file_name(format!(".{file_name}.tmp-{pid}-{nanos}-{seq}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => break (candidate, file),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 32 => {
-                attempt += 1;
-            }
-            Err(err) => {
-                return Err(QueueError::Io(format!(
-                    "create temp file {}: {err}",
-                    candidate.display()
-                )));
-            }
-        }
-    };
-
-    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&temp_path);
-        return Err(QueueError::Io(format!(
-            "write/sync {}: {err}",
-            temp_path.display()
-        )));
-    }
-    if let Err(err) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(QueueError::Io(format!(
-            "rename {} -> {}: {err}",
-            temp_path.display(),
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        if let Ok(dir) = fs::File::open(parent.unwrap_or_else(|| Path::new("."))) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
 }
 
 /// Cross-process-locked durable wrapper over `<state_dir>/queue.json`.
@@ -1362,6 +1319,7 @@ impl QueueStore {
             return Err(QueueError::CapacityExceeded("queue_file_bytes"));
         }
         atomic_write_bytes(&self.queue_path, &bytes)
+            .map_err(|e| QueueError::Io(format!("write {}: {e}", self.queue_path.display())))
     }
 
     /// Execute a read-only query under the cross-process lock.
@@ -1403,11 +1361,29 @@ impl QueueStore {
     where
         F: FnOnce(&mut QueueState) -> Result<(T, bool), QueueError>,
     {
+        self.transact_maybe_with_rollback(f, committed, |_| {})
+    }
+
+    /// Like [`transact_maybe_then`](Self::transact_maybe_then), but also runs
+    /// `on_save_error(&out)` while [`FileLockGuard`] is still held if persisting
+    /// `queue.json` fails, allowing callers to remove newly written sidecars.
+    pub fn transact_maybe_with_rollback<F, T>(
+        &self,
+        f: F,
+        committed: impl FnOnce(&T),
+        on_save_error: impl FnOnce(&T),
+    ) -> Result<T, QueueError>
+    where
+        F: FnOnce(&mut QueueState) -> Result<(T, bool), QueueError>,
+    {
         let _guard = FileLockGuard::acquire(self.lock_path.clone(), self.stale_lock_age)?;
         let mut state = self.load_unlocked()?;
         let (out, changed) = f(&mut state)?;
         if changed {
-            self.save_unlocked(&state)?;
+            if let Err(err) = self.save_unlocked(&state) {
+                on_save_error(&out);
+                return Err(err);
+            }
             committed(&out);
         }
         Ok(out)
@@ -1528,5 +1504,182 @@ mod tests {
             b"previous-valid-snapshot"
         );
         let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn legacy_queue_json_without_decline_count_deserializes_and_caps_declines() {
+        let legacy: Decline = serde_json::from_str(
+            r#"{"lease_id":"lease-0000000000000001","retry_at":100,"excluded_config":"cfg-1"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.count, 0);
+        // Zero count is omitted on serialize for backwards wire compatibility.
+        let serialized = serde_json::to_string(&legacy).unwrap();
+        assert!(!serialized.contains("\"count\""), "{serialized}");
+
+        let mut q = QueueState::default();
+        let req = Request {
+            schema_version: SCHEMA_VERSION,
+            request_id: "decline-cap-job".into(),
+            project_id: "demo".into(),
+            bench_id: "lean4-proof".into(),
+            manifest_version: "1".into(),
+            work_id: "w-1".into(),
+            work_version: 1,
+            delivery_id: "d-1".into(),
+            capability: "lean4:l1".into(),
+            environment_id: "lean436".into(),
+            content_sha256: "b".repeat(64),
+        };
+        q.enqueue(req).unwrap();
+
+        // 1st decline with cfg-1 allows reclaiming with cfg-2 without burning attempts.
+        let l1 = q
+            .claim_filtered("w1", &[], 100, 60, |j| {
+                j.resource_eligible("w1", Some("cfg-1"), 100)
+            })
+            .unwrap()
+            .unwrap();
+        q.enable_resources(&l1, "cfg-1").unwrap();
+        q.decline_resources(&l1.request_id, &l1.lease_id, "w1", 101, true)
+            .unwrap();
+        assert_eq!(q.jobs["decline-cap-job"].attempts, 0);
+
+        let l2 = q
+            .claim_filtered("w1", &[], 102, 60, |j| {
+                j.resource_eligible("w1", Some("cfg-2"), 102)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(l2.attempt, 1);
+        q.enable_resources(&l2, "cfg-2").unwrap();
+        q.decline_resources(&l2.request_id, &l2.lease_id, "w1", 103, true)
+            .unwrap();
+        assert_eq!(q.jobs["decline-cap-job"].attempts, 0);
+
+        // 2nd decline permanently excludes w1 even after rotating to cfg-3.
+        assert!(!q.jobs["decline-cap-job"].resource_eligible("w1", Some("cfg-3"), 104));
+        assert!(q
+            .claim_filtered("w1", &[], 104, 60, |j| {
+                j.resource_eligible("w1", Some("cfg-3"), 104)
+            })
+            .unwrap()
+            .is_none());
+
+        // Honest worker w2 still claims with attempt == 1.
+        let l3 = q
+            .claim_filtered("w2", &[], 105, 60, |j| {
+                j.resource_eligible("w2", Some("cfg-1"), 105)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(l3.attempt, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queue_and_lock_files_enforce_0600_permissions() {
+        use std::os::unix::fs::MetadataExt;
+        let state_dir = std::env::temp_dir().join(format!(
+            "pm-verifier-perms-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let store = QueueStore::in_state_dir(&state_dir);
+        let req = Request {
+            schema_version: SCHEMA_VERSION,
+            request_id: "perm-check-1".into(),
+            project_id: "demo".into(),
+            bench_id: "lean4-proof".into(),
+            manifest_version: "1".into(),
+            work_id: "w-1".into(),
+            work_version: 1,
+            delivery_id: "d-1".into(),
+            capability: "lean4:l1".into(),
+            environment_id: "lean436".into(),
+            content_sha256: "c".repeat(64),
+        };
+        let lock_mode = store
+            .transact(|q| {
+                let mode = fs::metadata(store.lock_path()).unwrap().mode() & 0o777;
+                q.enqueue(req)?;
+                Ok(mode)
+            })
+            .unwrap();
+        assert_eq!(lock_mode, 0o600);
+        let dir_mode = fs::metadata(&state_dir).unwrap().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let queue_mode = fs::metadata(store.queue_path()).unwrap().mode() & 0o777;
+        assert_eq!(queue_mode, 0o600);
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn transact_maybe_with_rollback_invokes_hook_while_lock_is_held_on_save_error() {
+        let state_dir = std::env::temp_dir().join(format!(
+            "pm-verifier-rollback-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&state_dir).unwrap();
+        let store = QueueStore::in_state_dir(&state_dir);
+        let mut rolled_back = false;
+        let mut lock_held_during_rollback = false;
+        let mut committed_called = false;
+        let res = store.transact_maybe_with_rollback(
+            |q| {
+                // Corrupt watermark so save_unlocked::validate_invariants fails.
+                q.next_enqueue_seq = 0;
+                Ok(("sidecar-1".to_owned(), true))
+            },
+            |_| committed_called = true,
+            |id| {
+                assert_eq!(id, "sidecar-1");
+                rolled_back = true;
+                lock_held_during_rollback = store.lock_path().exists();
+            },
+        );
+        assert!(res.is_err());
+        assert!(rolled_back);
+        assert!(lock_held_during_rollback);
+        assert!(!committed_called);
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn invalid_input_infra_fault_is_non_retryable_terminal_completed() {
+        let mut q = QueueState::new(3).unwrap();
+        let req = Request {
+            schema_version: SCHEMA_VERSION,
+            request_id: "runner-invalid-input-1".into(),
+            project_id: "demo".into(),
+            bench_id: "parity-725".into(),
+            manifest_version: "0.1.0".into(),
+            work_id: "w-1".into(),
+            work_version: 1,
+            delivery_id: "d-1".into(),
+            capability: "lab725:holdout-check".into(),
+            environment_id: "runner-v1".into(),
+            content_sha256: "d".repeat(64),
+        };
+        q.enqueue(req.clone()).unwrap();
+        let lease = q.claim("runner-w1", &[], 100, 60).unwrap().unwrap();
+        let receipt = Receipt::from_request_and_lease(
+            &req,
+            &lease,
+            Outcome::InfraFault,
+            Some(FailureClass::InvalidInput),
+            false,
+            Some("bad params".into()),
+        );
+        let res = q
+            .complete(receipt.clone(), &TrustPolicy::offline_only(), 105)
+            .unwrap();
+        assert!(matches!(res, CompleteResult::Completed { .. }));
+        let view = q.status(&req.request_id).unwrap();
+        assert_eq!(view.state, JobState::Completed);
+        assert_eq!(view.attempts, 1);
+        assert_eq!(view.receipt, Some(receipt));
+        assert!(view.active_lease.is_none());
     }
 }

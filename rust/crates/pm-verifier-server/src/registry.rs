@@ -113,6 +113,8 @@ pub struct WorkerState {
     pub canary_passed: u64,
     pub canary_failed: u64,
     pub next_canary_idx: usize,
+    pub canary_kind_seed: usize,
+    pub canary_threshold: u64,
     pub cooldown_until: u64,
     pub fault_streak: u32,
     pub jobs_completed: u64,
@@ -137,9 +139,15 @@ pub struct WorkerState {
     pub capacity_claimed: bool,
     pub capacity_reason: Option<String>,
     pub capacity_expires_at: u64,
+    pub capacity_config_changes_window_start: u64,
+    pub capacity_config_changes: u32,
+    pub long_poll_active: u8,
     pub synthetic_retry_until: u64,
     pub synthetic_excluded_config: Option<String>,
+    pub synthetic_decline_count: u32,
     pub compat: Option<CompatBinding>,
+    /// Verified Lean modules last advertised by this worker on `/v1/resource-claim`.
+    pub verified_modules: BTreeSet<String>,
 }
 
 impl WorkerState {
@@ -159,6 +167,15 @@ impl WorkerState {
         } else {
             0
         }
+    }
+
+    pub fn next_canary_threshold(canary_interval: u64) -> u64 {
+        if canary_interval == 0 {
+            return 0;
+        }
+        let min = canary_interval.div_ceil(2).max(1);
+        let span = canary_interval.saturating_sub(min).saturating_add(1);
+        min + (random_u64() % span)
     }
 
     pub fn accepts_generation(&self, generation: u64, now: u64) -> bool {
@@ -208,19 +225,24 @@ impl WorkerState {
                 self.fault_streak = 0;
                 self.cooldown_until = 0;
             }
-            Outcome::InfraFault
-                if matches!(
-                    failure_class,
-                    Some(FailureClass::ResourceLimit | FailureClass::Timeout)
-                ) =>
-            {
-                // Job exceeded Lean memory/time/output limits rather than failing the worker
-                // environment; track the failed job without tripping ENV_FAULT cooldown.
-                self.jobs_failed = self.jobs_failed.saturating_add(1);
+            Outcome::NotRun => {
+                // Dry-run / skipped execution is not a worker environment fault.
             }
-            Outcome::InfraFault | Outcome::NotRun => {
-                self.record_fault(now);
-            }
+            Outcome::InfraFault => match failure_class {
+                Some(
+                    FailureClass::ResourceLimit
+                    | FailureClass::Timeout
+                    | FailureClass::InvalidInput,
+                ) => {
+                    // Job exceeded resource/time limits or carried invalid input rather
+                    // than failing the worker environment; track failure without tripping
+                    // ENV_FAULT cooldown.
+                    self.jobs_failed = self.jobs_failed.saturating_add(1);
+                }
+                Some(FailureClass::Environment | FailureClass::ProofRejected) | None => {
+                    self.record_fault(now);
+                }
+            },
         }
     }
 }
@@ -265,6 +287,14 @@ impl WorkerRegistry {
             {
                 w.ready = false;
                 w.trusted_ready = false;
+                w.verified_modules.clear();
+            }
+            if (w.is_static
+                && w.last_seen > 0
+                && now.saturating_sub(w.last_seen) >= WORKER_ONLINE_WINDOW_SECS)
+                || (w.capacity_config_id.is_some() && w.capacity_expires_at <= now)
+            {
+                w.verified_modules.clear();
             }
         }
         self.workers.retain(|_, w| {
@@ -287,6 +317,7 @@ impl WorkerRegistry {
                 ready: identity.is_static,
                 trusted_ready: identity.is_static,
                 canary_verified: identity.is_static,
+                canary_kind_seed: random_u64() as usize,
                 ..Default::default()
             });
         w.is_static = identity.is_static;
@@ -322,7 +353,12 @@ impl WorkerRegistry {
         if !w.ready {
             return false;
         }
-        !w.canary_verified || w.jobs_since_canary >= canary_interval
+        let threshold = if w.canary_threshold == 0 {
+            canary_interval
+        } else {
+            w.canary_threshold.min(canary_interval).max(1)
+        };
+        !w.canary_verified || w.jobs_since_canary >= threshold
     }
 
     pub fn start_probe(
@@ -394,16 +430,16 @@ impl WorkerRegistry {
         now: u64,
         lease_ttl_secs: u64,
     ) -> SyntheticJob {
-        let idx = self
+        let (seed, idx) = self
             .workers
             .get_mut(&identity.worker_id)
             .map(|w| {
                 let current = w.next_canary_idx;
                 w.next_canary_idx = current.wrapping_add(1);
-                current
+                (w.canary_kind_seed, current)
             })
-            .unwrap_or(0);
-        let kind = CanaryKind::from_index(idx);
+            .unwrap_or((0, 0));
+        let kind = CanaryKind::from_index(seed.wrapping_add(idx));
         let (request, lease, payload) = self.canary.generate(
             &identity.worker_id,
             capability,
@@ -465,11 +501,12 @@ impl WorkerRegistry {
         let mut total_slots = 0u64;
         let mut max_concurrency = 0u64;
         let mut seen_ids = BTreeSet::new();
+        let empty_modules: BTreeSet<String> = BTreeSet::new();
         let backend = capability_backend(cap);
 
         for (wid, w) in &self.workers {
             seen_ids.insert(wid.clone());
-            let q_rec = quarantine.get(wid);
+            let q_rec = quarantine.get_for_identity(wid, w.member_id.as_deref());
             let quarantined = q_rec.is_some();
             let online = !quarantined && w.is_online(now);
             let cooling = !quarantined && w.is_cooling(now);
@@ -577,6 +614,7 @@ impl WorkerRegistry {
                 "capacity_expires_at": capacity_reported.then_some(w.capacity_expires_at),
                 "config_id": w.capacity_config_id,
                 "mathlib": capacity_reported.then_some(w.capacity_mathlib),
+                "verified_modules": if trusted_dispatch { &w.verified_modules } else { &empty_modules },
                 "jobs_completed": w.jobs_completed,
                 "jobs_failed": w.jobs_failed,
                 "verification_checks": w.verification_checks,
@@ -632,6 +670,7 @@ impl WorkerRegistry {
                 "cooldown_reason": Value::Null,
                 "quarantined": true,
                 "quarantine_reason": rec.reason,
+                "verified_modules": [],
                 "last_seen": rec.detected_at,
             }));
         }
