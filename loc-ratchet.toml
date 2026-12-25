@@ -11,11 +11,11 @@ shrink_hint_margin = 50
 
 [ratchet]
 "rust/crates/pm-executor/src/probe.rs" = 1036
-"rust/crates/pm-verifier-server/src/http.rs" = 2665
-"rust/crates/pm-verifier-server/src/tests.rs" = 4684
+"rust/crates/pm-verifier-server/src/http.rs" = 2666
+"rust/crates/pm-verifier-server/src/tests.rs" = 4687
 "rust/crates/pm-worker/src/service.rs" = 2697
 "rust/crates/pm-worker/src/service/plan.rs" = 1119
 "rust/crates/pm-worker/src/service/resource_http_tests.rs" = 2315
-"rust/crates/pm-worker/src/service/tests.rs" = 2590
+"rust/crates/pm-worker/src/service/tests.rs" = 2592
 "src/queue.rs" = 1685
 "src/runner.rs" = 1174

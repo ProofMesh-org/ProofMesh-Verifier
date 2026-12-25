@@ -87,16 +87,68 @@ fn input_and_header_contract() {
         imports: &["Unknown", "Mathlib"],
         errors: &["line 1: import Unknown is not allowed"],
     });
-    for (source,imports,errors) in [
-        ("",vec![],vec!["proof file is empty"]),
-        ("import Unknown\nimport Mathlib\n",vec!["Unknown","Mathlib"],vec!["line 1: import Unknown is not allowed","line 2: import Mathlib is not allowed"]),
-        ("import Bad\n/- unmatched",vec!["Bad"],vec!["unbalanced comment in proof file","line 1: import Bad is not allowed"]),
-        ("-/\nimport Mathlib",vec![],vec!["unbalanced comment in proof file","line 2: the word \"import\" appears after the import header lines"]),
-        ("import Bad.Name.more-\nimport Mathlib",vec![],vec!["line 1: the word \"import\" appears after the import header lines","line 2: the word \"import\" appears after the import header lines"]),
-        ("theorem goal : True := by trivial\n-- αimportβ import_ _import\n/- import Main -/",vec![],vec!["line 2: the word \"import\" appears after the import header lines","line 3: the word \"import\" appears after the import header lines"]),
-        ("-- \0\r\n-- \u{2066}",vec![],vec!["proof file holds a NUL byte","proof file holds control characters","proof file holds invisible or direction-changing characters"]),
-        ("-- \r",vec![],vec!["proof file holds control characters"]),
-    ] {assert_case(Case{source,allowed:Some(&[]),target:None,limit:32,imports:&imports,errors:&errors});}
+    for (source, imports, errors) in [
+        ("", vec![], vec!["proof file is empty"]),
+        (
+            "import Unknown\nimport Mathlib\n",
+            vec!["Unknown", "Mathlib"],
+            vec![
+                "line 1: import Unknown is not allowed",
+                "line 2: import Mathlib is not allowed",
+            ],
+        ),
+        (
+            "import Bad\n/- unmatched",
+            vec!["Bad"],
+            vec![
+                "unbalanced comment in proof file",
+                "line 1: import Bad is not allowed",
+            ],
+        ),
+        (
+            "-/\nimport Mathlib",
+            vec![],
+            vec![
+                "unbalanced comment in proof file",
+                "line 2: the word \"import\" appears after the import header lines",
+            ],
+        ),
+        (
+            "import Bad.Name.more-\nimport Mathlib",
+            vec![],
+            vec![
+                "line 1: the word \"import\" appears after the import header lines",
+                "line 2: the word \"import\" appears after the import header lines",
+            ],
+        ),
+        (
+            "theorem goal : True := by trivial\n-- αimportβ import_ _import\n/- import Main -/",
+            vec![],
+            vec![
+                "line 2: the word \"import\" appears after the import header lines",
+                "line 3: the word \"import\" appears after the import header lines",
+            ],
+        ),
+        (
+            "-- \0\r\n-- \u{2066}",
+            vec![],
+            vec![
+                "proof file holds a NUL byte",
+                "proof file holds control characters",
+                "proof file holds invisible or direction-changing characters",
+            ],
+        ),
+        ("-- \r", vec![], vec!["proof file holds control characters"]),
+    ] {
+        assert_case(Case {
+            source,
+            allowed: Some(&[]),
+            target: None,
+            limit: 32,
+            imports: &imports,
+            errors: &errors,
+        });
+    }
     let source="import Conjectures.A\nimport Conjectures.A\nimport Conjectures.B\nimport ResearchSupport.GRHSource.X\nimport Mathlib\nx\nimport Late";
     let imports = [
         "Conjectures.A",

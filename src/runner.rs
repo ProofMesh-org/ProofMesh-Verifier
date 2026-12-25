@@ -194,8 +194,8 @@ impl<'a> Parser<'a> {
                             } else if (0xDC00..=0xDFFF).contains(&first) {
                                 return Err("lone low UTF-16 surrogate in JSON string");
                             } else {
-                                let ch = char::from_u32(first as u32)
-                                    .ok_or("invalid unicode escape")?;
+                                let ch =
+                                    char::from_u32(first as u32).ok_or("invalid unicode escape")?;
                                 out.push(ch);
                             }
                         }
@@ -204,10 +204,7 @@ impl<'a> Parser<'a> {
                 }
                 0x00..=0x1F => return Err("unescaped control character in JSON string"),
                 _ => {
-                    let ch = self.src[self.pos..]
-                        .chars()
-                        .next()
-                        .ok_or("invalid UTF-8")?;
+                    let ch = self.src[self.pos..].chars().next().ok_or("invalid UTF-8")?;
                     out.push(ch);
                     self.pos += ch.len_utf8();
                 }
@@ -442,11 +439,8 @@ pub fn is_valid_media_type(value: &str) -> bool {
         let b = part.as_bytes();
         (1..=63).contains(&b.len())
             && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
-            && b.iter().all(|&c| {
-                c.is_ascii_lowercase()
-                    || c.is_ascii_digit()
-                    || b"!#$&^_.+-".contains(&c)
-            })
+            && b.iter()
+                .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"!#$&^_.+-".contains(&c))
     };
     valid_part(ty) && valid_part(sub)
 }
@@ -1135,10 +1129,16 @@ mod tests {
             "restricted"
         );
         // Mismatched request_id rejected.
-        let wrong_id = good.replace("\"request_id\": \"runner-job-1\"", "\"request_id\": \"other\"");
+        let wrong_id = good.replace(
+            "\"request_id\": \"runner-job-1\"",
+            "\"request_id\": \"other\"",
+        );
         assert!(validate_runner_job_json(&wrong_id, Some(&req)).is_err());
         // Unknown top-level field rejected.
-        let extra = good.replace("\"params\": {\"n\": 42},", "\"params\": {\"n\": 42}, \"extra\": 1,");
+        let extra = good.replace(
+            "\"params\": {\"n\": 42},",
+            "\"params\": {\"n\": 42}, \"extra\": 1,",
+        );
         assert!(validate_runner_job_json(&extra, Some(&req)).is_err());
     }
 

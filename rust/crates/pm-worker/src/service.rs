@@ -415,15 +415,12 @@ impl ServiceConfig {
             optional_env_var,
         )?;
         let is_build_lane = specialized.as_ref().is_some_and(|s| s.lane.is_build());
-        let workspace_lock = parse_workspace_lock(
-            optional_env_var("PM_VERIFY_WORKSPACE_LOCK")?,
-            is_build_lane,
-        )?;
+        let workspace_lock =
+            parse_workspace_lock(optional_env_var("PM_VERIFY_WORKSPACE_LOCK")?, is_build_lane)?;
         let runner_allowlist = parse_runner_allowlist_env(env::var("PM_VERIFY_RUNNER_ALLOWLIST"))?;
         let runner_max_mem_bytes =
             parse_runner_max_mem_bytes(optional_env_var("PM_VERIFY_RUNNER_MAX_MEM_BYTES")?)?;
-        let local_runner =
-            parse_local_runner_config(optional_env_var, runner_allowlist.as_ref())?;
+        let local_runner = parse_local_runner_config(optional_env_var, runner_allowlist.as_ref())?;
         if local_runner.is_some()
             && capability
                 .as_deref()
@@ -433,8 +430,7 @@ impl ServiceConfig {
                 "PM_VERIFY_RUNNER_BIN cannot be used with a lean4:* capability",
             ));
         }
-        let sandbox_mode =
-            parse_sandbox_mode(optional_env_var("PM_VERIFY_SANDBOX")?.as_deref())?;
+        let sandbox_mode = parse_sandbox_mode(optional_env_var("PM_VERIFY_SANDBOX")?.as_deref())?;
         let sandbox = resolve_sandbox_policy(sandbox_mode)?;
         if plans.is_none() && local_lean.is_none() && local_runner.is_none() {
             return Err(ServiceError::Config(

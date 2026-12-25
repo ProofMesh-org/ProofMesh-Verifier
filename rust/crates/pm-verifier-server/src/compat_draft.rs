@@ -41,10 +41,7 @@ fn parse_draft_capabilities(headers: &HeaderMap) -> (bool, bool) {
 }
 
 /// Transitional alias delegating to the permanent native `POST /v1/enroll` handler.
-pub async fn draft_enroll(
-    state: State<App>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, ApiError> {
+pub async fn draft_enroll(state: State<App>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     worker_enroll(state, headers).await
 }
 

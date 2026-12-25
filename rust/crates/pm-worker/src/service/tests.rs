@@ -11,8 +11,8 @@ use super::{
         RemoteLeanPayload, RunnerPlan, MATHLIB_LEAN_MEMORY_MB,
     },
     plan_need, resolve_sandbox_policy_with, resolve_worker_id, run_loop, service_config_id, tick,
-    Options, SandboxMode, ServiceConfig, ServiceError, ShutdownControl, ShutdownPhase,
-    TickOutcome, DEFAULT_DRAIN_TIMEOUT_SECS, DEFAULT_RUNNER_MAX_MEM_BYTES,
+    Options, SandboxMode, ServiceConfig, ServiceError, ShutdownControl, ShutdownPhase, TickOutcome,
+    DEFAULT_DRAIN_TIMEOUT_SECS, DEFAULT_RUNNER_MAX_MEM_BYTES,
 };
 use pm_verifier_contract::protocol::{ExecutionLease, FailureClass, Outcome, Receipt, Request};
 use pm_verifier_domain::ExecutionClass;
@@ -484,8 +484,7 @@ fn runner_plan_rejects_lean4_traversal_symlink_writable_and_allowlist_mismatch()
     assert!(validate_runner_plan(&plan, &lean_req, &cfg).is_none());
     assert!(validate_runner_plan(&plan, &bad_digest_req, &cfg).is_none());
     assert_eq!(
-        validate_runner_plan(&plan, &good_req, &cfg)
-            .map(|(p, _, _)| p),
+        validate_runner_plan(&plan, &good_req, &cfg).map(|(p, _, _)| p),
         Some(canonical_prog)
     );
 
@@ -839,7 +838,10 @@ fn runner_result_validation_enforces_12_fields_lexeme_sha256_allof_and_exit_code
     // 2. Mismatched exit code fails closed with stderr detail preserved.
     let (o, f, detail) =
         parse_runner_result(passed.as_bytes(), &req, &parsed_job, Some(1), "boom stderr");
-    assert_eq!((o, f), (Outcome::InfraFault, Some(FailureClass::Environment)));
+    assert_eq!(
+        (o, f),
+        (Outcome::InfraFault, Some(FailureClass::Environment))
+    );
     assert!(detail.unwrap().contains("boom stderr"));
 
     // 3. Cross-language lexeme-preserving `result_sha256` with `1e-05`, `1e+20`, `1.0` in metrics & summary.

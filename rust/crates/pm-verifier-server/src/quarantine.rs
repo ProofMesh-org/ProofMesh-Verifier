@@ -178,7 +178,13 @@ impl QuarantineStore {
     }
 
     pub fn all(&self) -> Vec<QuarantineRecord> {
-        self.state.lock().unwrap().workers.values().cloned().collect()
+        self.state
+            .lock()
+            .unwrap()
+            .workers
+            .values()
+            .cloned()
+            .collect()
     }
 
     #[cfg(test)]

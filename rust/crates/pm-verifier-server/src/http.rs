@@ -2617,13 +2617,14 @@ pub fn build_internal_router(cfg: App) -> Router {
     let runner_v1 = Router::new()
         .route("/v1/enqueue-runner", post(enqueue_runner))
         .layer(DefaultBodyLimit::max(MAX_RUNNER_PAYLOAD_BYTES));
-    let authed_v1 = small_v1
-        .merge(lean_v1)
-        .merge(runner_v1)
-        .route_layer(middleware::from_fn_with_state(
-            cfg.clone(),
-            require_host_auth,
-        ));
+    let authed_v1 =
+        small_v1
+            .merge(lean_v1)
+            .merge(runner_v1)
+            .route_layer(middleware::from_fn_with_state(
+                cfg.clone(),
+                require_host_auth,
+            ));
     Router::new()
         .route("/healthz", get(healthz))
         .merge(authed_v1)

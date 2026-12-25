@@ -3789,7 +3789,8 @@ async fn sibling_pat_quarantine_blocks_all_worker_routes_and_durable_callback_re
     // Sibling PAT for the same member MUST be blocked immediately across all worker routes.
     let cap_body = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"sibling-cfg-1","mathlib":true});
     let lease_body = json!({"request_id":"req-1","lease_id":"lease-0000000000000001"});
-    let decline_body = json!({"request_id":"req-1","lease_id":"lease-0000000000000001","reason":"temporary"});
+    let decline_body =
+        json!({"request_id":"req-1","lease_id":"lease-0000000000000001","reason":"temporary"});
     for (path, payload) in [
         ("/v1/claim", None),
         ("/v1/resource-claim", None),
@@ -4017,9 +4018,7 @@ async fn config_id_rotation_blocked_after_two_declines_and_capacity_churn_rate_l
     .await;
     assert_eq!(code, Code::OK);
 
-    let report = |config_id: &str, slots: u8| {
-        json!({"protocol":1,"available_slots":slots,"reason":"ready","config_id":config_id,"mathlib":true})
-    };
+    let report = |config_id: &str, slots: u8| json!({"protocol":1,"available_slots":slots,"reason":"ready","config_id":config_id,"mathlib":true});
 
     // Two permanent declines with distinct config_ids succeed and refund attempt.
     for cfg_id in ["config-rot-1", "config-rot-2"] {
@@ -4082,7 +4081,12 @@ async fn config_id_rotation_blocked_after_two_declines_and_capacity_churn_rate_l
     );
 
     // Distinct config_id changes 3..=6 succeed; 7th distinct change in 300s gets 429 capacity_config_churn.
-    for cfg_id in ["config-rot-4", "config-rot-5", "config-rot-6", "config-rot-7"] {
+    for cfg_id in [
+        "config-rot-4",
+        "config-rot-5",
+        "config-rot-6",
+        "config-rot-7",
+    ] {
         let (code, _, _) = send_json(
             &router,
             Method::POST,
@@ -4222,7 +4226,8 @@ async fn long_poll_saturation_preserves_capacity_claimed_and_single_worker_cap()
             pat_a.into(),
             ("alice".into(), vec!["draft_verifier".into()]),
         );
-        st.tokens.insert(pat_b.into(), ("bob".into(), vec!["draft_verifier".into()]));
+        st.tokens
+            .insert(pat_b.into(), ("bob".into(), vec!["draft_verifier".into()]));
     }
     let host_url = spawn_mock_host(host_state).await;
     let mut cfg = unified_test_app(td.path(), host_url, 0, false);
@@ -4554,11 +4559,7 @@ async fn invalid_input_and_not_run_preserve_readiness_and_invalid_input_does_not
         last_seen: 1_000,
         ..Default::default()
     };
-    w.record_check_outcome(
-        Outcome::InfraFault,
-        Some(FailureClass::InvalidInput),
-        1_001,
-    );
+    w.record_check_outcome(Outcome::InfraFault, Some(FailureClass::InvalidInput), 1_001);
     w.record_check_outcome(Outcome::NotRun, None, 1_002);
     assert_eq!(w.environment_faults, 0);
     assert_eq!(w.fault_streak, 0);
@@ -4569,17 +4570,19 @@ async fn invalid_input_and_not_run_preserve_readiness_and_invalid_input_does_not
     let td = tempfile::tempdir().unwrap();
     let pat = "pmt_inv_input_test_0123456789abcdef01";
     let host_state = Arc::new(Mutex::new(MockHostState::default()));
-    host_state.lock().unwrap().tokens.insert(
-        pat.into(),
-        ("bob".into(), vec!["trusted_verifier".into()]),
-    );
+    host_state
+        .lock()
+        .unwrap()
+        .tokens
+        .insert(pat.into(), ("bob".into(), vec!["trusted_verifier".into()]));
     let host_url = spawn_mock_host(host_state).await;
     let cfg = unified_test_app(td.path(), host_url, 0, false);
     let internal = build_internal_router(cfg.clone());
     let worker = build_worker_router(cfg.clone());
     let caps = &[("x-pm-capabilities", "allow-sorry,probe")];
 
-    let (code, _, probe) = send_req(&worker, Method::POST, "/v1/claim", Some(pat), caps, None).await;
+    let (code, _, probe) =
+        send_req(&worker, Method::POST, "/v1/claim", Some(pat), caps, None).await;
     assert_eq!(code, Code::OK);
     let (code, _, _) = send_req(
         &worker,

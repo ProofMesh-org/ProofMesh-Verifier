@@ -5,9 +5,7 @@ use pm_executor::{
     Limits, TrustedBaseline,
 };
 use pm_verifier_contract::lean::LeanLane;
-use pm_verifier_contract::protocol::{
-    FailureClass, Outcome, Request, MAX_DETAIL_LEN,
-};
+use pm_verifier_contract::protocol::{FailureClass, Outcome, Request, MAX_DETAIL_LEN};
 use pm_verifier_contract::runner::{
     validate_runner_job_json, validate_runner_result_json, ParsedRunnerJob, MAX_RUNNER_JOB_BYTES,
 };

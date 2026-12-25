@@ -531,7 +531,11 @@ mod tests {
     #[test]
     fn needs_mathlib_in_source_uses_canonical_comment_masker() {
         let empty: [&String; 0] = [];
-        assert!(needs_mathlib_in_source("theorem x : True := trivial", empty, false));
+        assert!(needs_mathlib_in_source(
+            "theorem x : True := trivial",
+            empty,
+            false
+        ));
         assert!(needs_mathlib_in_source(
             "/-/- -/\nimport Mathlib\n-- -/\ntheorem x : True := trivial",
             empty,
@@ -542,8 +546,16 @@ mod tests {
             empty,
             true
         ));
-        assert!(needs_mathlib_in_source("/- unbalanced import Init", empty, true));
+        assert!(needs_mathlib_in_source(
+            "/- unbalanced import Init",
+            empty,
+            true
+        ));
         let mathlib = "Mathlib.Data.Nat.Basic".to_owned();
-        assert!(needs_mathlib_in_source("theorem x : True := trivial", [&mathlib], true));
+        assert!(needs_mathlib_in_source(
+            "theorem x : True := trivial",
+            [&mathlib],
+            true
+        ));
     }
 }

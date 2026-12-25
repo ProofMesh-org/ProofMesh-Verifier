@@ -321,8 +321,7 @@ fn parse_max_worker_connections(raw: Option<&str>) -> Result<usize, StartupError
 fn compute_max_long_polls(max_worker_connections: usize) -> usize {
     max_worker_connections
         .saturating_sub((max_worker_connections / 4).max(32))
-        .min(crate::registry::MAX_WORKERS)
-        .max(1)
+        .clamp(1, crate::registry::MAX_WORKERS)
 }
 
 struct LoadedServer {

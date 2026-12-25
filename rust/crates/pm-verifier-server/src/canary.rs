@@ -220,7 +220,7 @@ fn locate_top_level_theorem(source: &str, sig: &str) -> Option<(usize, usize, us
 
     // Signature must begin at a line or `;` command boundary (horizontal whitespace only).
     let boundary = masked[..sig_pos]
-        .rfind(|c| c == '\n' || c == ';')
+        .rfind(['\n', ';'])
         .map(|p| p + 1)
         .unwrap_or(0);
     if !masked[boundary..sig_pos]
@@ -490,8 +490,8 @@ impl CanaryEngine {
             self.seeds[idx].clone()
         };
 
-        let (source, signatures) = mutate_sample(&sample, kind, &rand_hex, rand_b)
-            .unwrap_or_else(|| {
+        let (source, signatures) =
+            mutate_sample(&sample, kind, &rand_hex, rand_b).unwrap_or_else(|| {
                 mutate_sample(&self.seeds[0], kind, &rand_hex, rand_b)
                     .expect("built-in seed mutates")
             });

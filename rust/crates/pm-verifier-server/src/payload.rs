@@ -51,11 +51,9 @@ pub struct LeanPayload {
 impl LeanPayload {
     pub fn requires_mathlib(&self) -> bool {
         match &self.allowed_imports {
-            Some(imports) => pm_verifier_contract::protocol::needs_mathlib_in_source(
-                &self.source,
-                imports,
-                true,
-            ),
+            Some(imports) => {
+                pm_verifier_contract::protocol::needs_mathlib_in_source(&self.source, imports, true)
+            }
             None => true,
         }
     }
@@ -149,7 +147,10 @@ impl RunnerPayload {
         if !is_valid_sha256_hex(&digest) || digest != self.request.content_sha256 {
             return Err("job_json sha256 mismatch");
         }
-        pm_verifier_contract::runner::validate_runner_job_json(&self.job_json, Some(&self.request))?;
+        pm_verifier_contract::runner::validate_runner_job_json(
+            &self.job_json,
+            Some(&self.request),
+        )?;
         Ok(())
     }
 }
