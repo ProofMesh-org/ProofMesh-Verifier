@@ -211,7 +211,7 @@ impl Specialized {
                     Err(class) => failure(class),
                 }
             }
-            LeanLane::L1 | LeanLane::L1Draft => UNAVAILABLE,
+            LeanLane::L1 | LeanLane::L1Glue | LeanLane::L1Draft => UNAVAILABLE,
         }
     }
 }

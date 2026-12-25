@@ -10,9 +10,13 @@ mod plan;
 mod tests;
 
 use self::plan::{
-    dispatch_plan, is_safe_abs_path, load_plan, DispatchOutcome, LocalLeanConfig, Plan,
-    RemoteLeanPayload, DEFAULT_LEAN_MEMORY_MB, DEFAULT_LEAN_TIMEOUT_SECS, MAX_LEAN_MEMORY_MB,
-    MAX_LEAN_THREADS, MAX_REMOTE_PAYLOAD_BYTES, MIN_LEAN_MEMORY_MB, MIN_LEAN_THREADS,
+    dispatch_plan, is_safe_abs_path, load_plan, load_runner_job, DispatchOutcome, LocalLeanConfig,
+    LocalRunnerConfig, Plan, RemoteLeanPayload, RemoteRunnerPayload, DEFAULT_LEAN_MEMORY_MB,
+    DEFAULT_LEAN_TIMEOUT_SECS, DEFAULT_RUNNER_OUTPUT_BYTES, DEFAULT_RUNNER_TIMEOUT_SECS,
+    MAX_LEAN_MEMORY_MB, MAX_LEAN_THREADS, MAX_REMOTE_PAYLOAD_BYTES,
+    MAX_REMOTE_RUNNER_PAYLOAD_BYTES, MAX_RUNNER_ARGS, MAX_RUNNER_ARG_BYTES,
+    MAX_RUNNER_OUTPUT_BYTES, MAX_RUNNER_TIMEOUT_SECS, MIN_LEAN_MEMORY_MB, MIN_LEAN_THREADS,
+    RUNNER_MIN_RESERVATION_BYTES, RUNNER_VM_HEADROOM_BYTES,
 };
 use pm_executor::capacity::{
     AdmissionError, MemoryPressure, MemorySample, ReservationLedger, ResourceNeed,
@@ -30,7 +34,7 @@ use std::{
     env, fmt,
     fs::{self, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -289,6 +293,7 @@ struct ServiceConfig {
     environment: Option<String>,
     plans: Option<PathBuf>,
     local_lean: Option<LocalLeanConfig>,
+    local_runner: Option<LocalRunnerConfig>,
     workspace_lock: Option<PathBuf>,
     sandbox: pm_executor::SandboxPolicy,
     verified_modules: std::sync::Mutex<BTreeSet<String>>,
@@ -414,12 +419,26 @@ impl ServiceConfig {
             optional_env_var("PM_VERIFY_WORKSPACE_LOCK")?,
             is_build_lane,
         )?;
+        let runner_allowlist = parse_runner_allowlist_env(env::var("PM_VERIFY_RUNNER_ALLOWLIST"))?;
+        let runner_max_mem_bytes =
+            parse_runner_max_mem_bytes(optional_env_var("PM_VERIFY_RUNNER_MAX_MEM_BYTES")?)?;
+        let local_runner =
+            parse_local_runner_config(optional_env_var, runner_allowlist.as_ref())?;
+        if local_runner.is_some()
+            && capability
+                .as_deref()
+                .is_some_and(|cap| cap.starts_with("lean4:"))
+        {
+            return Err(ServiceError::Config(
+                "PM_VERIFY_RUNNER_BIN cannot be used with a lean4:* capability",
+            ));
+        }
         let sandbox_mode =
             parse_sandbox_mode(optional_env_var("PM_VERIFY_SANDBOX")?.as_deref())?;
         let sandbox = resolve_sandbox_policy(sandbox_mode)?;
-        if plans.is_none() && local_lean.is_none() {
+        if plans.is_none() && local_lean.is_none() && local_runner.is_none() {
             return Err(ServiceError::Config(
-                "PM_VERIFY_PLANS or complete PM_VERIFY_LEAN_* baseline required",
+                "PM_VERIFY_PLANS, PM_VERIFY_LEAN_*, or PM_VERIFY_RUNNER_BIN baseline required",
             ));
         }
 
@@ -470,17 +489,15 @@ impl ServiceConfig {
             optional_env_var("PM_VERIFY_DRAIN_TIMEOUT_SECS")?,
         )?;
 
-        let runner_allowlist = parse_runner_allowlist_env(env::var("PM_VERIFY_RUNNER_ALLOWLIST"))?;
-        let runner_max_mem_bytes =
-            parse_runner_max_mem_bytes(optional_env_var("PM_VERIFY_RUNNER_MAX_MEM_BYTES")?)?;
         let heartbeat_file = crate::resolve_heartbeat_path();
         if !is_safe_abs_path(&heartbeat_file) {
             return Err(ServiceError::Config("absolute heartbeat path required"));
         }
 
-        let mathlib = capability
-            .as_deref()
-            .is_none_or(|cap| cap.starts_with("lean4:"))
+        let mathlib = local_runner.is_none()
+            && capability
+                .as_deref()
+                .is_none_or(|cap| cap.starts_with("lean4:"))
             && local_lean.as_ref().is_none_or(|lean| {
                 !lean.memory_explicit || lean.memory_mb >= plan::MATHLIB_LEAN_MEMORY_MB
             });
@@ -489,6 +506,7 @@ impl ServiceConfig {
             capability.as_deref(),
             environment.as_deref(),
             &local_lean,
+            &local_runner,
             runner_max_mem_bytes,
         );
         let (budget, _memory_sample) =
@@ -521,6 +539,7 @@ impl ServiceConfig {
             environment,
             plans,
             local_lean,
+            local_runner,
             workspace_lock,
             sandbox,
             verified_modules: std::sync::Mutex::new(BTreeSet::new()),
@@ -584,12 +603,13 @@ fn service_config_id(
     capability: Option<&str>,
     environment: Option<&str>,
     lean: &Option<LocalLeanConfig>,
+    runner: &Option<LocalRunnerConfig>,
     runner_max_mem_bytes: u64,
 ) -> String {
     let mut hash = Sha256::new();
-    // Re-evaluate exclusions made before local-plan retries and comment-aware
-    // import admission. This version is private to the capacity fingerprint.
-    hash.update(b"proofmesh-worker-capacity-v2\0");
+    // Re-evaluate exclusions made before local-plan retries, comment-aware
+    // import admission, and canonical runner-v1 CLI config pinning.
+    hash.update(b"proofmesh-worker-capacity-v3\0");
     for value in [
         worker_id,
         capability.unwrap_or(""),
@@ -606,6 +626,21 @@ fn service_config_id(
         hash.update(lean.timeout_secs.to_be_bytes());
         hash.update(lean.toolchain.as_bytes());
         hash.update(lean.manifest_sha256.as_bytes());
+    }
+    if let Some(runner) = runner {
+        hash.update([1u8]);
+        let prog = runner.program.as_os_str().as_encoded_bytes();
+        hash.update((prog.len() as u64).to_be_bytes());
+        hash.update(prog);
+        hash.update((runner.args.len() as u64).to_be_bytes());
+        for arg in &runner.args {
+            hash.update((arg.len() as u64).to_be_bytes());
+            hash.update(arg.as_bytes());
+        }
+        hash.update(runner.timeout_secs.to_be_bytes());
+        hash.update((runner.max_output_bytes as u64).to_be_bytes());
+    } else {
+        hash.update([0u8]);
     }
     hex::encode(hash.finalize())
 }
@@ -923,6 +958,94 @@ fn parse_local_lean_config(
     }))
 }
 
+fn parse_local_runner_config(
+    mut get: impl FnMut(&'static str) -> Result<Option<String>, ServiceError>,
+    allowlist: Option<&BTreeSet<PathBuf>>,
+) -> Result<Option<LocalRunnerConfig>, ServiceError> {
+    let bin = get("PM_VERIFY_RUNNER_BIN")?;
+    let args_raw = get("PM_VERIFY_RUNNER_ARGS")?;
+    let timeout_raw = get("PM_VERIFY_RUNNER_TIMEOUT_SECS")?;
+    let output_raw = get("PM_VERIFY_RUNNER_OUTPUT_BYTES")?;
+
+    let any = [&bin, &args_raw, &timeout_raw, &output_raw]
+        .iter()
+        .any(|v| v.is_some());
+    if !any {
+        return Ok(None);
+    }
+
+    let raw_bin = bin.ok_or(ServiceError::Config("missing PM_VERIFY_RUNNER_BIN"))?;
+    let path = PathBuf::from(raw_bin);
+    if !is_safe_abs_path(&path) {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_RUNNER_BIN must be an absolute path without parent traversal",
+        ));
+    }
+    let canonical = fs::canonicalize(&path)
+        .map_err(|_| ServiceError::Config("PM_VERIFY_RUNNER_BIN cannot be resolved"))?;
+    if !fs::metadata(&canonical)
+        .ok()
+        .is_some_and(|m| m.is_file() && m.mode() & 0o111 != 0 && m.mode() & 0o002 == 0)
+    {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_RUNNER_BIN must be a non-world-writable executable regular file",
+        ));
+    }
+    if !allowlist.is_some_and(|allowed| allowed.contains(&canonical)) {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_RUNNER_BIN must be listed in PM_VERIFY_RUNNER_ALLOWLIST",
+        ));
+    }
+
+    let args = match args_raw {
+        None => Vec::new(),
+        Some(raw) => {
+            let parsed: Vec<String> = serde_json::from_str(&raw).map_err(|_| {
+                ServiceError::Config("PM_VERIFY_RUNNER_ARGS must be a JSON string array")
+            })?;
+            if parsed.len() > MAX_RUNNER_ARGS
+                || !parsed
+                    .iter()
+                    .all(|a| a.len() <= MAX_RUNNER_ARG_BYTES && !a.as_bytes().contains(&0))
+            {
+                return Err(ServiceError::Config("invalid PM_VERIFY_RUNNER_ARGS"));
+            }
+            parsed
+        }
+    };
+
+    let timeout_secs = match timeout_raw {
+        None => DEFAULT_RUNNER_TIMEOUT_SECS,
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| ServiceError::Config("invalid PM_VERIFY_RUNNER_TIMEOUT_SECS"))?,
+    };
+    if !(1..=MAX_RUNNER_TIMEOUT_SECS).contains(&timeout_secs) {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_RUNNER_TIMEOUT_SECS out of allowed range [1, 600]",
+        ));
+    }
+
+    let max_output_bytes = match output_raw {
+        None => DEFAULT_RUNNER_OUTPUT_BYTES,
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| ServiceError::Config("invalid PM_VERIFY_RUNNER_OUTPUT_BYTES"))?,
+    };
+    if !(1024..=MAX_RUNNER_OUTPUT_BYTES).contains(&max_output_bytes) {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_RUNNER_OUTPUT_BYTES out of allowed range [1024, 262144]",
+        ));
+    }
+
+    Ok(Some(LocalRunnerConfig {
+        program: canonical,
+        args,
+        timeout_secs,
+        max_output_bytes,
+    }))
+}
+
 fn parse_runner_allowlist_env(
     raw: Result<String, env::VarError>,
 ) -> Result<Option<BTreeSet<PathBuf>>, ServiceError> {
@@ -1005,8 +1128,7 @@ struct Claim {
 }
 
 pub(super) fn capability_matches(configured: &str, claimed: &str) -> bool {
-    configured == claimed
-        || (matches!(configured, "lean4:l1" | "lean4:l1-glue") && claimed == "lean4:l1-draft")
+    configured == claimed || (configured == "lean4:l1" && claimed == "lean4:l1-draft")
 }
 
 fn check_status(
@@ -1092,10 +1214,37 @@ fn plan_need(plan: &mut Plan, cfg: &ServiceConfig) -> Result<ResourceNeed, &'sta
                 cpu,
             ))
         }
-        Plan::Runner(_) => Ok(ResourceNeed {
-            cpu_millis: 1000.min(cpu),
-            memory_bytes: cfg.runner_max_mem_bytes.saturating_add(256 << 20),
-        }),
+        Plan::Runner(runner) => {
+            let Some((_, job)) = load_runner_job(runner, &runner.request) else {
+                // Corrupt or digest-mismatched local/remote job fails closed in dispatch_plan
+                // rather than looping on resource declines.
+                return Ok(ResourceNeed {
+                    cpu_millis: 1000.min(cpu),
+                    memory_bytes: cfg.runner_max_mem_bytes.min(RUNNER_MIN_RESERVATION_BYTES),
+                });
+            };
+            let job_mem_bytes = job.max_memory_mb.saturating_mul(1 << 20);
+            if job_mem_bytes > cfg.runner_max_mem_bytes {
+                return Err("runner job max_memory_mb exceeds PM_VERIFY_RUNNER_MAX_MEM_BYTES");
+            }
+            let req_cpu = (job.max_cpus * 1000.0).ceil();
+            if !req_cpu.is_finite() || req_cpu < 1.0 || req_cpu > cpu as f64 {
+                return Err("runner job max_cpus exceeds static CPU budget");
+            }
+            runner.timeout_secs = runner.timeout_secs.min(job.timeout_secs);
+            runner.max_output_bytes = runner
+                .max_output_bytes
+                .min(job.max_output_bytes.min(usize::MAX as u64) as usize);
+            if runner.timeout_secs == 0 || runner.max_output_bytes < 1024 {
+                return Err("runner job timeout or max_output_bytes out of bounds");
+            }
+            Ok(ResourceNeed {
+                cpu_millis: (req_cpu as u64).max(1),
+                memory_bytes: job_mem_bytes
+                    .saturating_add(RUNNER_VM_HEADROOM_BYTES)
+                    .min(cfg.runner_max_mem_bytes),
+            })
+        }
     }
 }
 
@@ -1712,6 +1861,70 @@ fn fetch_remote_lean_payload(
     RemotePayloadFetch::Found(Box::new(Plan::Lean(local_lean.build_plan(*payload))))
 }
 
+fn fetch_remote_runner_payload(
+    client: &Client,
+    cfg: &ServiceConfig,
+    local_runner: &LocalRunnerConfig,
+    lease: &ExecutionLease,
+    request: &Request,
+    shutdown: &ShutdownControl,
+) -> RemotePayloadFetch {
+    let Ok(url) = cfg.base.join("v1/runner-payload") else {
+        return RemotePayloadFetch::Error(ServiceError::Config("invalid runner-payload endpoint"));
+    };
+    let req = client.post(url).bearer_auth(&cfg.token).json(&json!({
+        "request_id": lease.request_id,
+        "lease_id": lease.lease_id,
+    }));
+    enum RemoteRunnerRaw {
+        Found(Box<RemoteRunnerPayload>),
+        MissingOrInvalid,
+        Error(ServiceError),
+    }
+    let payload = match run_until_force_stop(shutdown, move || {
+        let Ok(resp) = req.send() else {
+            return RemoteRunnerRaw::Error(ServiceError::Transport);
+        };
+        match resp.status().as_u16() {
+            200 => {}
+            401 | 403 => return RemoteRunnerRaw::Error(ServiceError::Unauthorized),
+            409 => return RemoteRunnerRaw::Error(ServiceError::LeaseLost),
+            404 => return RemoteRunnerRaw::MissingOrInvalid,
+            code => return RemoteRunnerRaw::Error(ServiceError::HttpStatus(code)),
+        }
+        let mut raw = Vec::new();
+        if resp
+            .take(MAX_REMOTE_RUNNER_PAYLOAD_BYTES + 1)
+            .read_to_end(&mut raw)
+            .is_err()
+            || raw.len() as u64 > MAX_REMOTE_RUNNER_PAYLOAD_BYTES
+        {
+            return RemoteRunnerRaw::MissingOrInvalid;
+        }
+        match serde_json::from_slice::<RemoteRunnerPayload>(&raw) {
+            Ok(payload) => RemoteRunnerRaw::Found(Box::new(payload)),
+            Err(_) => RemoteRunnerRaw::MissingOrInvalid,
+        }
+    }) {
+        InterruptibleOp::Completed(RemoteRunnerRaw::Found(payload)) => payload,
+        InterruptibleOp::Completed(RemoteRunnerRaw::MissingOrInvalid) => {
+            return RemotePayloadFetch::MissingOrInvalid;
+        }
+        InterruptibleOp::Completed(RemoteRunnerRaw::Error(err)) => {
+            return RemotePayloadFetch::Error(err);
+        }
+        InterruptibleOp::ForceStopped | InterruptibleOp::Disconnected => {
+            return RemotePayloadFetch::Error(ServiceError::Transport);
+        }
+    };
+    if payload.request != *request
+        || hex::encode(Sha256::digest(payload.job_json.as_bytes())) != request.content_sha256
+    {
+        return RemotePayloadFetch::MissingOrInvalid;
+    }
+    RemotePayloadFetch::Found(Box::new(Plan::Runner(local_runner.build_plan(*payload))))
+}
+
 fn execute_claim_request(
     claim_req: reqwest::blocking::RequestBuilder,
 ) -> Result<Option<Claim>, ServiceError> {
@@ -1780,6 +1993,17 @@ fn tick(
             .filter(|_| cfg.plans.is_none() || cfg.specialized.is_some())
         {
             pm_executor::resources::lean_need(lean.threads, lean.memory_mb, budget.cpu_millis)
+        } else if cfg.local_lean.is_none()
+            && (cfg.local_runner.is_some()
+                || cfg
+                    .capability
+                    .as_deref()
+                    .is_some_and(|cap| !cap.starts_with("lean4:")))
+        {
+            ResourceNeed {
+                cpu_millis: 1000.min(budget.cpu_millis),
+                memory_bytes: cfg.runner_max_mem_bytes.min(RUNNER_MIN_RESERVATION_BYTES),
+            }
         } else {
             pm_executor::resources::lean_need(1, DEFAULT_LEAN_MEMORY_MB, budget.cpu_millis)
         };
@@ -2071,26 +2295,50 @@ fn tick(
     let mut fetch_error: Option<ServiceError> = None;
     let mut plan = match local_plan {
         Some(plan) => Some(plan),
-        None => match cfg.local_lean.as_ref() {
-            Some(local_lean)
-                if cfg.specialized.is_some()
-                    || matches!(
-                        request.capability.as_str(),
-                        "lean4:l1" | "lean4:l1-glue" | "lean4:l1-draft"
-                    ) =>
-            {
-                match fetch_remote_lean_payload(client, cfg, local_lean, &lease, &request, shutdown)
-                {
-                    RemotePayloadFetch::Found(plan) => Some(*plan),
-                    RemotePayloadFetch::MissingOrInvalid => None,
-                    RemotePayloadFetch::Error(err) => {
-                        fetch_error = Some(err);
-                        None
+        None => {
+            if request.capability.starts_with("lean4:") {
+                match cfg.local_lean.as_ref() {
+                    Some(local_lean)
+                        if cfg.specialized.is_some()
+                            || matches!(
+                                request.capability.as_str(),
+                                "lean4:l1" | "lean4:l1-glue" | "lean4:l1-draft"
+                            ) =>
+                    {
+                        match fetch_remote_lean_payload(
+                            client, cfg, local_lean, &lease, &request, shutdown,
+                        ) {
+                            RemotePayloadFetch::Found(plan) => Some(*plan),
+                            RemotePayloadFetch::MissingOrInvalid => None,
+                            RemotePayloadFetch::Error(err) => {
+                                fetch_error = Some(err);
+                                None
+                            }
+                        }
                     }
+                    _ => None,
+                }
+            } else {
+                match cfg.local_runner.as_ref() {
+                    Some(local_runner) => match fetch_remote_runner_payload(
+                        client,
+                        cfg,
+                        local_runner,
+                        &lease,
+                        &request,
+                        shutdown,
+                    ) {
+                        RemotePayloadFetch::Found(plan) => Some(*plan),
+                        RemotePayloadFetch::MissingOrInvalid => None,
+                        RemotePayloadFetch::Error(err) => {
+                            fetch_error = Some(err);
+                            None
+                        }
+                    },
+                    None => None,
                 }
             }
-            _ => None,
-        },
+        }
     };
 
     if let Some(err) = fetch_error {

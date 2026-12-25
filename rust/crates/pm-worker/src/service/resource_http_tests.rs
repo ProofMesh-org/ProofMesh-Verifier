@@ -253,33 +253,33 @@ fn corrected_local_plan_can_start_under_the_same_capacity_id() {
 
 fn write_sleep_runner_plan(
     root: &std::path::Path,
-    request: &Request,
+    request: &mut Request,
     sleep_secs: u64,
     write_pid_to: Option<&std::path::Path>,
 ) {
+    let job_json = sample_runner_job_json(&request.request_id, 256, 1.0, 30, 16_384);
+    request.content_sha256 = hex::encode(Sha256::digest(job_json.as_bytes()));
     let input_file = root.join("input.json");
-    fs::write(&input_file, b"{}").unwrap();
-    let digest = "a".repeat(64);
-    let result_json = format!(
-        "{{\"schema_version\":1,\"request_id\":\"{}\",\"config_sha256\":\"{digest}\",\"result_sha256\":\"{digest}\",\"outcome\":\"passed\"}}",
-        request.request_id
-    );
+    fs::write(&input_file, job_json.as_bytes()).unwrap();
+    let result_json =
+        canonical_runner_result_json(&request.request_id, "passed", true, None, true, "ok");
     let script = root.join("sleep-runner.sh");
+    let parse_out = "out=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --out) out=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\n";
     let body = match write_pid_to {
         Some(pid_file) => format!(
-            "#!/bin/sh\n/bin/sleep {sleep_secs} &\nchild=$!\necho $child > {}\nwait $child\nprintf '%s\\n' '{}'\n",
+            "#!/bin/sh\n{parse_out}/bin/sleep {sleep_secs} &\nchild=$!\necho $child > {}\nwait $child\nprintf '%s\\n' '{}' > \"$out\"\n",
             pid_file.display(),
             result_json
         ),
         None => format!(
-            "#!/bin/sh\n/bin/sleep {sleep_secs}\nprintf '%s\\n' '{}'\n",
+            "#!/bin/sh\n{parse_out}/bin/sleep {sleep_secs}\nprintf '%s\\n' '{}' > \"$out\"\n",
             result_json
         ),
     };
     fs::write(&script, body).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let plan = json!({
-        "request": request,
+        "request": &*request,
         "program": script,
         "args": [],
         "input_file": input_file,
@@ -581,8 +581,8 @@ fn drain_ambiguous_start_never_declines() {
 #[test]
 fn drain_1st_sigterm_finishes_active_job_and_submits_receipt() {
     let dir = tempfile::tempdir().unwrap();
-    let request = sample_req("lab725:holdout-check", b"{}");
-    write_sleep_runner_plan(dir.path(), &request, 2, None);
+    let mut request = sample_req("lab725:holdout-check", b"{}");
+    write_sleep_runner_plan(dir.path(), &mut request, 2, None);
     let allowlist = BTreeSet::from([fs::canonicalize(dir.path().join("sleep-runner.sh")).unwrap()]);
     let mut cfg = test_cfg(
         dir.path().to_owned(),
@@ -712,8 +712,8 @@ fn drain_2nd_sigterm_or_timeout_cancels_and_reaps_without_false_receipt() {
     for mode in ["second_sigterm", "timeout"] {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("child.pid");
-        let request = sample_req("lab725:holdout-check", b"{}");
-        write_sleep_runner_plan(dir.path(), &request, 15, Some(&pid_file));
+        let mut request = sample_req("lab725:holdout-check", b"{}");
+        write_sleep_runner_plan(dir.path(), &mut request, 15, Some(&pid_file));
         let allowlist =
             BTreeSet::from([fs::canonicalize(dir.path().join("sleep-runner.sh")).unwrap()]);
         let mut cfg = test_cfg(
@@ -991,8 +991,8 @@ fn renew_409_and_401_before_complete_cancel_execution() {
         ("401 Unauthorized", ServiceError::Unauthorized),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let request = sample_req("lab725:holdout-check", b"{}");
-        write_sleep_runner_plan(dir.path(), &request, 10, None);
+        let mut request = sample_req("lab725:holdout-check", b"{}");
+        write_sleep_runner_plan(dir.path(), &mut request, 10, None);
         let allowlist =
             BTreeSet::from([fs::canonicalize(dir.path().join("sleep-runner.sh")).unwrap()]);
         let mut cfg = test_cfg(
@@ -1332,8 +1332,8 @@ fn complete_stall_interrupts_immediately_on_second_sigterm_force_stop() {
 #[test]
 fn force_stop_detaches_stalled_renewer_within_bounded_grace() {
     let dir = tempfile::tempdir().unwrap();
-    let request = sample_req("lab725:holdout-check", b"{}");
-    write_sleep_runner_plan(dir.path(), &request, 10, None);
+    let mut request = sample_req("lab725:holdout-check", b"{}");
+    write_sleep_runner_plan(dir.path(), &mut request, 10, None);
     let allowlist = BTreeSet::from([fs::canonicalize(dir.path().join("sleep-runner.sh")).unwrap()]);
     let mut cfg = test_cfg(
         dir.path().to_owned(),
@@ -1787,8 +1787,8 @@ fn stalled_payload_body_interrupts_on_force_stop() {
 #[test]
 fn stalled_renew_body_interrupts_and_cancels_active_job_on_force_stop() {
     let dir = tempfile::tempdir().unwrap();
-    let request = sample_req("lab725:holdout-check", b"{}");
-    write_sleep_runner_plan(dir.path(), &request, 10, None);
+    let mut request = sample_req("lab725:holdout-check", b"{}");
+    write_sleep_runner_plan(dir.path(), &mut request, 10, None);
     let allowlist = BTreeSet::from([fs::canonicalize(dir.path().join("sleep-runner.sh")).unwrap()]);
     let lease = sample_lease(&request, 220);
     let mut cfg = test_cfg(

@@ -8,7 +8,7 @@ use crate::{
         DEFAULT_RETENTION_SECS, SIGNATURE_KID_HEADER,
     },
     parse_bool_flag, parse_max_worker_connections,
-    payload::{LeanPayload, PayloadStore},
+    payload::{LeanPayload, PayloadStore, RunnerPayloadStore},
     quarantine::{spawn_host_quarantine_worker, QuarantineStore},
     registry::WorkerRegistry,
     resolve_quarantine_token, serve,
@@ -67,6 +67,7 @@ fn static_test_app(dir: &Path, key: &str, kid: Option<&str>) -> App {
     Arc::new(Config {
         queue: QueueStore::in_state_dir(dir),
         payloads: PayloadStore::new(dir),
+        runner_payloads: RunnerPayloadStore::new(dir),
         signer,
         auth,
         cap: "lean4:l1".into(),
@@ -176,6 +177,7 @@ fn unified_test_app(
     Arc::new(Config {
         queue: QueueStore::in_state_dir(dir),
         payloads: PayloadStore::new(dir),
+        runner_payloads: RunnerPayloadStore::new(dir),
         signer,
         auth,
         cap: "lean4:l1".into(),
@@ -457,6 +459,7 @@ async fn t1_dual_listener_routers_physically_isolate_internal_and_worker_surface
     for (method, path) in [
         (Method::POST, "/v1/enqueue"),
         (Method::POST, "/v1/enqueue-lean"),
+        (Method::POST, "/v1/enqueue-runner"),
         (Method::POST, "/v1/status"),
         (Method::GET, "/v1/stats"),
         (Method::POST, "/v1/workers/unquarantine"),
@@ -464,7 +467,7 @@ async fn t1_dual_listener_routers_physically_isolate_internal_and_worker_surface
         let (code, _, _) = send_json(&worker, method, path, Some(HOST_TOKEN), None).await;
         assert_eq!(code, Code::NOT_FOUND, "worker router exposed {path}");
     }
-    // Internal router NEVER exposes any of the 11 worker routes.
+    // Internal router NEVER exposes any of the 12 worker routes.
     for path in [
         "/v1/capacity",
         "/v1/resource-claim",
@@ -472,6 +475,7 @@ async fn t1_dual_listener_routers_physically_isolate_internal_and_worker_surface
         "/v1/decline",
         "/v1/claim",
         "/v1/payload",
+        "/v1/runner-payload",
         "/v1/renew",
         "/v1/complete",
         "/v1/enroll",
@@ -2847,7 +2851,7 @@ async fn verified_modules_surface_in_stats_and_clear_on_expiry_or_absence() {
         "protocol": 1,
         "available_slots": 1,
         "reason": "ready",
-        "config_id": "mods-1",
+        "config_id": "mods-cfg-1",
         "mathlib": true
     });
 
@@ -3831,8 +3835,6 @@ async fn sibling_pat_quarantine_blocks_all_worker_routes_and_durable_callback_re
     })
     .await
     .expect("durable callback worker must deliver after transient 503");
-    restarted.shutting_down.store(true, Ordering::Release);
-    restarted.shutdown.notify_waiters();
     assert_eq!(host_state.lock().unwrap().quarantines.len(), 1);
     assert_eq!(
         host_state.lock().unwrap().quarantines[0]["member_id"],
@@ -3864,6 +3866,8 @@ async fn sibling_pat_quarantine_blocks_all_worker_routes_and_durable_callback_re
         .as_str()
         .unwrap()
         .starts_with("probe-"));
+    restarted.shutting_down.store(true, Ordering::Release);
+    restarted.shutdown.notify_waiters();
 }
 
 #[tokio::test]
@@ -4387,4 +4391,294 @@ async fn prune_settled_queue_entries_sweeps_orphan_sidecars() {
         live_payload.is_file(),
         "live job payload sidecar must be preserved"
     );
+}
+
+fn static_scoped_test_app(dir: &Path, cap: &str, env: &str) -> App {
+    let mut cfg = static_test_app(dir, KEY_V1, Some("k1"));
+    let inner = Arc::get_mut(&mut cfg).unwrap();
+    inner.cap = cap.into();
+    inner.environment = env.into();
+    cfg
+}
+
+#[tokio::test]
+async fn runner_v1_enqueue_dispatch_on_mathlib_false_worker_payload_and_cleanup() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = static_scoped_test_app(td.path(), "lab725:holdout-check", "runner-v1");
+    let internal = build_internal_router(cfg.clone());
+    let worker = build_worker_router(cfg.clone());
+
+    let job_json = r#"{"schema_version":1,"job_id":"runner-e2e-1","runner_kind":"lab_probe","params":{"mode":"even_goldbach_range","start_even":4,"end_even":10},"timeout_secs":30,"resource_limits":{"max_memory_mb":256,"max_cpus":1,"max_output_bytes":65536,"network":"none"},"request_id":"runner-e2e-1","capability":"lab725:holdout-check","environment_id":"runner-v1"}"#;
+    let payload = json!({
+        "request": {
+            "schema_version": 1,
+            "request_id": "runner-e2e-1",
+            "project_id": "alpha",
+            "bench_id": "parity-725",
+            "manifest_version": "0.1.0",
+            "work_id": "w-1",
+            "work_version": 1,
+            "delivery_id": "d-1",
+            "capability": "lab725:holdout-check",
+            "environment_id": "runner-v1",
+            "content_sha256": hex::encode(Sha256::digest(job_json.as_bytes())),
+        },
+        "job_json": job_json,
+    });
+
+    // Enqueue and idempotent replay via internal /v1/enqueue-runner.
+    let (code, _, enq) = send_json(
+        &internal,
+        Method::POST,
+        "/v1/enqueue-runner",
+        Some(HOST_TOKEN),
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(enq["status"], "enqueued");
+    let (code, _, rep) = send_json(
+        &internal,
+        Method::POST,
+        "/v1/enqueue-runner",
+        Some(HOST_TOKEN),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(rep["status"], "replayed");
+
+    // Non-Mathlib worker (mathlib: false) MUST claim runner-v1 jobs cleanly (SEAM-01).
+    let (code, _, _) = send_json(
+        &worker,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(json!({
+            "protocol": 1,
+            "available_slots": 1,
+            "reason": "ready",
+            "config_id": "runner-cfg-1",
+            "mathlib": false,
+        })),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, claimed) = send_json(
+        &worker,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(WORKER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(claimed["request"]["request_id"], "runner-e2e-1");
+
+    // Fetch verbatim job_json via 12th worker route POST /v1/runner-payload.
+    let (code, _, fetched) = send_json(
+        &worker,
+        Method::POST,
+        "/v1/runner-payload",
+        Some(WORKER_TOKEN),
+        Some(json!({
+            "request_id": "runner-e2e-1",
+            "lease_id": claimed["lease"]["lease_id"],
+        })),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(fetched["job_json"], job_json);
+
+    // Wrong lease_id is rejected with 409 stale_lease.
+    let (code, _, _) = send_json(
+        &worker,
+        Method::POST,
+        "/v1/runner-payload",
+        Some(WORKER_TOKEN),
+        Some(json!({
+            "request_id": "runner-e2e-1",
+            "lease_id": "lease-000000000000ffff",
+        })),
+    )
+    .await;
+    assert_eq!(code, Code::CONFLICT);
+
+    // Start + complete removes runner sidecar from disk.
+    let sidecar = td.path().join("runner_payloads").join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(b"runner-e2e-1"))
+    ));
+    assert!(sidecar.is_file());
+    let (code, _, _) = send_json(
+        &worker,
+        Method::POST,
+        "/v1/start",
+        Some(WORKER_TOKEN),
+        Some(json!({
+            "request_id": "runner-e2e-1",
+            "lease_id": claimed["lease"]["lease_id"],
+        })),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, comp) = send_json(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(WORKER_TOKEN),
+        Some(make_receipt(&claimed, "passed", None)),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(comp["status"], "completed");
+    assert!(
+        !sidecar.exists(),
+        "runner payload sidecar must be removed in complete()"
+    );
+}
+
+#[tokio::test]
+async fn invalid_input_and_not_run_preserve_readiness_and_invalid_input_does_not_requeue() {
+    use crate::registry::WorkerState;
+    use pm_verifier_contract::protocol::{FailureClass, Outcome};
+
+    // Unit-level cooldown exemption check.
+    let mut w = WorkerState {
+        is_static: false,
+        trusted: true,
+        ready: true,
+        trusted_ready: true,
+        last_seen: 1_000,
+        ..Default::default()
+    };
+    w.record_check_outcome(
+        Outcome::InfraFault,
+        Some(FailureClass::InvalidInput),
+        1_001,
+    );
+    w.record_check_outcome(Outcome::NotRun, None, 1_002);
+    assert_eq!(w.environment_faults, 0);
+    assert_eq!(w.fault_streak, 0);
+    assert_eq!(w.cooldown_until, 0);
+    assert_eq!(w.jobs_failed, 1);
+
+    // End-to-end PAT worker check: InvalidInput is terminal on attempt 1 and keeps trusted_ready=true.
+    let td = tempfile::tempdir().unwrap();
+    let pat = "pmt_inv_input_test_0123456789abcdef01";
+    let host_state = Arc::new(Mutex::new(MockHostState::default()));
+    host_state.lock().unwrap().tokens.insert(
+        pat.into(),
+        ("bob".into(), vec!["trusted_verifier".into()]),
+    );
+    let host_url = spawn_mock_host(host_state).await;
+    let cfg = unified_test_app(td.path(), host_url, 0, false);
+    let internal = build_internal_router(cfg.clone());
+    let worker = build_worker_router(cfg.clone());
+    let caps = &[("x-pm-capabilities", "allow-sorry,probe")];
+
+    let (code, _, probe) = send_req(&worker, Method::POST, "/v1/claim", Some(pat), caps, None).await;
+    assert_eq!(code, Code::OK);
+    let (code, _, _) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(pat),
+        caps,
+        Some(make_receipt(&probe, "passed", None)),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    // Enqueue 2 jobs: one completes with InvalidInput, one completes with NotRun.
+    for (rid, outcome, fc) in [
+        ("job-inv-1", "infra_fault", Some("invalid_input")),
+        ("job-notrun-1", "not_run", None),
+    ] {
+        let (code, _, _) = send_json(
+            &internal,
+            Method::POST,
+            "/v1/enqueue-lean",
+            Some(HOST_TOKEN),
+            Some(sample_lean_payload(
+                rid,
+                "lean4:l1",
+                "theorem goal : True := by trivial\n",
+                false,
+                Some("alice"),
+            )),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        let (code, _, claimed) =
+            send_req(&worker, Method::POST, "/v1/claim", Some(pat), caps, None).await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(claimed["request"]["request_id"], rid);
+        let (code, _, comp) = send_req(
+            &worker,
+            Method::POST,
+            "/v1/complete",
+            Some(pat),
+            caps,
+            Some(make_receipt(&claimed, outcome, fc)),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(comp["status"], "completed", "{rid} must be terminal");
+
+        let wid = pat_worker_id(pat);
+        let reg = cfg.registry.lock().unwrap();
+        let st = &reg.workers[&wid];
+        assert!(st.trusted_ready, "{rid} must not clear trusted_ready");
+        assert_eq!(st.environment_faults, 0);
+        assert_eq!(st.cooldown_until, 0);
+    }
+}
+
+#[tokio::test]
+async fn dedicated_l1_glue_queue_disables_l1_pool_and_draft_queue() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = static_scoped_test_app(td.path(), "lean4:l1-glue", "lean436");
+    assert!(!cfg.is_l1_pool());
+    assert!(!cfg.supports_draft_queue());
+    assert!(!cfg.is_specialized_lane());
+
+    let internal = build_internal_router(cfg.clone());
+    // Draft queue and lean4:l1 jobs are rejected with 422 scope_mismatch on dedicated L1_GLUE.
+    for bad_cap in ["lean4:l1-draft", "lean4:l1"] {
+        let (code, _, _) = send_json(
+            &internal,
+            Method::POST,
+            "/v1/enqueue-lean",
+            Some(HOST_TOKEN),
+            Some(sample_lean_payload(
+                &format!("bad-{bad_cap}"),
+                bad_cap,
+                "theorem goal : True := by trivial\n",
+                false,
+                None,
+            )),
+        )
+        .await;
+        assert_eq!(code, Code::UNPROCESSABLE_ENTITY, "{bad_cap}");
+    }
+    // Matching lean4:l1-glue payload enqueues cleanly.
+    let (code, _, ok) = send_json(
+        &internal,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(sample_lean_payload(
+            "glue-job-1",
+            "lean4:l1-glue",
+            "theorem goal : True := by trivial\n",
+            false,
+            None,
+        )),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(ok["status"], "enqueued");
 }

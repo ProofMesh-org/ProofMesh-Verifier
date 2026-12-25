@@ -8,6 +8,7 @@ pub mod http;
 pub mod lean;
 pub mod protocol;
 pub mod queue;
+pub mod runner;
 
 use crate::protocol::{Request, MAX_PREVIEW_BYTES};
 use serde_json::{json, Value};

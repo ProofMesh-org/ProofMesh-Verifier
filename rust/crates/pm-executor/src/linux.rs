@@ -3,7 +3,7 @@ use std::{
     ffi::{OsStr, OsString},
     io::{self, Read, Seek, Write},
     os::{fd::AsRawFd, unix::process::CommandExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -83,13 +83,13 @@ pub(super) fn build_bwrap_args(
         OsString::from("/tmp"),
     ];
     let is_writable_covered = |p: &Path| writable_binds.iter().any(|w| p.starts_with(w));
-    let mut seen_ro_tmp: Vec<&Path> = Vec::new();
+    let mut seen_ro_tmp: Vec<PathBuf> = Vec::new();
     let mut push_ro_tmp = |p: &Path| {
         if p.starts_with("/tmp")
             && !is_writable_covered(p)
             && !seen_ro_tmp.iter().any(|existing| p.starts_with(existing))
         {
-            seen_ro_tmp.push(p);
+            seen_ro_tmp.push(p.to_path_buf());
             argv.push(OsString::from("--ro-bind"));
             argv.push(p.as_os_str().to_os_string());
             argv.push(p.as_os_str().to_os_string());

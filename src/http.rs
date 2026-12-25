@@ -1053,7 +1053,7 @@ fn sanitize_capabilities(capabilities: Vec<String>) -> Result<Vec<String>, ApiEr
         ));
     }
     for capability in &capabilities {
-        if !is_valid_identifier(capability) || matches!(capability.as_str(), "." | "..") {
+        if !is_valid_identifier(capability) {
             return Err(ApiError::new(
                 400,
                 "invalid_request",

@@ -200,19 +200,24 @@ impl WorkerState {
                 self.fault_streak = 0;
                 self.cooldown_until = 0;
             }
-            Outcome::InfraFault
-                if matches!(
-                    failure_class,
-                    Some(FailureClass::ResourceLimit | FailureClass::Timeout)
-                ) =>
-            {
-                // Job exceeded Lean memory/time/output limits rather than failing the worker
-                // environment; track the failed job without tripping ENV_FAULT cooldown.
-                self.jobs_failed = self.jobs_failed.saturating_add(1);
+            Outcome::NotRun => {
+                // Dry-run / skipped execution is not a worker environment fault.
             }
-            Outcome::InfraFault | Outcome::NotRun => {
-                self.record_fault(now);
-            }
+            Outcome::InfraFault => match failure_class {
+                Some(
+                    FailureClass::ResourceLimit
+                    | FailureClass::Timeout
+                    | FailureClass::InvalidInput,
+                ) => {
+                    // Job exceeded resource/time limits or carried invalid input rather
+                    // than failing the worker environment; track failure without tripping
+                    // ENV_FAULT cooldown.
+                    self.jobs_failed = self.jobs_failed.saturating_add(1);
+                }
+                Some(FailureClass::Environment | FailureClass::ProofRejected) | None => {
+                    self.record_fault(now);
+                }
+            },
         }
     }
 }

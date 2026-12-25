@@ -26,7 +26,7 @@ use crate::{
         build_internal_router, build_router, build_worker_router, prune_settled_queue_entries, App,
         Config, DEFAULT_MAX_RETAINED_JOBS, DEFAULT_RETENTION_SECS,
     },
-    payload::PayloadStore,
+    payload::{PayloadStore, RunnerPayloadStore},
     quarantine::QuarantineStore,
     registry::WorkerRegistry,
     signing::ReceiptSigner,
@@ -376,7 +376,8 @@ fn load_config() -> Result<LoadedServer, StartupError> {
         ));
     }
 
-    let is_l1_pool = LeanLane::from_scope(&cap, &environment) == Some(LeanLane::L1);
+    let is_l1_pool =
+        cap == "lean4:l1" && LeanLane::from_scope(&cap, &environment) == Some(LeanLane::L1);
 
     let pat_host = match host_url_raw {
         Some(raw) => {
@@ -482,6 +483,7 @@ fn load_config() -> Result<LoadedServer, StartupError> {
         .map_err(|_| StartupError::InvalidConfig("failed to load quarantined.json"))?;
     let queue = QueueStore::in_state_dir(&dir);
     let payloads = PayloadStore::new(&dir);
+    let runner_payloads = RunnerPayloadStore::new(&dir);
 
     // Recover submitter metadata and sweep any orphan sidecars under FileLockGuard.
     // Required modules are bound to the durable queue record and must agree with
@@ -498,10 +500,12 @@ fn load_config() -> Result<LoadedServer, StartupError> {
                     if let Some(sub) = payload.and_then(|p| p.submitter_member_id) {
                         out.push((job.request.request_id.clone(), sub));
                     }
+                    let _ = runner_payloads.load(&job.request)?;
                 }
             }
             let live_receipts: BTreeSet<String> = q.receipts.keys().cloned().collect();
             payloads.gc_orphans(&live_payloads);
+            runner_payloads.gc_orphans(&live_payloads);
             signer.gc_orphans(&live_receipts);
             Ok(out)
         })
@@ -514,6 +518,7 @@ fn load_config() -> Result<LoadedServer, StartupError> {
     let cfg = Arc::new(Config {
         queue,
         payloads,
+        runner_payloads,
         signer,
         auth,
         cap,

@@ -315,7 +315,7 @@ mod tests {
         let file_mode = fs::metadata(&path).unwrap().mode() & 0o777;
         assert_eq!(file_mode, 0o600);
         let loaded = signer.load(&req.request_id, &r).unwrap();
-        assert_eq!(loaded, Some(signed));
+        assert_eq!(loaded, Some(signed.clone()));
 
         let target = td.path().join("target.json");
         fs::write(&target, b"{}").unwrap();

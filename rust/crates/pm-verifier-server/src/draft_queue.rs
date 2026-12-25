@@ -402,7 +402,10 @@ impl DraftQueue {
             return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
         }
         let mut job = self.active.remove(&receipt.request_id).unwrap().job;
-        if receipt.outcome == Outcome::InfraFault && job.attempts < DRAFT_MAX_ATTEMPTS {
+        if receipt.outcome == Outcome::InfraFault
+            && receipt.failure_class != Some(FailureClass::InvalidInput)
+            && job.attempts < DRAFT_MAX_ATTEMPTS
+        {
             job.failed_workers.insert(worker_id.to_owned(), now);
             self.pending.push_back(job);
             return Ok(DraftCompleteOutcome::Requeued);

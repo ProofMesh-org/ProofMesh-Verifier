@@ -11,7 +11,10 @@ use crate::{
     auth::{Authenticator, WorkerIdentity},
     compat_draft,
     draft_queue::{DraftCompleteOutcome, DraftQueue},
-    payload::{LeanPayload, PayloadStore, MAX_LEAN_PAYLOAD_BYTES},
+    payload::{
+        LeanPayload, PayloadStore, RunnerPayload, RunnerPayloadStore, MAX_LEAN_PAYLOAD_BYTES,
+        MAX_RUNNER_PAYLOAD_BYTES,
+    },
     quarantine::{trigger_host_quarantine_notify, QuarantineRecord, QuarantineStore},
     registry::{CompatTarget, SyntheticKind, WorkerRegistry, WorkerState},
     signing::ReceiptSigner,
@@ -60,6 +63,7 @@ const FRESH_AUTH_BEFORE_DISPATCH_MAX_AGE: Duration = Duration::from_secs(2);
 pub struct Config {
     pub queue: QueueStore,
     pub payloads: PayloadStore,
+    pub runner_payloads: RunnerPayloadStore,
     pub signer: ReceiptSigner,
     pub auth: Authenticator,
     pub cap: String,
@@ -84,7 +88,8 @@ pub struct Config {
 
 impl Config {
     pub fn is_l1_pool(&self) -> bool {
-        LeanLane::from_scope(&self.cap, &self.environment) == Some(LeanLane::L1)
+        self.cap == "lean4:l1"
+            && LeanLane::from_scope(&self.cap, &self.environment) == Some(LeanLane::L1)
     }
 
     pub fn is_specialized_lane(&self) -> bool {
@@ -352,6 +357,7 @@ fn cleanup_pruned(cfg: &Config, pruned: &[String], new_payload: Option<&str>) {
         reg.remove_submitter(rid);
         if Some(rid.as_str()) != new_payload {
             cfg.payloads.remove(rid);
+            cfg.runner_payloads.remove(rid);
         }
     }
 }
@@ -374,6 +380,7 @@ pub async fn prune_settled_queue_entries(cfg: &App) {
                 if !changed {
                     // Safe to GC crash orphans immediately under FileLockGuard when queue.json is unchanged.
                     cfg.payloads.gc_orphans(&live_payloads);
+                    cfg.runner_payloads.gc_orphans(&live_payloads);
                     cfg.signer.gc_orphans(&live_receipts);
                 }
                 Ok(((removed, live_payloads, live_receipts), changed))
@@ -381,6 +388,7 @@ pub async fn prune_settled_queue_entries(cfg: &App) {
             |(removed, live_payloads, live_receipts)| {
                 cleanup_pruned(cfg, removed, None);
                 cfg.payloads.gc_orphans(live_payloads);
+                cfg.runner_payloads.gc_orphans(live_payloads);
                 cfg.signer.gc_orphans(live_receipts);
             },
         )?;
@@ -538,6 +546,85 @@ async fn enqueue_lean(
     } else {
         cfg.notify_trusted.notify_one();
     }
+    Ok(Json(out))
+}
+
+async fn enqueue_runner(
+    State(cfg): State<App>,
+    headers: HeaderMap,
+    Json(payload): Json<RunnerPayload>,
+) -> Result<Json<Value>, ApiError> {
+    verify_host(&cfg, &headers)?;
+    if payload.validate().is_err() {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
+    }
+    if cfg.cap.starts_with("lean4:")
+        || payload.request.capability != cfg.cap
+        || payload.request.environment_id != cfg.environment
+    {
+        return Err(ApiError::new(Code::UNPROCESSABLE_ENTITY, "scope_mismatch"));
+    }
+    let request_id_for_cleanup = payload.request.request_id.clone();
+    let request_id_for_rollback = request_id_for_cleanup.clone();
+    let out = run_blocking(cfg.clone(), move |c| {
+        let t = now();
+        let (val, _, _) = c.queue.transact_maybe_with_rollback(
+            |q| {
+                let pruned = if q.jobs.len() >= c.max_retained_jobs {
+                    q.prune_completed(t, c.retention_secs, c.max_retained_jobs)
+                } else {
+                    Vec::new()
+                };
+                let request_id = payload.request.request_id.clone();
+                let mut wrote_new_payload = false;
+                let val = match q.status(&request_id) {
+                    Ok(existing) => {
+                        if existing.request != payload.request
+                            || !existing.required_modules.is_empty()
+                        {
+                            return Err(QueueError::RequestConflict(request_id));
+                        }
+                        if let Some(stored) = c.runner_payloads.load(&existing.request)? {
+                            if stored != payload {
+                                return Err(QueueError::RequestConflict(request_id));
+                            }
+                        } else if matches!(existing.state, JobState::Queued | JobState::Leased) {
+                            c.runner_payloads.store(&payload)?;
+                            wrote_new_payload = true;
+                        }
+                        serde_json::to_value(q.enqueue(payload.request)?)
+                            .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))?
+                    }
+                    Err(QueueError::UnknownJob(_)) => {
+                        c.runner_payloads.store(&payload)?;
+                        wrote_new_payload = true;
+                        match q.enqueue(payload.request) {
+                            Ok(result) => serde_json::to_value(result).map_err(|e| {
+                                QueueError::Io(format!("serialize enqueue result: {e}"))
+                            })?,
+                            Err(err) => {
+                                c.runner_payloads.remove(&request_id);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
+                Ok(((val, pruned, wrote_new_payload), true))
+            },
+            |(_, pruned, _)| {
+                cleanup_pruned(c, pruned, Some(&request_id_for_cleanup));
+            },
+            |(_, _, wrote_new_payload)| {
+                if *wrote_new_payload {
+                    c.runner_payloads.remove(&request_id_for_rollback);
+                }
+            },
+        )?;
+        Ok(val)
+    })
+    .await?;
+    cfg.notify_trusted.notify_one();
     Ok(Json(out))
 }
 
@@ -1690,6 +1777,54 @@ async fn fetch_payload(
     Ok(Json(payload))
 }
 
+async fn fetch_runner_payload(
+    State(cfg): State<App>,
+    headers: HeaderMap,
+    Json(r): Json<Renew>,
+) -> Result<Json<RunnerPayload>, ApiError> {
+    let identity = cfg
+        .auth
+        .authenticate_worker(&headers, false)
+        .await
+        .map_err(|status| ApiError::new(status, "unauthorized"))?;
+    if cfg
+        .quarantine
+        .is_identity_quarantined(&identity.worker_id, identity.member_id.as_deref())
+    {
+        return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
+    }
+    if !is_valid_identifier(&r.request_id) || !is_valid_lease_id(&r.lease_id) {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
+    }
+    let t = now();
+    {
+        let mut reg = cfg.registry.lock().unwrap();
+        if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+            w.last_seen = t;
+        }
+    }
+    let wid = identity.worker_id.clone();
+    let payload = run_blocking(cfg, move |c| {
+        c.queue.read(|q| {
+            let view = q.status(&r.request_id)?;
+            let valid_lease = view.state == JobState::Leased
+                && view.active_lease.as_ref().is_some_and(|lease| {
+                    lease.lease_id == r.lease_id
+                        && lease.worker_id == wid
+                        && lease.expires_at > now()
+                });
+            if !valid_lease {
+                return Err(QueueError::StaleLease(r.request_id));
+            }
+            c.runner_payloads
+                .load(&view.request)?
+                .ok_or(QueueError::UnknownJob(r.request_id))
+        })
+    })
+    .await?;
+    Ok(Json(payload))
+}
+
 fn clear_compat_binding(cfg: &Config, worker_id: &str, request_id: &str) {
     let mut reg = cfg.registry.lock().unwrap();
     if let Some(w) = reg.workers.get_mut(worker_id) {
@@ -1958,7 +2093,11 @@ async fn complete(
                 }
                 let is_job_budget_fault = matches!(
                     r.failure_class,
-                    Some(FailureClass::ResourceLimit | FailureClass::Timeout)
+                    Some(
+                        FailureClass::ResourceLimit
+                            | FailureClass::Timeout
+                            | FailureClass::InvalidInput
+                    )
                 );
                 w.record_check_outcome(r.outcome, r.failure_class, t);
                 if matches!(outcome, DraftCompleteOutcome::Completed { .. }) {
@@ -2082,6 +2221,7 @@ async fn complete(
                 | CompleteResult::Replayed { receipt } = result
                 {
                     c.payloads.remove(&receipt.request_id);
+                    c.runner_payloads.remove(&receipt.request_id);
                     c.registry
                         .lock()
                         .unwrap()
@@ -2128,7 +2268,11 @@ async fn complete(
             }
             let is_job_budget_fault = matches!(
                 failure_class_for_stats,
-                Some(FailureClass::ResourceLimit | FailureClass::Timeout)
+                Some(
+                    FailureClass::ResourceLimit
+                        | FailureClass::Timeout
+                        | FailureClass::InvalidInput
+                )
             );
             w.record_check_outcome(outcome_for_stats, failure_class_for_stats, t);
             if outcome_for_stats == Outcome::InfraFault && !is_static && !is_job_budget_fault {
@@ -2417,7 +2561,7 @@ async fn stats(State(cfg): State<App>, headers: HeaderMap) -> Result<Json<Value>
             (0, 0, HashMap::new())
         };
 
-        let lane_name = LeanLane::from_scope(&c.cap, &c.environment).map(LeanLane::name);
+        let lane_name = LeanLane::from_scope(&c.cap, &c.environment).map(LeanLane::capacity_lane);
         let mut reg = c.registry.lock().unwrap();
         let payload = reg.build_stats_json(
             t,
@@ -2470,8 +2614,12 @@ pub fn build_internal_router(cfg: App) -> Router {
     let lean_v1 = Router::new()
         .route("/v1/enqueue-lean", post(enqueue_lean))
         .layer(DefaultBodyLimit::max(MAX_LEAN_PAYLOAD_BYTES));
+    let runner_v1 = Router::new()
+        .route("/v1/enqueue-runner", post(enqueue_runner))
+        .layer(DefaultBodyLimit::max(MAX_RUNNER_PAYLOAD_BYTES));
     let authed_v1 = small_v1
         .merge(lean_v1)
+        .merge(runner_v1)
         .route_layer(middleware::from_fn_with_state(
             cfg.clone(),
             require_host_auth,
@@ -2492,6 +2640,7 @@ pub fn build_worker_router(cfg: App) -> Router {
         .route("/v1/start", post(start_execution))
         .route("/v1/decline", post(decline_resources))
         .route("/v1/payload", post(fetch_payload))
+        .route("/v1/runner-payload", post(fetch_runner_payload))
         .route("/v1/renew", post(renew))
         .route("/v1/complete", post(complete))
         .route("/v1/enroll", post(worker_enroll));

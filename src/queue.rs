@@ -1004,8 +1004,9 @@ impl QueueState {
         if job.resource.as_ref().is_some_and(|r| !r.started) {
             return Err(QueueError::StaleLease(receipt.lease_id.clone()));
         }
-        let will_requeue =
-            receipt.outcome == Outcome::InfraFault && job.attempts < self.max_attempts;
+        let will_requeue = receipt.outcome == Outcome::InfraFault
+            && receipt.failure_class != Some(FailureClass::InvalidInput)
+            && job.attempts < self.max_attempts;
         if !will_requeue && self.receipts.len() >= MAX_QUEUE_RECEIPTS {
             return Err(QueueError::CapacityExceeded("receipts"));
         }
@@ -1718,5 +1719,42 @@ mod tests {
         assert!(lock_held_during_rollback);
         assert!(!committed_called);
         let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn invalid_input_infra_fault_is_non_retryable_terminal_completed() {
+        let mut q = QueueState::new(3).unwrap();
+        let req = Request {
+            schema_version: SCHEMA_VERSION,
+            request_id: "runner-invalid-input-1".into(),
+            project_id: "demo".into(),
+            bench_id: "parity-725".into(),
+            manifest_version: "0.1.0".into(),
+            work_id: "w-1".into(),
+            work_version: 1,
+            delivery_id: "d-1".into(),
+            capability: "lab725:holdout-check".into(),
+            environment_id: "runner-v1".into(),
+            content_sha256: "d".repeat(64),
+        };
+        q.enqueue(req.clone()).unwrap();
+        let lease = q.claim("runner-w1", &[], 100, 60).unwrap().unwrap();
+        let receipt = Receipt::from_request_and_lease(
+            &req,
+            &lease,
+            Outcome::InfraFault,
+            Some(FailureClass::InvalidInput),
+            false,
+            Some("bad params".into()),
+        );
+        let res = q
+            .complete(receipt.clone(), &TrustPolicy::offline_only(), 105)
+            .unwrap();
+        assert!(matches!(res, CompleteResult::Completed { .. }));
+        let view = q.status(&req.request_id).unwrap();
+        assert_eq!(view.state, JobState::Completed);
+        assert_eq!(view.attempts, 1);
+        assert_eq!(view.receipt, Some(receipt));
+        assert!(view.active_lease.is_none());
     }
 }

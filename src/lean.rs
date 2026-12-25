@@ -3,6 +3,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeanLane {
     L1,
+    L1Glue,
     L1Draft,
     Axioms,
     L2,
@@ -12,9 +13,21 @@ pub enum LeanLane {
 }
 
 impl LeanLane {
+    pub const ALL: [Self; 8] = [
+        Self::L1,
+        Self::L1Glue,
+        Self::L1Draft,
+        Self::Axioms,
+        Self::L2,
+        Self::BuildL1,
+        Self::BuildL2,
+        Self::Certificate,
+    ];
+
     pub fn from_scope(capability: &str, environment: &str) -> Option<Self> {
         match capability {
-            "lean4:l1" | "lean4:l1-glue" => Some(Self::L1),
+            "lean4:l1" => Some(Self::L1),
+            "lean4:l1-glue" => Some(Self::L1Glue),
             "lean4:l1-draft" => Some(Self::L1Draft),
             "lean4:axioms" => Some(Self::Axioms),
             "lean4:l2" => Some(Self::L2),
@@ -31,6 +44,7 @@ impl LeanLane {
     pub fn name(self) -> &'static str {
         match self {
             Self::L1 => "L1",
+            Self::L1Glue => "L1_GLUE",
             Self::L1Draft => "L1_MATHLIB",
             Self::Axioms => "AXIOMS",
             Self::L2 => "L2",
@@ -40,8 +54,32 @@ impl LeanLane {
         }
     }
 
+    pub fn capacity_lane(self) -> &'static str {
+        match self {
+            Self::L1 | Self::L1Glue => "L1",
+            Self::L1Draft => "L1_MATHLIB",
+            Self::Axioms => "AXIOMS",
+            Self::L2 => "L2",
+            Self::BuildL1 => "BUILD_L1",
+            Self::BuildL2 => "BUILD_L2",
+            Self::Certificate => "CERTIFICATE",
+        }
+    }
+
+    pub fn capabilities(self) -> &'static [&'static str] {
+        match self {
+            Self::L1 => &["lean4:l1"],
+            Self::L1Glue => &["lean4:l1-glue"],
+            Self::L1Draft => &["lean4:l1-draft"],
+            Self::Axioms => &["lean4:axioms"],
+            Self::L2 => &["lean4:l2"],
+            Self::BuildL1 | Self::BuildL2 => &["lean4:module-build"],
+            Self::Certificate => &["lean4:certificate"],
+        }
+    }
+
     pub fn is_l1_family(self) -> bool {
-        matches!(self, Self::L1 | Self::L1Draft)
+        matches!(self, Self::L1 | Self::L1Glue | Self::L1Draft)
     }
 
     pub fn is_draft(self) -> bool {
@@ -574,12 +612,62 @@ mod tests {
             &["theorem Conjectures.Demo.Test (h : True) : True".into()]
         ));
         assert!(L1Draft.is_l1_family() && L1Draft.is_draft());
+        assert!(L1Glue.is_l1_family() && !L1Glue.is_draft());
+        assert_eq!(
+            super::LeanLane::from_scope("lean4:l1-glue", "lean436"),
+            Some(L1Glue)
+        );
+        assert_eq!(L1Glue.name(), "L1_GLUE");
+        assert_eq!(L1Glue.capacity_lane(), "L1");
+        assert!(L1Glue.valid_target(None, &["theorem goal : True".into()]));
+        assert!(!L1Glue.valid_target(None, &[]));
         assert_eq!(
             super::LeanLane::from_scope("lean4:l1-draft", "lean436"),
             Some(L1Draft)
         );
         assert!(L1Draft.valid_target(None, &["theorem goal : True".into()]));
         assert!(!L1Draft.valid_target(None, &[]));
+    }
+
+    #[test]
+    fn verifier_lanes_contract_matches_lean_lanes_and_parity_capabilities() {
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../contracts/verifier-lanes-v1.json"))
+                .expect("valid verifier-lanes-v1.json");
+        assert_eq!(doc["schema_version"].as_u64(), Some(1));
+
+        let lanes = doc["lean_lanes"].as_array().expect("lean_lanes array");
+        assert_eq!(lanes.len(), super::LeanLane::ALL.len());
+        for (entry, &lane) in lanes.iter().zip(super::LeanLane::ALL.iter()) {
+            assert_eq!(entry["lane"].as_str(), Some(lane.name()));
+            let cap = entry["capability"].as_str().expect("capability");
+            assert_eq!(lane.capabilities(), &[cap]);
+            assert_eq!(entry["capacity_lane"].as_str(), Some(lane.capacity_lane()));
+            assert_eq!(entry["is_l1_family"].as_bool(), Some(lane.is_l1_family()));
+            assert_eq!(entry["is_draft"].as_bool(), Some(lane.is_draft()));
+            assert_eq!(
+                entry["deployable_specialized"].as_bool(),
+                Some(!lane.is_l1_family())
+            );
+            let env = match entry["build_tier"].as_str() {
+                Some(tier) => format!("lean436:{tier}"),
+                None => "lean436".to_owned(),
+            };
+            assert_eq!(super::LeanLane::from_scope(cap, &env), Some(lane));
+        }
+
+        let parity: Vec<&str> = doc["parity_capabilities"]
+            .as_array()
+            .expect("parity_capabilities array")
+            .iter()
+            .map(|v| v.as_str().expect("string capability"))
+            .collect();
+        assert_eq!(parity.as_slice(), crate::protocol::PARITY_CAPABILITIES);
+        for lane in super::LeanLane::ALL {
+            for cap in lane.capabilities() {
+                assert!(parity.contains(cap), "missing {cap} in parity_capabilities");
+            }
+        }
     }
 
     #[test]

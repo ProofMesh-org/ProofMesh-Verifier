@@ -7,7 +7,10 @@ use pm_executor::{
 };
 use pm_verifier_contract::lean::LeanLane;
 use pm_verifier_contract::protocol::{
-    is_valid_sha256_hex, FailureClass, Outcome, Request, MAX_DETAIL_LEN, SCHEMA_VERSION,
+    FailureClass, Outcome, Request, MAX_DETAIL_LEN,
+};
+use pm_verifier_contract::runner::{
+    validate_runner_job_json, validate_runner_result_json, ParsedRunnerJob, MAX_RUNNER_JOB_BYTES,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -42,14 +45,17 @@ pub(super) const MAX_LEAN_MEMORY_MB: u32 = 32_768;
 pub(super) const MIN_LEAN_THREADS: u16 = 1;
 pub(super) const MAX_LEAN_THREADS: u16 = 64;
 pub(super) const MAX_REMOTE_PAYLOAD_BYTES: u64 = 2_621_440;
-const DEFAULT_RUNNER_TIMEOUT_SECS: u64 = 60;
-const MAX_RUNNER_TIMEOUT_SECS: u64 = 120;
-const DEFAULT_RUNNER_OUTPUT_BYTES: usize = 65_536;
-const MAX_RUNNER_OUTPUT_BYTES: usize = 262_144;
-const MAX_RUNNER_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_REMOTE_RUNNER_PAYLOAD_BYTES: u64 = (MAX_RUNNER_JOB_BYTES + 65_536) as u64;
+pub(super) const DEFAULT_RUNNER_TIMEOUT_SECS: u64 = 60;
+pub(super) const MAX_RUNNER_TIMEOUT_SECS: u64 = 600;
+pub(super) const DEFAULT_RUNNER_OUTPUT_BYTES: usize = 65_536;
+pub(super) const MAX_RUNNER_OUTPUT_BYTES: usize = 262_144;
+pub(super) const RUNNER_VM_HEADROOM_BYTES: u64 = 256 << 20;
+pub(super) const RUNNER_MIN_RESERVATION_BYTES: u64 = 256 << 20;
 const MAX_PLAN_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_RUNNER_ARGS: usize = 64;
-const MAX_RUNNER_ARG_BYTES: usize = 4_096;
+pub(super) const MAX_RUNNER_ARGS: usize = 64;
+pub(super) const MAX_RUNNER_ARG_BYTES: usize = 4_096;
+const MAX_RUNNER_STDERR_BYTES: usize = 4_096;
 
 pub(super) fn is_safe_abs_path(path: &Path) -> bool {
     path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir))
@@ -227,6 +233,35 @@ impl LocalLeanConfig {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RemoteRunnerPayload {
+    pub(super) request: Request,
+    pub(super) job_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LocalRunnerConfig {
+    pub(super) program: PathBuf,
+    pub(super) args: Vec<String>,
+    pub(super) timeout_secs: u64,
+    pub(super) max_output_bytes: usize,
+}
+
+impl LocalRunnerConfig {
+    pub(super) fn build_plan(&self, payload: RemoteRunnerPayload) -> RunnerPlan {
+        RunnerPlan {
+            request: payload.request,
+            program: self.program.clone(),
+            args: self.args.clone(),
+            input_file: None,
+            job_json: Some(payload.job_json),
+            timeout_secs: self.timeout_secs,
+            max_output_bytes: self.max_output_bytes,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RunnerPlan {
@@ -234,7 +269,10 @@ pub(super) struct RunnerPlan {
     pub(super) program: PathBuf,
     #[serde(default)]
     pub(super) args: Vec<String>,
-    pub(super) input_file: PathBuf,
+    #[serde(default)]
+    pub(super) input_file: Option<PathBuf>,
+    #[serde(default)]
+    pub(super) job_json: Option<String>,
     #[serde(default = "default_runner_timeout")]
     pub(super) timeout_secs: u64,
     #[serde(default = "default_runner_output_bytes")]
@@ -249,14 +287,54 @@ fn default_runner_output_bytes() -> usize {
     DEFAULT_RUNNER_OUTPUT_BYTES
 }
 
+#[allow(dead_code)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RunnerResult {
+struct RunnerV1Artifact {
+    name: String,
+    sha256: String,
+    bytes: u64,
+    media_type: String,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunnerV1Result {
     schema_version: u8,
-    request_id: String,
+    job_id: String,
+    runner_kind: String,
+    ok: bool,
+    verdict: Outcome,
+    failure_class: Option<FailureClass>,
+    trusted_execution: bool,
     config_sha256: String,
     result_sha256: String,
-    outcome: Outcome,
+    metrics: serde_json::Map<String, serde_json::Value>,
+    artifacts: Vec<RunnerV1Artifact>,
+    diagnostics: String,
+    #[serde(default)]
+    summary: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    work_id: Option<String>,
+    #[serde(default)]
+    work_version: Option<u64>,
+    #[serde(default)]
+    bench_id: Option<String>,
+    #[serde(default)]
+    manifest_version: Option<String>,
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    capability: Option<String>,
+    #[serde(default)]
+    environment_id: Option<String>,
+    #[serde(default)]
+    source_delivery_id: Option<String>,
+    #[serde(default)]
+    source_version: Option<u64>,
 }
 
 pub(super) fn validate_lean_plan(plan: &LeanPlan, request: &Request, cfg: &ServiceConfig) -> bool {
@@ -513,45 +591,59 @@ fn execute_lean(plan: &LeanPlan, cfg: &ServiceConfig, cancel: &AtomicBool) -> Di
     }
 }
 
-fn verify_input_file_digest(path: &Path, expected_sha256: &str) -> bool {
-    let Ok(file) = OpenOptions::new()
+fn read_verified_input_file(path: &Path, expected_sha256: &str) -> Option<String> {
+    if !is_safe_abs_path(path) {
+        return None;
+    }
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-    else {
-        return false;
-    };
-    let Ok(meta) = file.metadata() else {
-        return false;
-    };
-    if !meta.is_file() || meta.len() > MAX_RUNNER_INPUT_BYTES {
-        return false;
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_RUNNER_JOB_BYTES as u64 {
+        return None;
     }
-    let mut hasher = Sha256::new();
-    let mut reader = file.take(MAX_RUNNER_INPUT_BYTES + 1);
-    let mut total = 0u64;
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                total += n as u64;
-                if total > MAX_RUNNER_INPUT_BYTES {
-                    return false;
-                }
-                hasher.update(&buf[..n]);
+    let mut bytes = Vec::new();
+    file.take(MAX_RUNNER_JOB_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_RUNNER_JOB_BYTES || bytes.contains(&0) {
+        return None;
+    }
+    if hex::encode(Sha256::digest(&bytes)) != expected_sha256 {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+pub(super) fn load_runner_job(
+    plan: &RunnerPlan,
+    request: &Request,
+) -> Option<(String, ParsedRunnerJob)> {
+    let job_json = match (&plan.job_json, &plan.input_file) {
+        (Some(raw), None) => {
+            if raw.is_empty()
+                || raw.len() > MAX_RUNNER_JOB_BYTES
+                || raw.as_bytes().contains(&0)
+                || hex::encode(Sha256::digest(raw.as_bytes())) != request.content_sha256
+            {
+                return None;
             }
-            Err(_) => return false,
+            raw.clone()
         }
-    }
-    hex::encode(hasher.finalize()) == expected_sha256
+        (None, Some(path)) => read_verified_input_file(path, &request.content_sha256)?,
+        _ => return None,
+    };
+    let parsed = validate_runner_job_json(&job_json, Some(request)).ok()?;
+    Some((job_json, parsed))
 }
 
 pub(super) fn validate_runner_plan(
     plan: &RunnerPlan,
     request: &Request,
     cfg: &ServiceConfig,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, String, ParsedRunnerJob)> {
     if request.capability.starts_with("lean4:")
         || !cfg
             .capability
@@ -562,7 +654,6 @@ pub(super) fn validate_runner_plan(
             .as_deref()
             .is_none_or(|e| e == request.environment_id)
         || !is_safe_abs_path(&plan.program)
-        || !is_safe_abs_path(&plan.input_file)
         || plan.args.len() > MAX_RUNNER_ARGS
         || !plan
             .args
@@ -587,32 +678,94 @@ pub(super) fn validate_runner_plan(
     {
         return None;
     }
-    if !verify_input_file_digest(&plan.input_file, &request.content_sha256) {
-        return None;
+    let (job_json, parsed_job) = load_runner_job(plan, request)?;
+    Some((canonical_program, job_json, parsed_job))
+}
+
+fn format_runner_detail(reason: &str, stderr_text: &str) -> Option<String> {
+    let stderr_trimmed = stderr_text.trim();
+    if stderr_trimmed.is_empty() {
+        detail_from_diagnostic(reason)
+    } else if reason.is_empty() {
+        detail_from_diagnostic(stderr_trimmed)
+    } else {
+        detail_from_diagnostic(&format!("{reason}; stderr: {stderr_trimmed}"))
     }
-    Some(canonical_program)
+}
+
+fn detail_or_stderr(diagnostics: &str, stderr_text: &str) -> Option<String> {
+    detail_from_diagnostic(diagnostics).or_else(|| detail_from_diagnostic(stderr_text))
 }
 
 pub(super) fn parse_runner_result(
     bytes: &[u8],
     request: &Request,
-) -> (Outcome, Option<FailureClass>) {
-    let Ok(parsed) = serde_json::from_slice::<RunnerResult>(bytes) else {
-        return (Outcome::InfraFault, Some(FailureClass::Environment));
-    };
-    if parsed.schema_version != SCHEMA_VERSION
-        || parsed.request_id != request.request_id
-        || !is_valid_sha256_hex(&parsed.config_sha256)
-        || !is_valid_sha256_hex(&parsed.result_sha256)
-    {
-        return (Outcome::InfraFault, Some(FailureClass::Environment));
+    job: &ParsedRunnerJob,
+    exit_code: Option<i32>,
+    stderr_text: &str,
+) -> (Outcome, Option<FailureClass>, Option<String>) {
+    if serde_json::from_slice::<RunnerV1Result>(bytes).is_err() {
+        return (
+            Outcome::InfraFault,
+            Some(FailureClass::Environment),
+            format_runner_detail("invalid runner-v1 result schema", stderr_text),
+        );
     }
-    match parsed.outcome {
-        Outcome::Passed => (Outcome::Passed, None),
-        Outcome::Failed => (Outcome::Failed, Some(FailureClass::ProofRejected)),
-        Outcome::InfraFault | Outcome::NotRun => {
-            (Outcome::InfraFault, Some(FailureClass::Environment))
+    let parsed = match validate_runner_result_json(bytes, request, job, |core, expected| {
+        hex::encode(Sha256::digest(core)) == expected
+    }) {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            return (
+                Outcome::InfraFault,
+                Some(FailureClass::Environment),
+                format_runner_detail(reason, stderr_text),
+            );
         }
+    };
+
+    match (exit_code, parsed.verdict, parsed.failure_class) {
+        (Some(0), Outcome::Passed, None) => (Outcome::Passed, None, None),
+        (Some(0), Outcome::NotRun, None) => (
+            Outcome::NotRun,
+            None,
+            detail_or_stderr(&parsed.diagnostics, stderr_text),
+        ),
+        (Some(1), Outcome::Failed, Some(FailureClass::ProofRejected)) => (
+            Outcome::Failed,
+            Some(FailureClass::ProofRejected),
+            detail_or_stderr(&parsed.diagnostics, stderr_text),
+        ),
+        (Some(2), Outcome::InfraFault, Some(FailureClass::InvalidInput)) => (
+            Outcome::InfraFault,
+            Some(FailureClass::InvalidInput),
+            detail_or_stderr(&parsed.diagnostics, stderr_text),
+        ),
+        (
+            Some(3),
+            Outcome::InfraFault,
+            Some(fc @ (FailureClass::ResourceLimit | FailureClass::Environment)),
+        ) => (
+            Outcome::InfraFault,
+            Some(fc),
+            detail_or_stderr(&parsed.diagnostics, stderr_text),
+        ),
+        (Some(124), Outcome::InfraFault, Some(FailureClass::Timeout)) => (
+            Outcome::InfraFault,
+            Some(FailureClass::Timeout),
+            detail_or_stderr(&parsed.diagnostics, stderr_text),
+        ),
+        _ => (
+            Outcome::InfraFault,
+            Some(FailureClass::Environment),
+            format_runner_detail(
+                &format!(
+                    "runner exit code {:?} inconsistent with verdict {:?}/{:?}",
+                    exit_code, parsed.verdict, parsed.failure_class
+                ),
+                stderr_text,
+            ),
+        ),
     }
 }
 
@@ -689,25 +842,95 @@ impl Drop for RunnerJob {
     }
 }
 
+fn read_bounded_result_file(path: &Path, limit: usize) -> Result<Vec<u8>, FailureClass> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| FailureClass::Environment)?;
+    let meta = file.metadata().map_err(|_| FailureClass::Environment)?;
+    if !meta.is_file() {
+        return Err(FailureClass::Environment);
+    }
+    if meta.len() > limit as u64 {
+        return Err(FailureClass::ResourceLimit);
+    }
+    let mut buf = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| FailureClass::Environment)?;
+    if buf.len() > limit {
+        return Err(FailureClass::ResourceLimit);
+    }
+    Ok(buf)
+}
+
 pub(super) fn execute_runner(
     plan: &RunnerPlan,
     program: &Path,
-    address_space_bytes: u64,
+    job_json: &str,
+    parsed_job: &ParsedRunnerJob,
+    max_mem_bytes: u64,
     cancel: &AtomicBool,
-) -> (Outcome, Option<FailureClass>) {
-    let Ok(job_bytes) = serde_json::to_vec(&plan.request) else {
-        return (Outcome::InfraFault, Some(FailureClass::Environment));
-    };
+) -> (Outcome, Option<FailureClass>, Option<String>) {
     let Ok(workdir) = TempWorkDir::create() else {
-        return (Outcome::InfraFault, Some(FailureClass::Environment));
+        return (
+            Outcome::InfraFault,
+            Some(FailureClass::Environment),
+            Some("failed to create runner workdir".into()),
+        );
     };
+    let job_path = workdir.0.join("job.json");
+    let out_path = workdir.0.join("result.json");
+    let artifacts_dir = workdir.0.join("artifacts");
+    if DirBuilder::new()
+        .mode(0o700)
+        .create(&artifacts_dir)
+        .is_err()
+    {
+        return (
+            Outcome::InfraFault,
+            Some(FailureClass::Environment),
+            Some("failed to create runner artifacts directory".into()),
+        );
+    }
+    let staged = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&job_path)
+        .and_then(|mut f| f.write_all(job_json.as_bytes()).and_then(|()| f.sync_all()));
+    if staged.is_err() {
+        return (
+            Outcome::InfraFault,
+            Some(FailureClass::Environment),
+            Some("failed to stage runner job.json".into()),
+        );
+    }
+
+    let effective_timeout = plan.timeout_secs.min(parsed_job.timeout_secs).max(1);
+    let effective_max_output = plan
+        .max_output_bytes
+        .min(parsed_job.max_output_bytes as usize)
+        .max(1024);
+    let job_mem_bytes = parsed_job.max_memory_mb.saturating_mul(1 << 20);
+    let address_space_bytes = job_mem_bytes
+        .saturating_add(RUNNER_VM_HEADROOM_BYTES)
+        .min(max_mem_bytes);
+
     let mut cmd = Command::new(program);
     cmd.args(&plan.args)
+        .arg("--job")
+        .arg(&job_path)
+        .arg("--out")
+        .arg(&out_path)
+        .arg("--artifacts-dir")
+        .arg(&artifacts_dir)
         .current_dir(&workdir.0)
         .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
         .process_group(0);
     // SAFETY: the post-fork closure only uses the async-signal-safe getrlimit/setrlimit
     // syscalls and records errno on failure, before any runner code is executed.
@@ -734,80 +957,114 @@ pub(super) fn execute_runner(
     }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(_) => return (Outcome::InfraFault, Some(FailureClass::Environment)),
+        Err(_) => {
+            return (
+                Outcome::InfraFault,
+                Some(FailureClass::Environment),
+                Some("failed to spawn runner executable".into()),
+            )
+        }
     };
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
     let mut job = RunnerJob(Some(child));
-    if stdin.is_some_and(|mut pipe| match pipe.write_all(&job_bytes) {
-        Ok(()) => false,
-        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => false,
-        Err(_) => true,
-    }) {
-        let _ = job.finish();
-        return (Outcome::InfraFault, Some(FailureClass::Environment));
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    if let Some(mut pipe) = stderr {
+        thread::spawn(move || {
+            let mut captured = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let rem = MAX_RUNNER_STDERR_BYTES.saturating_sub(captured.len());
+                        if rem > 0 {
+                            captured.extend_from_slice(&chunk[..n.min(rem)]);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = stderr_tx.send(String::from_utf8_lossy(&captured).into_owned());
+        });
+    } else {
+        let _ = stderr_tx.send(String::new());
     }
-    let Some(stdout) = stdout else {
-        let _ = job.finish();
-        return (Outcome::InfraFault, Some(FailureClass::Environment));
-    };
-    let limit = plan.max_output_bytes;
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let ok = stdout.take(limit as u64 + 1).read_to_end(&mut buf).is_ok();
-        let _ = tx.send((ok, buf));
-    });
-    let deadline = Instant::now() + Duration::from_secs(plan.timeout_secs);
+
+    let deadline = Instant::now() + Duration::from_secs(effective_timeout);
     let status = loop {
         if cancel.load(Ordering::Acquire) {
             let _ = job.finish();
-            return (Outcome::InfraFault, Some(FailureClass::Environment));
+            return (Outcome::InfraFault, Some(FailureClass::Environment), None);
         }
         if Instant::now() >= deadline {
             let _ = job.finish();
-            return (Outcome::InfraFault, Some(FailureClass::Timeout));
+            let stderr_text = stderr_rx
+                .recv_timeout(Duration::from_millis(200))
+                .unwrap_or_default();
+            return (
+                Outcome::InfraFault,
+                Some(FailureClass::Timeout),
+                format_runner_detail("runner exceeded wall-clock timeout", &stderr_text),
+            );
         }
         match job.exited() {
             Ok(true) => match job.finish() {
                 Ok(status) => break status,
-                Err(_) => return (Outcome::InfraFault, Some(FailureClass::Environment)),
+                Err(_) => {
+                    return (
+                        Outcome::InfraFault,
+                        Some(FailureClass::Environment),
+                        Some("failed to reap runner process group".into()),
+                    )
+                }
             },
             Ok(false) => thread::sleep(Duration::from_millis(20)),
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => {
                 let _ = job.finish();
-                return (Outcome::InfraFault, Some(FailureClass::Environment));
+                return (
+                    Outcome::InfraFault,
+                    Some(FailureClass::Environment),
+                    Some("failed while waiting for runner process".into()),
+                );
             }
         }
     };
-    let (read_ok, buf) = loop {
-        if cancel.load(Ordering::Acquire) {
-            return (Outcome::InfraFault, Some(FailureClass::Environment));
+
+    let stderr_text = stderr_rx
+        .recv_timeout(Duration::from_millis(250))
+        .unwrap_or_default();
+    let result_bytes = match read_bounded_result_file(&out_path, effective_max_output) {
+        Ok(bytes) => bytes,
+        Err(FailureClass::ResourceLimit) => {
+            return (
+                Outcome::InfraFault,
+                Some(FailureClass::ResourceLimit),
+                format_runner_detail("runner result.json exceeds max_output_bytes", &stderr_text),
+            );
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let step = remaining.min(Duration::from_millis(20));
-        match rx.recv_timeout(step) {
-            Ok(result) => break result,
-            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                return (Outcome::InfraFault, Some(FailureClass::Timeout));
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return (Outcome::InfraFault, Some(FailureClass::Environment));
-            }
+        Err(_) => {
+            return (
+                Outcome::InfraFault,
+                Some(FailureClass::Environment),
+                format_runner_detail(
+                    &format!(
+                        "runner exited {:?} without a valid readable result.json",
+                        status.code()
+                    ),
+                    &stderr_text,
+                ),
+            );
         }
     };
-    if !read_ok {
-        return (Outcome::InfraFault, Some(FailureClass::Environment));
-    }
-    if buf.len() > limit {
-        return (Outcome::InfraFault, Some(FailureClass::ResourceLimit));
-    }
-    if !status.success() {
-        return (Outcome::InfraFault, Some(FailureClass::Environment));
-    }
-    parse_runner_result(&buf, &plan.request)
+    parse_runner_result(
+        &result_bytes,
+        &plan.request,
+        parsed_job,
+        status.code(),
+        &stderr_text,
+    )
 }
 
 pub(super) fn load_plan(spool: &Path, request_id: &str) -> Option<Plan> {
@@ -844,11 +1101,18 @@ pub(super) fn dispatch_plan(
     match plan {
         Plan::Lean(p) if validate_lean_plan(&p, request, cfg) => execute_lean(&p, cfg, cancel),
         Plan::Runner(p) => match validate_runner_plan(&p, request, cfg) {
-            Some(program) => {
-                let (o, f) = execute_runner(&p, &program, cfg.runner_max_mem_bytes, cancel);
-                DispatchOutcome::new(o, f, None)
+            Some((program, job_json, parsed_job)) => {
+                let (o, f, detail) = execute_runner(
+                    &p,
+                    &program,
+                    &job_json,
+                    &parsed_job,
+                    cfg.runner_max_mem_bytes,
+                    cancel,
+                );
+                DispatchOutcome::new(o, f, detail)
             }
-            None => DispatchOutcome::env_fault(None),
+            None => DispatchOutcome::env_fault(Some("invalid runner plan or job_json".into())),
         },
         _ => DispatchOutcome::env_fault(None),
     }

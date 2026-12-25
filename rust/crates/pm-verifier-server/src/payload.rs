@@ -18,6 +18,8 @@ use std::{
 };
 
 pub const MAX_LEAN_PAYLOAD_BYTES: usize = 2_621_440;
+pub const MAX_RUNNER_PAYLOAD_BYTES: usize = 1_048_576;
+const MAX_RUNNER_PAYLOAD_STORAGE_BYTES: usize = MAX_RUNNER_PAYLOAD_BYTES + 65_536;
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SIGNATURES: usize = 128;
 const MAX_SIGNATURE_BYTES: usize = 16_384;
@@ -126,6 +128,151 @@ impl LeanPayload {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerPayload {
+    pub request: Request,
+    pub job_json: String,
+}
+
+impl RunnerPayload {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.request.validate().map_err(|_| "invalid request")?;
+        if self.request.capability.starts_with("lean4:") {
+            return Err("lean4 capability not allowed for runner payload");
+        }
+        if self.job_json.is_empty()
+            || self.job_json.len() > MAX_RUNNER_PAYLOAD_BYTES
+            || self.job_json.as_bytes().contains(&0)
+        {
+            return Err("invalid runner job_json");
+        }
+        let digest = hex::encode(Sha256::digest(self.job_json.as_bytes()));
+        if !is_valid_sha256_hex(&digest) || digest != self.request.content_sha256 {
+            return Err("job_json sha256 mismatch");
+        }
+        pm_verifier_contract::runner::validate_runner_job_json(&self.job_json, Some(&self.request))?;
+        Ok(())
+    }
+}
+
+pub struct RunnerPayloadStore {
+    dir: PathBuf,
+}
+
+impl RunnerPayloadStore {
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            dir: state_dir.join("runner_payloads"),
+        }
+    }
+
+    fn payload_path(&self, request_id: &str) -> PathBuf {
+        self.dir.join(format!(
+            "{}.json",
+            hex::encode(Sha256::digest(request_id.as_bytes()))
+        ))
+    }
+
+    pub fn store(&self, payload: &RunnerPayload) -> Result<(), QueueError> {
+        let mut bytes = serde_json::to_vec(payload)
+            .map_err(|e| QueueError::Io(format!("serialize runner payload: {e}")))?;
+        bytes.push(b'\n');
+        if bytes.len() > MAX_RUNNER_PAYLOAD_STORAGE_BYTES {
+            return Err(QueueError::Protocol(
+                "serialized runner payload exceeds limit".into(),
+            ));
+        }
+        atomic_write_bytes(&self.payload_path(&payload.request.request_id), &bytes)
+    }
+
+    pub fn load(&self, expected: &Request) -> Result<Option<RunnerPayload>, QueueError> {
+        let path = self.payload_path(&expected.request_id);
+        let Some(file) = open_sidecar_file(&path)? else {
+            return Ok(None);
+        };
+        let meta = file
+            .metadata()
+            .map_err(|e| QueueError::Io(format!("stat runner payload: {e}")))?;
+        if !meta.is_file() {
+            return Err(QueueError::CorruptState(
+                "runner payload entry is not a regular file".into(),
+            ));
+        }
+        if meta.len() > MAX_RUNNER_PAYLOAD_STORAGE_BYTES as u64 {
+            return Err(QueueError::CorruptState(
+                "runner payload exceeds size limit".into(),
+            ));
+        }
+        let mut raw = Vec::new();
+        file.take(MAX_RUNNER_PAYLOAD_STORAGE_BYTES as u64 + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| QueueError::Io(format!("read runner payload: {e}")))?;
+        if raw.len() > MAX_RUNNER_PAYLOAD_STORAGE_BYTES {
+            return Err(QueueError::CorruptState(
+                "runner payload exceeded size limit while reading".into(),
+            ));
+        }
+        let payload: RunnerPayload = serde_json::from_slice(&raw)
+            .map_err(|e| QueueError::CorruptState(format!("parse runner payload: {e}")))?;
+        if payload.request != *expected || payload.validate().is_err() {
+            return Err(QueueError::CorruptState(
+                "runner payload diverges from queue request".into(),
+            ));
+        }
+        Ok(Some(payload))
+    }
+
+    pub fn remove(&self, request_id: &str) {
+        let _ = fs::remove_file(self.payload_path(request_id));
+    }
+
+    /// Sweep orphan regular `*.json` runner payload sidecars not present in
+    /// `live_request_ids` and stale `.tmp-*` files older than 5 minutes.
+    /// Must be invoked while `queue.json.lock` is held.
+    pub fn gc_orphans(&self, live_request_ids: &BTreeSet<String>) -> usize {
+        gc_orphan_sidecars(&self.dir, live_request_ids)
+    }
+}
+
+fn gc_orphan_sidecars(dir: &Path, live_request_ids: &BTreeSet<String>) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let live_names: BTreeSet<String> = live_request_ids
+        .iter()
+        .map(|id| format!("{}.json", hex::encode(Sha256::digest(id.as_bytes()))))
+        .collect();
+    let now_sys = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let should_remove = if name.ends_with(".json") && !name.starts_with('.') {
+            !live_names.contains(&name)
+        } else if name.starts_with('.') && name.contains(".tmp-") {
+            meta.modified()
+                .ok()
+                .and_then(|m| now_sys.duration_since(m).ok())
+                .is_some_and(|age| age >= Duration::from_secs(300))
+        } else {
+            false
+        };
+        if should_remove && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub struct PayloadStore {
     dir: PathBuf,
 }
@@ -221,41 +368,7 @@ impl PayloadStore {
     /// `live_request_ids` and stale `.tmp-*` files older than 5 minutes.
     /// Must be invoked while `queue.json.lock` is held.
     pub fn gc_orphans(&self, live_request_ids: &BTreeSet<String>) -> usize {
-        let Ok(entries) = fs::read_dir(&self.dir) else {
-            return 0;
-        };
-        let live_names: BTreeSet<String> = live_request_ids
-            .iter()
-            .map(|id| format!("{}.json", hex::encode(Sha256::digest(id.as_bytes()))))
-            .collect();
-        let now_sys = SystemTime::now();
-        let mut removed = 0usize;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !meta.file_type().is_file() {
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let should_remove = if name.ends_with(".json") && !name.starts_with('.') {
-                !live_names.contains(&name)
-            } else if name.starts_with('.') && name.contains(".tmp-") {
-                meta.modified()
-                    .ok()
-                    .and_then(|m| now_sys.duration_since(m).ok())
-                    .is_some_and(|age| age >= Duration::from_secs(300))
-            } else {
-                false
-            };
-            if should_remove && fs::remove_file(&path).is_ok() {
-                removed += 1;
-            }
-        }
-        removed
+        gc_orphan_sidecars(&self.dir, live_request_ids)
     }
 }
 
@@ -464,6 +577,77 @@ mod tests {
         store.store(&orphan).unwrap();
         let live_ids = BTreeSet::from(["live-job".to_owned()]);
         assert_eq!(store.gc_orphans(&live_ids), 1);
+        assert!(store.load(&live.request).unwrap().is_some());
+        assert!(store.load(&orphan.request).unwrap().is_none());
+    }
+
+    fn sample_runner_payload(request_id: &str, job_json: &str) -> RunnerPayload {
+        RunnerPayload {
+            request: Request {
+                schema_version: 1,
+                request_id: request_id.into(),
+                project_id: "alpha".into(),
+                bench_id: "parity-725".into(),
+                manifest_version: "0.1.0".into(),
+                work_id: "w-1".into(),
+                work_version: 1,
+                delivery_id: "d-1".into(),
+                capability: "lab725:holdout-check".into(),
+                environment_id: "runner-v1".into(),
+                content_sha256: hex::encode(Sha256::digest(job_json.as_bytes())),
+            },
+            job_json: job_json.into(),
+        }
+    }
+
+    #[test]
+    fn runner_payload_store_validates_schema_enforces_0600_and_gc_orphans() {
+        let td = tempfile::tempdir().unwrap();
+        let store = RunnerPayloadStore::new(td.path());
+        let job_json = r#"{"schema_version":1,"job_id":"run-1","runner_kind":"lab_probe","params":{"n":10},"timeout_secs":30,"resource_limits":{"max_memory_mb":256,"max_cpus":1,"max_output_bytes":65536,"network":"none"},"request_id":"run-1"}"#;
+        let payload = sample_runner_payload("run-1", job_json);
+        payload.validate().unwrap();
+        store.store(&payload).unwrap();
+
+        assert_eq!(fs::metadata(&store.dir).unwrap().mode() & 0o777, 0o700);
+        let path = store.payload_path("run-1");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(store.load(&payload.request).unwrap(), Some(payload.clone()));
+
+        // Symlink rejected via O_NOFOLLOW.
+        let target = td.path().join("target.json");
+        fs::write(&target, b"{}").unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(matches!(
+            store.load(&payload.request),
+            Err(QueueError::CorruptState(_))
+        ));
+
+        // Validation rejects lean4:* capability, digest mismatch, network:false, dup keys, request_id mismatch.
+        let mut lean_cap = payload.clone();
+        lean_cap.request.capability = "lean4:l1".into();
+        assert!(lean_cap.validate().is_err());
+
+        let mut bad_hash = payload.clone();
+        bad_hash.job_json = format!("{job_json} ");
+        assert!(bad_hash.validate().is_err());
+
+        let bad_net = sample_runner_payload("run-1", &job_json.replace("\"none\"", "false"));
+        assert!(bad_net.validate().is_err());
+
+        let wrong_rid = sample_runner_payload("run-2", job_json);
+        assert!(wrong_rid.validate().is_err());
+
+        // gc_orphans sweeps unreferenced runner payloads.
+        store.remove("run-1");
+        let live_json = job_json.replace("run-1", "run-live");
+        let orphan_json = job_json.replace("run-1", "run-orphan");
+        let live = sample_runner_payload("run-live", &live_json);
+        let orphan = sample_runner_payload("run-orphan", &orphan_json);
+        store.store(&live).unwrap();
+        store.store(&orphan).unwrap();
+        assert_eq!(store.gc_orphans(&BTreeSet::from(["run-live".into()])), 1);
         assert!(store.load(&live.request).unwrap().is_some());
         assert!(store.load(&orphan.request).unwrap().is_none());
     }
