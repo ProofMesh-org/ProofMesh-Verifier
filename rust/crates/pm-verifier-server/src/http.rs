@@ -605,6 +605,33 @@ pub struct ClaimedDispatch {
     pub payload: LeanPayload,
 }
 
+async fn active_jobs_for_worker(cfg: &App, worker_id: &str) -> Result<u64, ApiError> {
+    let worker = worker_id.to_owned();
+    let trusted = run_blocking(cfg.clone(), move |c| {
+        c.queue.read(|q| {
+            let now = now();
+            Ok(q.jobs
+                .values()
+                .filter(|job| {
+                    job.active_lease
+                        .as_ref()
+                        .is_some_and(|lease| lease.worker_id == worker && lease.expires_at > now)
+                })
+                .count() as u64)
+        })
+    })
+    .await?;
+    let draft = if cfg.supports_draft_queue() {
+        cfg.draft_queue
+            .lock()
+            .unwrap()
+            .active_count_for_worker(worker_id, now())
+    } else {
+        0
+    };
+    Ok(trusted.saturating_add(draft))
+}
+
 /// Core single-shot scheduler shared between native `POST /v1/claim` and
 /// transitional `POST /v1/draft/plan`.
 pub async fn claim_once_for_worker(
@@ -619,52 +646,7 @@ pub async fn claim_once_for_worker(
         return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
     }
     let modules = worker_lean_modules(headers)?;
-    // Serialize only a single dispatch attempt for this identity. No lock is
-    // held while the long poll sleeps. A fresh report cannot erase a live lease.
     let generation = resource_config.as_ref().map(|(_, _, g)| *g);
-    let _dispatch = if let Some(generation) = generation {
-        let gate = {
-            let reg = cfg.registry.lock().unwrap();
-            let Some(w) = reg
-                .workers
-                .get(&identity.worker_id)
-                .filter(|w| w.accepts_generation(generation, now()))
-            else {
-                return Ok(None);
-            };
-            w.dispatch.clone()
-        };
-        let Ok(guard) = gate.try_lock_owned() else {
-            return Ok(None);
-        };
-        let worker = identity.worker_id.clone();
-        if cfg
-            .draft_queue
-            .lock()
-            .unwrap()
-            .active_count_for_worker(&worker, now())
-            > 0
-        {
-            return Ok(None);
-        }
-        if run_blocking(cfg.clone(), move |c| {
-            c.queue.read(|q| {
-                let t = now();
-                Ok(q.jobs.values().any(|job| {
-                    job.active_lease
-                        .as_ref()
-                        .is_some_and(|l| l.worker_id == worker && l.expires_at > t)
-                }))
-            })
-        })
-        .await?
-        {
-            return Ok(None);
-        }
-        Some(guard)
-    } else {
-        None
-    };
     let t = now();
     // Only /v1/resource-claim can bind a lease to capacity. Legacy /claim
     // remains completable without /v1/start, while queue eligibility still
@@ -696,14 +678,16 @@ pub async fn claim_once_for_worker(
         }
         if w.is_cooling(t) || w.synthetic_retry_until > t || excluded {
             (true, None, false)
-        } else if let Some(existing) = w.synthetic.clone() {
+        } else if let Some(existing) = w.synthetic.as_mut() {
             // A retry may only recover its own protocol and configuration.
             if existing.resource_config_id.as_ref() != resource_config.as_ref().map(|(id, _, _)| id)
                 || existing.started
+                || existing.claimed
             {
                 return Ok(None);
             }
-            (false, Some(existing), false)
+            existing.claimed = true;
+            (false, Some(existing.clone()), false)
         } else if resource_config
             .as_ref()
             .is_some_and(|(_, mathlib, _)| !mathlib)
@@ -726,7 +710,10 @@ pub async fn claim_once_for_worker(
                 .and_then(|w| w.synthetic.as_mut())
             {
                 active.resource_config_id = resource_config.as_ref().map(|(id, _, _)| id.clone());
+                active.claimed = true;
             }
+            let mut job = job;
+            job.claimed = true;
             (false, Some(job), false)
         } else {
             let w = reg.workers.get(&identity.worker_id).unwrap();
@@ -749,6 +736,40 @@ pub async fn claim_once_for_worker(
             payload: synth.payload,
         }));
     }
+
+    // Serialize only the short queue transaction. The lock is deliberately
+    // released before execution, sharing the reported limit across both queues.
+    let _dispatch = if let Some(generation) = generation {
+        let gate = {
+            let reg = cfg.registry.lock().unwrap();
+            let Some(w) = reg
+                .workers
+                .get(&identity.worker_id)
+                .filter(|w| w.accepts_generation(generation, now()))
+            else {
+                return Ok(None);
+            };
+            w.dispatch.clone()
+        };
+        let Ok(guard) = gate.try_lock_owned() else {
+            return Ok(None);
+        };
+        let worker = identity.worker_id.clone();
+        let active = active_jobs_for_worker(cfg, &worker).await?;
+        let admission_slots = cfg
+            .registry
+            .lock()
+            .unwrap()
+            .workers
+            .get(&worker)
+            .map_or(0, |w| u64::from(w.admission_slots(now())));
+        if active >= admission_slots {
+            return Ok(None);
+        }
+        Some(guard)
+    } else {
+        None
+    };
 
     // 2. Trusted L1 queue (with fresh PAT verification + anti-self-verification).
     if trusted_eligible {
@@ -913,14 +934,28 @@ pub async fn claim_once_for_worker(
 struct CapacityReport {
     protocol: u8,
     available_slots: u8,
+    #[serde(default)]
+    max_slots: Option<u8>,
+    #[serde(default)]
+    max_concurrency: Option<u8>,
     reason: String,
     config_id: String,
     mathlib: bool,
 }
 
-fn check_capacity_shape(report: &CapacityReport) -> Result<(), ApiError> {
+fn check_capacity_shape(report: &CapacityReport) -> Result<u8, ApiError> {
+    let max_slots = match (report.max_slots, report.max_concurrency) {
+        (Some(max), Some(concurrency)) if max != concurrency => {
+            return Err(ApiError::new(Code::BAD_REQUEST, "invalid_capacity"));
+        }
+        (Some(max), _) | (_, Some(max)) => max,
+        // Old Workers only report 0/1. Their implicit capacity remains one.
+        (None, None) => 1,
+    };
     if report.protocol != 1
-        || report.available_slots > 1
+        || report.available_slots > 64
+        || !(1..=64).contains(&max_slots)
+        || report.available_slots > max_slots
         || report.reason.len() > 256
         || report.config_id.len() < 8
         || report.config_id.len() > 128
@@ -931,7 +966,7 @@ fn check_capacity_shape(report: &CapacityReport) -> Result<(), ApiError> {
     {
         return Err(ApiError::new(Code::BAD_REQUEST, "invalid_capacity"));
     }
-    Ok(())
+    Ok(max_slots)
 }
 
 async fn capacity(
@@ -944,7 +979,7 @@ async fn capacity(
         .authenticate_worker(&headers, false)
         .await
         .map_err(|status| ApiError::new(status, "unauthorized"))?;
-    check_capacity_shape(&report)?;
+    let max_slots = check_capacity_shape(&report)?;
     check_specialized_scope_headers(&cfg, &headers, &identity)?;
     if cfg.quarantine.is_quarantined(&identity.worker_id) {
         return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
@@ -959,11 +994,17 @@ async fn capacity(
     if let Some(version) = worker_version {
         w.worker_version = Some(version);
     }
-    w.capacity_generation = w.capacity_generation.wrapping_add(1);
-    w.capacity_claimed = false;
+    let changed = w.capacity_config_id.as_deref() != Some(report.config_id.as_str())
+        || w.capacity_mathlib != report.mathlib
+        || w.capacity_max_slots != max_slots
+        || w.capacity_available_slots != report.available_slots;
+    if changed {
+        w.capacity_generation = w.capacity_generation.wrapping_add(1);
+    }
     w.capacity_config_id = Some(report.config_id);
     w.capacity_mathlib = report.mathlib;
     w.capacity_available_slots = report.available_slots;
+    w.capacity_max_slots = max_slots;
     w.capacity_reason = Some(report.reason);
     w.capacity_expires_at = t.saturating_add(RESOURCE_CAPACITY_TTL_SECS);
     let notify = Arc::clone(&w.capacity_notify);
@@ -1046,15 +1087,13 @@ async fn claim_inner(
             .get_mut(&identity.worker_id)
             .filter(|w| w.capacity_expires_at > now() && w.capacity_available_slots > 0)
             .ok_or_else(|| ApiError::new(Code::CONFLICT, "capacity_required"))?;
-        // Even a busy dispatch returns a successful idle poll. Apply metadata first.
+        // Multiple polls are allowed. The short claim gate and active lease
+        // count enforce the reported admission limit when a queue transaction is attempted.
         if let Some(name) = display_name.take() {
             w.display_name = name;
         }
         if let Some(version) = worker_version.take() {
             w.worker_version = Some(version);
-        }
-        if w.capacity_claimed {
-            return Ok(Json(Value::Null));
         }
         w.capacity_claimed = true;
         Some((w.capacity_generation, Arc::clone(&w.capacity_notify)))
@@ -2147,4 +2186,29 @@ pub fn build_worker_router(cfg: App) -> Router {
 /// (`AXIOMS`/`L2`/`BUILD_*`/`CERTIFICATE`/Runner and simple single-host L1).
 pub fn build_router(cfg: App) -> Router {
     build_internal_router(cfg.clone()).merge(build_worker_router(cfg))
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    fn report(available_slots: u8, max_slots: Option<u8>) -> CapacityReport {
+        CapacityReport {
+            protocol: 1,
+            available_slots,
+            max_slots,
+            max_concurrency: None,
+            reason: "ready".into(),
+            config_id: "config-123".into(),
+            mathlib: true,
+        }
+    }
+
+    #[test]
+    fn capacity_shape_accepts_multi_slot_and_legacy_reports() {
+        assert_eq!(check_capacity_shape(&report(4, Some(4))).unwrap(), 4);
+        assert_eq!(check_capacity_shape(&report(1, None)).unwrap(), 1);
+        assert!(check_capacity_shape(&report(5, Some(4))).is_err());
+        assert!(check_capacity_shape(&report(65, Some(65))).is_err());
+    }
 }

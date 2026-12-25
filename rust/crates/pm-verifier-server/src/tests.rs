@@ -2030,6 +2030,63 @@ async fn http_resource_limit_preserves_pat_worker_readiness_while_env_fault_cool
 }
 
 #[tokio::test]
+async fn partial_capacity_limits_concurrent_trusted_and_draft_claims_and_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(dir.path(), KEY_V1, Some("k1")));
+    let draft = sample_lean_payload(
+        "draft1",
+        "lean4:l1-draft",
+        "theorem goal : True := by sorry\n",
+        true,
+        Some("alice"),
+    );
+    for (path, job) in [
+        ("/v1/enqueue", sample_job("trusted1", 'a')),
+        ("/v1/enqueue-lean", draft),
+    ] {
+        assert_eq!(
+            send_json(&router, Method::POST, path, Some(HOST_TOKEN), Some(job))
+                .await
+                .0,
+            Code::OK
+        );
+    }
+    let post = |op, body| send_json(&router, Method::POST, op, Some(WORKER_TOKEN), body);
+    let report = |slots: u8| {
+        json!({"protocol":1,"available_slots":slots,"max_slots":2,
+        "max_concurrency":2,"reason":"ready","config_id":"config-1","mathlib":true})
+    };
+    let stats = || send_json(&router, Method::GET, "/v1/stats", Some(HOST_TOKEN), None);
+    assert_eq!(post("/v1/capacity", Some(report(1))).await.0, Code::OK);
+    let before = stats().await.2;
+    assert_eq!(before["total_slots"], 2);
+    assert_eq!(before["workers"][0]["available_slots"], 1);
+    assert_eq!(before["available_slots"], 1);
+
+    let claim = || post("/v1/resource-claim", None);
+    let (first, second) = tokio::join!(claim(), claim());
+    let mut assigned = Vec::new();
+    for (code, _, job) in [first, second] {
+        assert_eq!(code, Code::OK);
+        if !job.is_null() {
+            assigned.push(job["request"]["request_id"].clone());
+        }
+    }
+    assert_eq!(assigned, [json!("trusted1")]);
+    // Retry after the short gate is released, with the trusted lease still live.
+    assert!(claim().await.2.is_null());
+    let busy = stats().await.2;
+    assert_eq!(busy["leased_jobs"], 1);
+    assert_eq!(busy["workers"][0]["active_jobs"], 1);
+    assert_eq!(busy["workers"][0]["available_slots"], 0);
+    assert_eq!(busy["available_slots"], 0);
+
+    assert_eq!(post("/v1/capacity", Some(report(2))).await.0, Code::OK);
+    assert_eq!(claim().await.2["request"]["request_id"], "draft1");
+    assert_eq!(stats().await.2["leased_jobs"], 2);
+}
+
+#[tokio::test]
 async fn another_capacity_report_cannot_double_dispatch_or_restart_a_lease() {
     let dir = tempfile::tempdir().unwrap();
     let router = build_router(static_test_app(dir.path(), KEY_V1, Some("k1")));
