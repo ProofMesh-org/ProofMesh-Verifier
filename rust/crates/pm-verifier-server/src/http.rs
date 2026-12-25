@@ -11,9 +11,12 @@ use crate::{
     auth::{Authenticator, WorkerIdentity},
     compat_draft,
     draft_queue::{DraftCompleteOutcome, DraftQueue},
-    payload::{LeanPayload, PayloadStore, MAX_LEAN_PAYLOAD_BYTES},
-    quarantine::{spawn_host_quarantine_notify, QuarantineRecord, QuarantineStore},
-    registry::{CompatTarget, SyntheticKind, WorkerRegistry},
+    payload::{
+        LeanPayload, PayloadStore, RunnerPayload, RunnerPayloadStore, MAX_LEAN_PAYLOAD_BYTES,
+        MAX_RUNNER_PAYLOAD_BYTES,
+    },
+    quarantine::{trigger_host_quarantine_notify, QuarantineRecord, QuarantineStore},
+    registry::{CompatTarget, SyntheticKind, WorkerRegistry, WorkerState},
     signing::ReceiptSigner,
 };
 use axum::{
@@ -44,7 +47,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedMutexGuard, Semaphore};
 
 pub const MAX_BODY_BYTES: usize = 65_536;
 pub const SIGNATURE_KID_HEADER: &str = "x-pm-signature-kid";
@@ -53,11 +56,14 @@ pub const MAX_LONG_POLL_SECS: u64 = 25;
 pub const DEFAULT_MAX_RETAINED_JOBS: usize = 3_072;
 pub const DEFAULT_RETENTION_SECS: u64 = 86_400;
 const RESOURCE_CAPACITY_TTL_SECS: u64 = 90;
+const CAPACITY_CONFIG_CHURN_WINDOW_SECS: u64 = 300;
+const MAX_CAPACITY_CONFIG_CHANGES_PER_WINDOW: u32 = 6;
 const FRESH_AUTH_BEFORE_DISPATCH_MAX_AGE: Duration = Duration::from_secs(2);
 
 pub struct Config {
     pub queue: QueueStore,
     pub payloads: PayloadStore,
+    pub runner_payloads: RunnerPayloadStore,
     pub signer: ReceiptSigner,
     pub auth: Authenticator,
     pub cap: String,
@@ -70,6 +76,7 @@ pub struct Config {
     pub enable_draft_compat: bool,
     pub host_callback_token: Option<String>,
     pub slots: Arc<Semaphore>,
+    pub long_poll_slots: Arc<Semaphore>,
     pub draft_queue: Mutex<DraftQueue>,
     pub registry: Mutex<WorkerRegistry>,
     pub quarantine: QuarantineStore,
@@ -81,7 +88,8 @@ pub struct Config {
 
 impl Config {
     pub fn is_l1_pool(&self) -> bool {
-        LeanLane::from_scope(&self.cap, &self.environment) == Some(LeanLane::L1)
+        self.cap == "lean4:l1"
+            && LeanLane::from_scope(&self.cap, &self.environment) == Some(LeanLane::L1)
     }
 
     pub fn is_specialized_lane(&self) -> bool {
@@ -317,11 +325,10 @@ where
     T: Send + 'static,
     F: FnOnce(&Config) -> Result<T, QueueError> + Send + 'static,
 {
-    let permit = cfg
-        .slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_requests"))?;
+    let permit = tokio::time::timeout(Duration::from_secs(2), cfg.slots.clone().acquire_owned())
+        .await
+        .map_err(|_| ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_requests"))?
+        .map_err(|_| ApiError::new(Code::INTERNAL_SERVER_ERROR, "internal_error"))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         f(&cfg)
@@ -350,6 +357,7 @@ fn cleanup_pruned(cfg: &Config, pruned: &[String], new_payload: Option<&str>) {
         reg.remove_submitter(rid);
         if Some(rid.as_str()) != new_payload {
             cfg.payloads.remove(rid);
+            cfg.runner_payloads.remove(rid);
         }
     }
 }
@@ -361,10 +369,28 @@ pub async fn prune_settled_queue_entries(cfg: &App) {
         cfg.queue.transact_maybe_then(
             |q| {
                 let removed = q.prune_completed(t, cfg.retention_secs, cfg.max_retained_jobs);
+                let live_payloads: BTreeSet<String> = q
+                    .jobs
+                    .values()
+                    .filter(|j| matches!(j.state, JobState::Queued | JobState::Leased))
+                    .map(|j| j.request.request_id.clone())
+                    .collect();
+                let live_receipts: BTreeSet<String> = q.receipts.keys().cloned().collect();
                 let changed = !removed.is_empty();
-                Ok((removed, changed))
+                if !changed {
+                    // Safe to GC crash orphans immediately under FileLockGuard when queue.json is unchanged.
+                    cfg.payloads.gc_orphans(&live_payloads);
+                    cfg.runner_payloads.gc_orphans(&live_payloads);
+                    cfg.signer.gc_orphans(&live_receipts);
+                }
+                Ok(((removed, live_payloads, live_receipts), changed))
             },
-            |removed| cleanup_pruned(cfg, removed, None),
+            |(removed, live_payloads, live_receipts)| {
+                cleanup_pruned(cfg, removed, None);
+                cfg.payloads.gc_orphans(live_payloads);
+                cfg.runner_payloads.gc_orphans(live_payloads);
+                cfg.signer.gc_orphans(live_receipts);
+            },
         )?;
         Ok(())
     })
@@ -446,9 +472,10 @@ async fn enqueue_lean(
     let declared_modules = !payload.required_modules.is_empty();
     let submitter = payload.submitter_member_id.clone();
     let request_id_for_map = payload.request.request_id.clone();
+    let request_id_for_rollback = request_id_for_map.clone();
     let out = run_blocking(cfg.clone(), move |c| {
         let t = now();
-        let (val, _) = c.queue.transact_maybe_then(
+        let (val, _, _) = c.queue.transact_maybe_with_rollback(
             |q| {
                 let pruned = if q.jobs.len() >= c.max_retained_jobs {
                     q.prune_completed(t, c.retention_secs, c.max_retained_jobs)
@@ -456,6 +483,7 @@ async fn enqueue_lean(
                     Vec::new()
                 };
                 let request_id = payload.request.request_id.clone();
+                let mut wrote_new_payload = false;
                 let val = match q.status(&request_id) {
                     Ok(existing) => {
                         if existing.request != payload.request
@@ -469,6 +497,7 @@ async fn enqueue_lean(
                             }
                         } else if matches!(existing.state, JobState::Queued | JobState::Leased) {
                             c.payloads.store(&payload)?;
+                            wrote_new_payload = true;
                         }
                         serde_json::to_value(q.enqueue_with_required_modules(
                             payload.request,
@@ -478,6 +507,7 @@ async fn enqueue_lean(
                     }
                     Err(QueueError::UnknownJob(_)) => {
                         c.payloads.store(&payload)?;
+                        wrote_new_payload = true;
                         match q.enqueue_with_required_modules(
                             payload.request,
                             payload.required_modules,
@@ -493,14 +523,19 @@ async fn enqueue_lean(
                     }
                     Err(err) => return Err(err),
                 };
-                Ok(((val, pruned), true))
+                Ok(((val, pruned, wrote_new_payload), true))
             },
-            |(_, pruned)| {
+            |(_, pruned, _)| {
                 cleanup_pruned(c, pruned, Some(&request_id_for_map));
                 c.registry
                     .lock()
                     .unwrap()
                     .record_submitter(&request_id_for_map, submitter.as_deref());
+            },
+            |(_, _, wrote_new_payload)| {
+                if *wrote_new_payload {
+                    c.payloads.remove(&request_id_for_rollback);
+                }
             },
         )?;
         Ok(val)
@@ -511,6 +546,85 @@ async fn enqueue_lean(
     } else {
         cfg.notify_trusted.notify_one();
     }
+    Ok(Json(out))
+}
+
+async fn enqueue_runner(
+    State(cfg): State<App>,
+    headers: HeaderMap,
+    Json(payload): Json<RunnerPayload>,
+) -> Result<Json<Value>, ApiError> {
+    verify_host(&cfg, &headers)?;
+    if payload.validate().is_err() {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
+    }
+    if cfg.cap.starts_with("lean4:")
+        || payload.request.capability != cfg.cap
+        || payload.request.environment_id != cfg.environment
+    {
+        return Err(ApiError::new(Code::UNPROCESSABLE_ENTITY, "scope_mismatch"));
+    }
+    let request_id_for_cleanup = payload.request.request_id.clone();
+    let request_id_for_rollback = request_id_for_cleanup.clone();
+    let out = run_blocking(cfg.clone(), move |c| {
+        let t = now();
+        let (val, _, _) = c.queue.transact_maybe_with_rollback(
+            |q| {
+                let pruned = if q.jobs.len() >= c.max_retained_jobs {
+                    q.prune_completed(t, c.retention_secs, c.max_retained_jobs)
+                } else {
+                    Vec::new()
+                };
+                let request_id = payload.request.request_id.clone();
+                let mut wrote_new_payload = false;
+                let val = match q.status(&request_id) {
+                    Ok(existing) => {
+                        if existing.request != payload.request
+                            || !existing.required_modules.is_empty()
+                        {
+                            return Err(QueueError::RequestConflict(request_id));
+                        }
+                        if let Some(stored) = c.runner_payloads.load(&existing.request)? {
+                            if stored != payload {
+                                return Err(QueueError::RequestConflict(request_id));
+                            }
+                        } else if matches!(existing.state, JobState::Queued | JobState::Leased) {
+                            c.runner_payloads.store(&payload)?;
+                            wrote_new_payload = true;
+                        }
+                        serde_json::to_value(q.enqueue(payload.request)?)
+                            .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))?
+                    }
+                    Err(QueueError::UnknownJob(_)) => {
+                        c.runner_payloads.store(&payload)?;
+                        wrote_new_payload = true;
+                        match q.enqueue(payload.request) {
+                            Ok(result) => serde_json::to_value(result).map_err(|e| {
+                                QueueError::Io(format!("serialize enqueue result: {e}"))
+                            })?,
+                            Err(err) => {
+                                c.runner_payloads.remove(&request_id);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
+                Ok(((val, pruned, wrote_new_payload), true))
+            },
+            |(_, pruned, _)| {
+                cleanup_pruned(c, pruned, Some(&request_id_for_cleanup));
+            },
+            |(_, _, wrote_new_payload)| {
+                if *wrote_new_payload {
+                    c.runner_payloads.remove(&request_id_for_rollback);
+                }
+            },
+        )?;
+        Ok(val)
+    })
+    .await?;
+    cfg.notify_trusted.notify_one();
     Ok(Json(out))
 }
 
@@ -632,9 +746,95 @@ async fn active_jobs_for_worker(cfg: &App, worker_id: &str) -> Result<u64, ApiEr
     Ok(trusted.saturating_add(draft))
 }
 
-/// Core single-shot scheduler shared between native `POST /v1/claim` and
-/// transitional `POST /v1/draft/plan`.
-pub async fn claim_once_for_worker(
+/// Permanent native worker enrollment & status check (`POST /v1/enroll`),
+/// also backing the transitional `POST /v1/draft/enroll` compatibility alias.
+pub async fn worker_enroll(
+    State(cfg): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let identity = cfg
+        .auth
+        .authenticate_worker(&headers, true)
+        .await
+        .map_err(|status| ApiError::new(status, "unauthorized"))?;
+    let worker_version = parse_worker_version(&headers)?;
+    let wire_id = identity
+        .raw_pat_hash
+        .clone()
+        .unwrap_or_else(|| identity.worker_id.clone());
+    let quarantined = cfg
+        .quarantine
+        .is_identity_quarantined(&identity.worker_id, identity.member_id.as_deref());
+    let t = now();
+    let ready = if quarantined {
+        false
+    } else {
+        let mut reg = cfg.registry.lock().unwrap();
+        reg.reap(t);
+        if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+            if let Some(m) = &identity.member_id {
+                w.member_id = Some(m.clone());
+            }
+            if let Some(version) = worker_version {
+                w.worker_version = Some(version);
+            }
+            w.trusted = identity.trusted;
+            let cooling = w.is_cooling(t);
+            let online = w.is_online(t);
+            let canary_ok = cfg.canary_interval == 0 || w.canary_verified;
+            let role_ready = if identity.trusted {
+                w.ready && w.trusted_ready
+            } else {
+                w.ready
+            };
+            online && !cooling && role_ready && canary_ok
+        } else {
+            false
+        }
+    };
+    Ok(Json(json!({
+        "worker_id": wire_id,
+        "worker_alias": identity.worker_id,
+        "ready": ready,
+        "trusted": identity.trusted && !quarantined,
+        "quarantined": quarantined,
+    })))
+}
+
+/// Unconditionally acquire the per-worker dispatch serialization lock.
+/// Creates the `WorkerState` entry via `reg.touch` for legacy `/v1/claim` and
+/// `/v1/draft/plan` callers so brand-new workers serialize cleanly.
+pub(crate) async fn acquire_worker_dispatch(
+    cfg: &App,
+    identity: &WorkerIdentity,
+    generation: Option<u64>,
+) -> Result<Option<OwnedMutexGuard<()>>, ApiError> {
+    let t = now();
+    let gate = {
+        let mut reg = cfg.registry.lock().unwrap();
+        reg.reap(t);
+        if let Some(gen) = generation {
+            let Some(w) = reg
+                .workers
+                .get(&identity.worker_id)
+                .filter(|w| w.accepts_generation(gen, t))
+            else {
+                return Ok(None);
+            };
+            w.dispatch.clone()
+        } else {
+            let Some(w) = reg.touch(identity, t) else {
+                return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_workers"));
+            };
+            w.dispatch.clone()
+        }
+    };
+    Ok(gate.try_lock_owned().ok())
+}
+
+/// Core single-shot scheduler shared between native `POST /v1/claim`,
+/// `POST /v1/resource-claim`, and transitional `POST /v1/draft/plan`.
+pub(crate) async fn claim_once_for_worker(
     cfg: &App,
     identity: &WorkerIdentity,
     headers: &HeaderMap,
@@ -642,11 +842,70 @@ pub async fn claim_once_for_worker(
     metadata: ClaimMetadata,
     resource_config: Option<(String, bool, u64)>,
 ) -> Result<Option<ClaimedDispatch>, ApiError> {
-    if cfg.quarantine.is_quarantined(&identity.worker_id) {
+    let generation = resource_config.as_ref().map(|(_, _, g)| *g);
+    let Some(dispatch_guard) = acquire_worker_dispatch(cfg, identity, generation).await? else {
+        return Ok(None);
+    };
+    claim_once_for_worker_locked(
+        cfg,
+        identity,
+        headers,
+        supports_allow_sorry,
+        metadata,
+        resource_config,
+        &dispatch_guard,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn claim_once_for_worker_locked(
+    cfg: &App,
+    identity: &WorkerIdentity,
+    headers: &HeaderMap,
+    supports_allow_sorry: bool,
+    metadata: ClaimMetadata,
+    resource_config: Option<(String, bool, u64)>,
+    _dispatch: &OwnedMutexGuard<()>,
+    allow_compat_binding: bool,
+) -> Result<Option<ClaimedDispatch>, ApiError> {
+    if cfg
+        .quarantine
+        .is_identity_quarantined(&identity.worker_id, identity.member_id.as_deref())
+    {
         return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
     }
     let modules = worker_lean_modules(headers)?;
     let generation = resource_config.as_ref().map(|(_, _, g)| *g);
+    // Enforce active-lease admission cap per worker across compat, draft,
+    // and durable trusted queues (1 for legacy /v1/claim, admission_slots for
+    // /v1/resource-claim, bounded to max_slots <= 64).
+    let worker = identity.worker_id.clone();
+    if !allow_compat_binding
+        && cfg
+            .registry
+            .lock()
+            .unwrap()
+            .workers
+            .get(&worker)
+            .is_some_and(|w| w.compat.is_some())
+    {
+        return Ok(None);
+    }
+    let admission_cap = if resource_config.is_some() {
+        cfg.registry
+            .lock()
+            .unwrap()
+            .workers
+            .get(&worker)
+            .map_or(0, |w| u64::from(w.admission_slots(now())))
+    } else {
+        1
+    };
+    if admission_cap == 0 || active_jobs_for_worker(cfg, &worker).await? >= admission_cap {
+        return Ok(None);
+    }
     let t = now();
     // Only /v1/resource-claim can bind a lease to capacity. Legacy /claim
     // remains completable without /v1/start, while queue eligibility still
@@ -661,6 +920,11 @@ pub async fn claim_once_for_worker(
         };
         if generation.is_some_and(|g| !w.accepts_generation(g, t)) {
             return Ok(None);
+        }
+        if resource_config.is_some() {
+            w.verified_modules = modules.clone();
+        } else {
+            w.verified_modules.clear();
         }
         if let Some(name) = metadata.display_name {
             w.display_name = name;
@@ -737,39 +1001,9 @@ pub async fn claim_once_for_worker(
         }));
     }
 
-    // Serialize only the short queue transaction. The lock is deliberately
-    // released before execution, sharing the reported limit across both queues.
-    let _dispatch = if let Some(generation) = generation {
-        let gate = {
-            let reg = cfg.registry.lock().unwrap();
-            let Some(w) = reg
-                .workers
-                .get(&identity.worker_id)
-                .filter(|w| w.accepts_generation(generation, now()))
-            else {
-                return Ok(None);
-            };
-            w.dispatch.clone()
-        };
-        let Ok(guard) = gate.try_lock_owned() else {
-            return Ok(None);
-        };
-        let worker = identity.worker_id.clone();
-        let active = active_jobs_for_worker(cfg, &worker).await?;
-        let admission_slots = cfg
-            .registry
-            .lock()
-            .unwrap()
-            .workers
-            .get(&worker)
-            .map_or(0, |w| u64::from(w.admission_slots(now())));
-        if active >= admission_slots {
-            return Ok(None);
-        }
-        Some(guard)
-    } else {
-        None
-    };
+    // Queue transaction is already serialized by `_dispatch` acquired by
+    // `claim_once_for_worker`, and the active-lease admission cap was enforced
+    // above before probing/dispatching.
 
     // 2. Trusted L1 queue (with fresh PAT verification + anti-self-verification).
     if trusted_eligible {
@@ -784,7 +1018,10 @@ pub async fn claim_once_for_worker(
         if !fresh_id.trusted {
             let mut reg = cfg.registry.lock().unwrap();
             reg.touch(&fresh_id, t);
-        } else if !cfg.quarantine.is_quarantined(&fresh_id.worker_id) {
+        } else if !cfg
+            .quarantine
+            .is_identity_quarantined(&fresh_id.worker_id, fresh_id.member_id.as_deref())
+        {
             let wid = fresh_id.worker_id.clone();
             let member = fresh_id.member_id.clone();
             let is_static = fresh_id.is_static;
@@ -792,6 +1029,13 @@ pub async fn claim_once_for_worker(
             let claimed = run_blocking(cfg.clone(), move |c| {
                 c.queue.transact_maybe(|q: &mut QueueState| {
                     let t = now();
+                    if q.jobs.values().any(|job| {
+                        job.active_lease
+                            .as_ref()
+                            .is_some_and(|l| l.worker_id == wid && l.expires_at > t)
+                    }) {
+                        return Ok((None, false));
+                    }
                     if generation.is_some_and(|g| {
                         !c.registry
                             .lock()
@@ -833,10 +1077,11 @@ pub async fn claim_once_for_worker(
                         {
                             return false;
                         }
-                        if let Some((_, false, _)) = trusted_resource_config {
+                        if c.cap.starts_with("lean4:")
+                            && matches!(trusted_resource_config, Some((_, false, _)))
+                        {
                             match c.payloads.load_for_job(job) {
                                 Ok(Some(payload)) if !payload.requires_mathlib() => {}
-                                Ok(None) => {}
                                 _ => return false,
                             }
                         }
@@ -872,6 +1117,14 @@ pub async fn claim_once_for_worker(
             .await?;
 
             if let Some((request, lease, payload_opt)) = claimed {
+                // Advance canary counter at Trusted dispatch time so burst claims
+                // cannot lease multiple trusted jobs at `jobs_since_canary == 0`.
+                if !fresh_id.is_static {
+                    let mut reg = cfg.registry.lock().unwrap();
+                    if let Some(w) = reg.workers.get_mut(&fresh_id.worker_id) {
+                        w.jobs_since_canary = w.jobs_since_canary.saturating_add(1);
+                    }
+                }
                 let payload = match payload_opt {
                     Some(p) => p.for_worker(),
                     None => LeanPayload {
@@ -909,13 +1162,14 @@ pub async fn claim_once_for_worker(
         }) {
             return Ok(None);
         }
-        if let Some((request, lease, payload)) = dq.claim_with_resources(
+        if let Some((request, lease, payload)) = dq.claim_with_resources_and_cap(
             &identity.worker_id,
             supports_allow_sorry,
             resource_config.as_ref().map(|(id, _, _)| id.as_str()),
             resource_config.as_ref().is_some_and(|(_, m, _)| *m),
             t,
             cfg.lease_ttl_secs,
+            admission_cap,
         ) {
             return Ok(Some(ClaimedDispatch {
                 kind: ClaimedKind::Draft,
@@ -981,7 +1235,10 @@ async fn capacity(
         .map_err(|status| ApiError::new(status, "unauthorized"))?;
     let max_slots = check_capacity_shape(&report)?;
     check_specialized_scope_headers(&cfg, &headers, &identity)?;
-    if cfg.quarantine.is_quarantined(&identity.worker_id) {
+    if cfg
+        .quarantine
+        .is_identity_quarantined(&identity.worker_id, identity.member_id.as_deref())
+    {
         return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
     }
     let worker_version = parse_worker_version(&headers)?;
@@ -994,6 +1251,28 @@ async fn capacity(
     if let Some(version) = worker_version {
         w.worker_version = Some(version);
     }
+    // Rate-limit distinct config_id rotations (burst 6 per 300s); same-config_id
+    // pause/resume (available_slots changes) is never penalized.
+    let config_changed = w
+        .capacity_config_id
+        .as_deref()
+        .is_some_and(|prev| prev != report.config_id);
+    if config_changed {
+        if w.capacity_config_changes_window_start == 0
+            || t.saturating_sub(w.capacity_config_changes_window_start)
+                >= CAPACITY_CONFIG_CHURN_WINDOW_SECS
+        {
+            w.capacity_config_changes_window_start = t;
+            w.capacity_config_changes = 1;
+        } else if w.capacity_config_changes >= MAX_CAPACITY_CONFIG_CHANGES_PER_WINDOW {
+            return Err(ApiError::new(
+                Code::TOO_MANY_REQUESTS,
+                "capacity_config_churn",
+            ));
+        } else {
+            w.capacity_config_changes = w.capacity_config_changes.saturating_add(1);
+        }
+    }
     let changed = w.capacity_config_id.as_deref() != Some(report.config_id.as_str())
         || w.capacity_mathlib != report.mathlib
         || w.capacity_max_slots != max_slots
@@ -1001,6 +1280,7 @@ async fn capacity(
     if changed {
         w.capacity_generation = w.capacity_generation.wrapping_add(1);
     }
+    w.capacity_claimed = false;
     w.capacity_config_id = Some(report.config_id);
     w.capacity_mathlib = report.mathlib;
     w.capacity_available_slots = report.available_slots;
@@ -1013,6 +1293,21 @@ async fn capacity(
     Ok(Json(
         json!({"protocol":1,"resource_decline":true,"ttl_secs":RESOURCE_CAPACITY_TTL_SECS}),
     ))
+}
+
+struct WorkerLongPollGuard {
+    cfg: App,
+    worker_id: String,
+}
+
+impl Drop for WorkerLongPollGuard {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = self.cfg.registry.lock() {
+            if let Some(w) = reg.workers.get_mut(&self.worker_id) {
+                w.long_poll_active = w.long_poll_active.saturating_sub(1);
+            }
+        }
+    }
 }
 
 async fn claim(State(cfg): State<App>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
@@ -1036,7 +1331,10 @@ async fn claim_inner(
         .authenticate_worker(&headers, false)
         .await
         .map_err(|status| ApiError::new(status, "unauthorized"))?;
-    if cfg.quarantine.is_quarantined(&identity.worker_id) {
+    if cfg
+        .quarantine
+        .is_identity_quarantined(&identity.worker_id, identity.member_id.as_deref())
+    {
         return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
     }
     check_specialized_scope_headers(&cfg, &headers, &identity)?;
@@ -1078,8 +1376,11 @@ async fn claim_inner(
         }
     }
 
-    // A report authorizes one long poll, including all its wake-ups. A new
-    // report fences an older poll, without holding a registry lock over I/O.
+    // Parse wait window first and acquire long-poll permits strictly BEFORE
+    // mutating `w.capacity_claimed = true` so a 429 never strands capacity state.
+    let wait_secs = parse_wait_secs(&headers);
+    let mut _long_poll_permit = None;
+    let mut _worker_lp_guard = None;
     let capacity_poll = if resource_mode {
         let mut registry = cfg.registry.lock().unwrap();
         let w = registry
@@ -1095,12 +1396,60 @@ async fn claim_inner(
         if let Some(version) = worker_version.take() {
             w.worker_version = Some(version);
         }
+        if wait_secs > 0 {
+            if w.long_poll_active >= w.max_slots() {
+                return Err(ApiError::new(
+                    Code::TOO_MANY_REQUESTS,
+                    "long_poll_in_flight",
+                ));
+            }
+            let permit = cfg
+                .long_poll_slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| ApiError::new(Code::TOO_MANY_REQUESTS, "long_poll_saturated"))?;
+            w.long_poll_active = w.long_poll_active.saturating_add(1);
+            _long_poll_permit = Some(permit);
+        }
         w.capacity_claimed = true;
-        Some((w.capacity_generation, Arc::clone(&w.capacity_notify)))
+        let poll = (w.capacity_generation, Arc::clone(&w.capacity_notify));
+        drop(registry);
+        if _long_poll_permit.is_some() {
+            _worker_lp_guard = Some(WorkerLongPollGuard {
+                cfg: cfg.clone(),
+                worker_id: identity.worker_id.clone(),
+            });
+        }
+        Some(poll)
     } else {
+        if wait_secs > 0 {
+            let mut registry = cfg.registry.lock().unwrap();
+            let t = now();
+            registry.reap(t);
+            let Some(w) = registry.touch(&identity, t) else {
+                return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_workers"));
+            };
+            if w.long_poll_active >= 1 {
+                return Err(ApiError::new(
+                    Code::TOO_MANY_REQUESTS,
+                    "long_poll_in_flight",
+                ));
+            }
+            let permit = cfg
+                .long_poll_slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| ApiError::new(Code::TOO_MANY_REQUESTS, "long_poll_saturated"))?;
+            w.long_poll_active = w.long_poll_active.saturating_add(1);
+            _long_poll_permit = Some(permit);
+            drop(registry);
+            _worker_lp_guard = Some(WorkerLongPollGuard {
+                cfg: cfg.clone(),
+                worker_id: identity.worker_id.clone(),
+            });
+        }
         None
     };
-    let wait_secs = parse_wait_secs(&headers);
     let supports_allow_sorry = worker_supports_allow_sorry(&headers, &identity);
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
     let unused_notify = Notify::new();
@@ -1225,6 +1574,12 @@ async fn start_execution(
         .authenticate_worker(&headers, false)
         .await
         .map_err(|status| ApiError::new(status, "unauthorized"))?;
+    if cfg
+        .quarantine
+        .is_identity_quarantined(&identity.worker_id, identity.member_id.as_deref())
+    {
+        return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
+    }
     if !is_valid_identifier(&r.request_id) || !is_valid_lease_id(&r.lease_id) {
         return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
     }
@@ -1280,6 +1635,12 @@ async fn decline_resources(
         .authenticate_worker(&headers, false)
         .await
         .map_err(|status| ApiError::new(status, "unauthorized"))?;
+    if cfg
+        .quarantine
+        .is_identity_quarantined(&identity.worker_id, identity.member_id.as_deref())
+    {
+        return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
+    }
     if !is_valid_identifier(&r.request_id)
         || !is_valid_lease_id(&r.lease_id)
         || !matches!(r.reason.as_str(), "temporary" | "permanent")
@@ -1318,9 +1679,14 @@ async fn decline_resources(
                 if was_canary {
                     w.next_canary_idx = w.next_canary_idx.saturating_sub(1);
                 }
+                w.synthetic_decline_count = w.synthetic_decline_count.saturating_add(1);
                 if permanent {
                     w.synthetic_excluded_config = Some(config_id);
-                    w.synthetic_retry_until = 0;
+                    w.synthetic_retry_until = if w.synthetic_decline_count >= 2 {
+                        t.saturating_add(30)
+                    } else {
+                        0
+                    };
                 } else {
                     w.synthetic_retry_until = t.saturating_add(30);
                 }
@@ -1352,18 +1718,29 @@ async fn decline_resources(
     }
     let req = r.request_id;
     let lease = r.lease_id;
-    let worker = identity.worker_id;
-    let declared_job = run_blocking(cfg.clone(), move |c| {
+    let worker = identity.worker_id.clone();
+    let (declared_job, transitioned_live_lease) = run_blocking(cfg.clone(), move |c| {
         c.queue.transact_maybe(|q| {
             let declared = q
                 .jobs
                 .get(&req)
                 .is_some_and(|job| !job.required_modules.is_empty());
+            let was_active = q.jobs.get(&req).is_some_and(|job| {
+                job.active_lease
+                    .as_ref()
+                    .is_some_and(|l| l.lease_id == lease && l.worker_id == worker)
+            });
             q.decline_resources(&req, &lease, &worker, now(), permanent)?;
-            Ok((declared, true))
+            Ok(((declared, was_active), was_active))
         })
     })
     .await?;
+    if transitioned_live_lease && !identity.is_static {
+        let mut reg = cfg.registry.lock().unwrap();
+        if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+            w.jobs_since_canary = w.jobs_since_canary.saturating_sub(1);
+        }
+    }
     if declared_job {
         cfg.notify_trusted.notify_waiters();
     } else {
@@ -1383,7 +1760,10 @@ async fn fetch_payload(
         .authenticate_worker(&headers, false)
         .await
         .map_err(|status| ApiError::new(status, "unauthorized"))?;
-    if cfg.quarantine.is_quarantined(&identity.worker_id) {
+    if cfg
+        .quarantine
+        .is_identity_quarantined(&identity.worker_id, identity.member_id.as_deref())
+    {
         return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
     }
     if !is_valid_identifier(&r.request_id) || !is_valid_lease_id(&r.lease_id) {
@@ -1442,6 +1822,54 @@ async fn fetch_payload(
     Ok(Json(payload))
 }
 
+async fn fetch_runner_payload(
+    State(cfg): State<App>,
+    headers: HeaderMap,
+    Json(r): Json<Renew>,
+) -> Result<Json<RunnerPayload>, ApiError> {
+    let identity = cfg
+        .auth
+        .authenticate_worker(&headers, false)
+        .await
+        .map_err(|status| ApiError::new(status, "unauthorized"))?;
+    if cfg
+        .quarantine
+        .is_identity_quarantined(&identity.worker_id, identity.member_id.as_deref())
+    {
+        return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
+    }
+    if !is_valid_identifier(&r.request_id) || !is_valid_lease_id(&r.lease_id) {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
+    }
+    let t = now();
+    {
+        let mut reg = cfg.registry.lock().unwrap();
+        if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+            w.last_seen = t;
+        }
+    }
+    let wid = identity.worker_id.clone();
+    let payload = run_blocking(cfg, move |c| {
+        c.queue.read(|q| {
+            let view = q.status(&r.request_id)?;
+            let valid_lease = view.state == JobState::Leased
+                && view.active_lease.as_ref().is_some_and(|lease| {
+                    lease.lease_id == r.lease_id
+                        && lease.worker_id == wid
+                        && lease.expires_at > now()
+                });
+            if !valid_lease {
+                return Err(QueueError::StaleLease(r.request_id));
+            }
+            c.runner_payloads
+                .load(&view.request)?
+                .ok_or(QueueError::UnknownJob(r.request_id))
+        })
+    })
+    .await?;
+    Ok(Json(payload))
+}
+
 fn clear_compat_binding(cfg: &Config, worker_id: &str, request_id: &str) {
     let mut reg = cfg.registry.lock().unwrap();
     if let Some(w) = reg.workers.get_mut(worker_id) {
@@ -1464,7 +1892,10 @@ async fn renew(
         .authenticate_worker(&headers, false)
         .await
         .map_err(|status| ApiError::new(status, "unauthorized"))?;
-    if cfg.quarantine.is_quarantined(&identity.worker_id) {
+    if cfg
+        .quarantine
+        .is_identity_quarantined(&identity.worker_id, identity.member_id.as_deref())
+    {
         return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
     }
     if !is_valid_identifier(&r.request_id) || !is_valid_lease_id(&r.lease_id) {
@@ -1546,7 +1977,11 @@ async fn renew(
             .await
             .map_err(|status| ApiError::new(status, "unauthorized"))?
     };
-    if !fresh_id.trusted || cfg.quarantine.is_quarantined(&fresh_id.worker_id) {
+    if !fresh_id.trusted
+        || cfg
+            .quarantine
+            .is_identity_quarantined(&fresh_id.worker_id, fresh_id.member_id.as_deref())
+    {
         clear_compat_binding(&cfg, &fresh_id.worker_id, &r.request_id);
         return Err(ApiError::new(Code::FORBIDDEN, "untrusted_verdict"));
     }
@@ -1592,7 +2027,10 @@ async fn complete(
         .authenticate_worker(&headers, false)
         .await
         .map_err(|status| ApiError::new(status, "unauthorized"))?;
-    if cfg.quarantine.is_quarantined(&identity.worker_id) {
+    if cfg
+        .quarantine
+        .is_identity_quarantined(&identity.worker_id, identity.member_id.as_deref())
+    {
         return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
     }
     if r.validate().is_err() {
@@ -1700,7 +2138,11 @@ async fn complete(
                 }
                 let is_job_budget_fault = matches!(
                     r.failure_class,
-                    Some(FailureClass::ResourceLimit | FailureClass::Timeout)
+                    Some(
+                        FailureClass::ResourceLimit
+                            | FailureClass::Timeout
+                            | FailureClass::InvalidInput
+                    )
                 );
                 w.record_check_outcome(r.outcome, r.failure_class, t);
                 if matches!(outcome, DraftCompleteOutcome::Completed { .. }) {
@@ -1760,7 +2202,11 @@ async fn complete(
             .await
             .map_err(|status| ApiError::new(status, "unauthorized"))?
     };
-    if !fresh_id.trusted || cfg.quarantine.is_quarantined(&fresh_id.worker_id) {
+    if !fresh_id.trusted
+        || cfg
+            .quarantine
+            .is_identity_quarantined(&fresh_id.worker_id, fresh_id.member_id.as_deref())
+    {
         clear_compat_binding(&cfg, &fresh_id.worker_id, &r.request_id);
         return Err(ApiError::new(Code::FORBIDDEN, "untrusted_verdict"));
     }
@@ -1780,7 +2226,7 @@ async fn complete(
     let (result_json, sample_payload, declared_job) = match run_blocking(cfg.clone(), move |c| {
         let mut stored_sample: Option<LeanPayload> = None;
         let mut declared_job = false;
-        let result = c.queue.transact_maybe_then(
+        let (result, _) = c.queue.transact_maybe_with_rollback(
             |q| {
                 declared_job = q
                     .jobs
@@ -1807,10 +2253,12 @@ async fn complete(
                     }
                 }
                 let result = q.complete_with_retry_hint(r, &policy, now(), retry_same_worker)?;
+                let mut wrote_new_receipt = false;
                 match &result {
                     CompleteResult::Completed { receipt } => {
                         let signed = c.signer.sign(receipt)?;
                         c.signer.store_overwrite(&receipt.request_id, &signed)?;
+                        wrote_new_receipt = true;
                     }
                     CompleteResult::Replayed { receipt } => {
                         if c.signer.load(&receipt.request_id, receipt)?.is_none() {
@@ -1820,17 +2268,25 @@ async fn complete(
                     }
                     CompleteResult::Requeued { .. } => {}
                 }
-                Ok((result, true))
+                Ok(((result, wrote_new_receipt), true))
             },
-            |result| {
+            |(result, _)| {
                 if let CompleteResult::Completed { receipt }
                 | CompleteResult::Replayed { receipt } = result
                 {
                     c.payloads.remove(&receipt.request_id);
+                    c.runner_payloads.remove(&receipt.request_id);
                     c.registry
                         .lock()
                         .unwrap()
                         .remove_submitter(&receipt.request_id);
+                }
+            },
+            |(result, wrote_new_receipt)| {
+                if *wrote_new_receipt {
+                    if let CompleteResult::Completed { receipt } = result {
+                        c.signer.remove(&receipt.request_id);
+                    }
                 }
             },
         )?;
@@ -1866,13 +2322,15 @@ async fn complete(
             }
             let is_job_budget_fault = matches!(
                 failure_class_for_stats,
-                Some(FailureClass::ResourceLimit | FailureClass::Timeout)
+                Some(
+                    FailureClass::ResourceLimit
+                        | FailureClass::Timeout
+                        | FailureClass::InvalidInput
+                )
             );
             w.record_check_outcome(outcome_for_stats, failure_class_for_stats, t);
             if outcome_for_stats == Outcome::InfraFault && !is_static && !is_job_budget_fault {
                 w.trusted_ready = false;
-            } else if result_json["status"] == "completed" {
-                w.jobs_since_canary = w.jobs_since_canary.saturating_add(1);
             }
         }
     }
@@ -1918,6 +2376,7 @@ async fn handle_synthetic_complete(
                     if for_trusted && identity.trusted {
                         w.trusted_ready = true;
                     }
+                    w.synthetic_decline_count = 0;
                     w.fault_streak = 0;
                     w.cooldown_until = 0;
                 }
@@ -1946,6 +2405,8 @@ async fn handle_synthetic_complete(
                     w.canary_verified = true;
                     w.canary_passed = w.canary_passed.saturating_add(1);
                     w.jobs_since_canary = 0;
+                    w.canary_threshold = WorkerState::next_canary_threshold(cfg.canary_interval);
+                    w.synthetic_decline_count = 0;
                     w.fault_streak = 0;
                     w.cooldown_until = 0;
                 }
@@ -1971,7 +2432,7 @@ async fn handle_synthetic_complete(
                 Ok(Json(json!({ "status": "requeued" })))
             }
             Outcome::Passed => {
-                // Ironclad proof of fabrication or disabled guard: 0ms quarantine + persist.
+                // Ironclad proof of fabrication or disabled guard: 0ms member-wide quarantine + durable outbox.
                 let record = QuarantineRecord {
                     worker_id: identity.worker_id.clone(),
                     member_id: identity.member_id.clone(),
@@ -1980,8 +2441,14 @@ async fn handle_synthetic_complete(
                     sample_request_id: receipt.request_id.clone(),
                     detected_at: t,
                 };
-                if let Err(err) = cfg.quarantine.quarantine(record.clone()) {
+                let queue_cb = cfg.auth.pat_host().is_some() && cfg.host_callback_token.is_some();
+                if let Err(err) = cfg.quarantine.quarantine(record.clone(), queue_cb) {
                     eprintln!("pm-verifier-server: failed to persist quarantine: {err}");
+                }
+                if let (Some(pat_host), Some(member_id)) =
+                    (cfg.auth.pat_host(), identity.member_id.as_deref())
+                {
+                    pat_host.invalidate_member(member_id);
                 }
                 {
                     let mut reg = cfg.registry.lock().unwrap();
@@ -1990,6 +2457,21 @@ async fn handle_synthetic_complete(
                         w.ready = false;
                         w.trusted_ready = false;
                         w.trusted = false;
+                        w.verified_modules.clear();
+                    }
+                    if let Some(member) = identity.member_id.as_deref() {
+                        for (wid, w) in reg.workers.iter_mut() {
+                            if wid != &identity.worker_id
+                                && w.member_id
+                                    .as_deref()
+                                    .is_some_and(|m| m.eq_ignore_ascii_case(member))
+                            {
+                                w.ready = false;
+                                w.trusted_ready = false;
+                                w.trusted = false;
+                                w.verified_modules.clear();
+                            }
+                        }
                     }
                 }
                 eprintln!(
@@ -2003,16 +2485,7 @@ async fn handle_synthetic_complete(
                         "sample_request_id": record.sample_request_id,
                     })
                 );
-                if let (Some(pat_host), Some(cb_token)) =
-                    (cfg.auth.pat_host(), cfg.host_callback_token.as_ref())
-                {
-                    spawn_host_quarantine_notify(
-                        pat_host.http().clone(),
-                        pat_host.host_url().to_owned(),
-                        cb_token.clone(),
-                        record,
-                    );
-                }
+                trigger_host_quarantine_notify(cfg);
                 Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"))
             }
         },
@@ -2022,7 +2495,12 @@ async fn handle_synthetic_complete(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UnquarantineInput {
-    worker_id: String,
+    #[serde(default)]
+    worker_id: Option<String>,
+    #[serde(default)]
+    member_id: Option<String>,
+    #[serde(default)]
+    all_member_workers: bool,
 }
 
 async fn unquarantine(
@@ -2031,24 +2509,70 @@ async fn unquarantine(
     Json(input): Json<UnquarantineInput>,
 ) -> Result<Json<Value>, ApiError> {
     verify_host(&cfg, &headers)?;
-    if !is_valid_identifier(&input.worker_id) {
-        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
-    }
-    let removed = cfg
-        .quarantine
-        .unquarantine(&input.worker_id)
-        .map_err(|err| map_queue_error(&err))?;
-    if removed {
-        let mut reg = cfg.registry.lock().unwrap();
-        if let Some(w) = reg.workers.get_mut(&input.worker_id) {
-            w.ready = false;
-            w.trusted_ready = false;
-            w.canary_verified = false;
-            w.cooldown_until = 0;
-            w.fault_streak = 0;
+    let worker_id = input.worker_id.as_deref();
+    if let Some(wid) = worker_id {
+        if !is_valid_identifier(wid) {
+            return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
         }
     }
-    Ok(Json(json!({ "ok": true, "removed": removed })))
+    let member_id = match input.member_id.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 64
+                || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    if worker_id.is_none() && member_id.is_none() {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
+    }
+    let result = cfg
+        .quarantine
+        .unquarantine(worker_id, member_id, input.all_member_workers)
+        .map_err(|err| map_queue_error(&err))?;
+    if !result.removed_workers.is_empty() {
+        let mut reg = cfg.registry.lock().unwrap();
+        for wid in &result.removed_workers {
+            if let Some(w) = reg.workers.get_mut(wid) {
+                w.ready = false;
+                w.trusted_ready = false;
+                w.canary_verified = false;
+                w.cooldown_until = 0;
+                w.fault_streak = 0;
+            }
+        }
+        if let Some(member) = member_id {
+            for w in reg.workers.values_mut() {
+                if w.member_id
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case(member))
+                {
+                    w.ready = false;
+                    w.trusted_ready = false;
+                    w.canary_verified = false;
+                    w.cooldown_until = 0;
+                    w.fault_streak = 0;
+                }
+            }
+        }
+    }
+    if result.remaining_member_workers > 0 {
+        eprintln!(
+            "pm-verifier-server: warning: unquarantined {:?}, but {} sibling quarantined worker(s) remain for the same member",
+            result.removed_workers, result.remaining_member_workers
+        );
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "removed": !result.removed_workers.is_empty(),
+        "removed_workers": result.removed_workers,
+        "remaining_member_workers": result.remaining_member_workers,
+    })))
 }
 
 async fn stats(State(cfg): State<App>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
@@ -2091,7 +2615,7 @@ async fn stats(State(cfg): State<App>, headers: HeaderMap) -> Result<Json<Value>
             (0, 0, HashMap::new())
         };
 
-        let lane_name = LeanLane::from_scope(&c.cap, &c.environment).map(LeanLane::name);
+        let lane_name = LeanLane::from_scope(&c.cap, &c.environment).map(LeanLane::capacity_lane);
         let mut reg = c.registry.lock().unwrap();
         let payload = reg.build_stats_json(
             t,
@@ -2144,12 +2668,17 @@ pub fn build_internal_router(cfg: App) -> Router {
     let lean_v1 = Router::new()
         .route("/v1/enqueue-lean", post(enqueue_lean))
         .layer(DefaultBodyLimit::max(MAX_LEAN_PAYLOAD_BYTES));
-    let authed_v1 = small_v1
-        .merge(lean_v1)
-        .route_layer(middleware::from_fn_with_state(
-            cfg.clone(),
-            require_host_auth,
-        ));
+    let runner_v1 = Router::new()
+        .route("/v1/enqueue-runner", post(enqueue_runner))
+        .layer(DefaultBodyLimit::max(MAX_RUNNER_PAYLOAD_BYTES));
+    let authed_v1 =
+        small_v1
+            .merge(lean_v1)
+            .merge(runner_v1)
+            .route_layer(middleware::from_fn_with_state(
+                cfg.clone(),
+                require_host_auth,
+            ));
     Router::new()
         .route("/healthz", get(healthz))
         .merge(authed_v1)
@@ -2166,8 +2695,10 @@ pub fn build_worker_router(cfg: App) -> Router {
         .route("/v1/start", post(start_execution))
         .route("/v1/decline", post(decline_resources))
         .route("/v1/payload", post(fetch_payload))
+        .route("/v1/runner-payload", post(fetch_runner_payload))
         .route("/v1/renew", post(renew))
-        .route("/v1/complete", post(complete));
+        .route("/v1/complete", post(complete))
+        .route("/v1/enroll", post(worker_enroll));
     if cfg.enable_draft_compat {
         router = router
             .route("/v1/draft/enroll", post(compat_draft::draft_enroll))

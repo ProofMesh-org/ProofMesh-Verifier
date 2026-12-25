@@ -130,16 +130,6 @@ fn forbidden_token(line: &str) -> Option<&str> {
         "irreducible_def",
     ];
 
-    let trimmed = line.trim_start_matches(space);
-    for command in ["add_aesop_rules", "add_decl_doc"] {
-        let Some(rest) = trimmed.strip_prefix(command) else {
-            continue;
-        };
-        if !rest.starts_with(ascii_word) {
-            return Some(command);
-        }
-    }
-
     for (i, c) in line.char_indices() {
         let rest = &line[i..];
         if let Some(token) = SUBSTRINGS.iter().find(|s| rest.starts_with(**s)) {
@@ -174,6 +164,8 @@ fn forbidden_token(line: &str) -> Option<&str> {
                     | "prefix"
                     | "postfix"
                     | "variable"
+                    | "add_aesop_rules"
+                    | "add_decl_doc"
             ) {
                 return Some(name);
             }
@@ -249,22 +241,25 @@ mod tests {
             "_add_decl_doc",
             "add_decl_doc_extra",
             "-- add_le_add h₁ h₂",
-            // Unchanged behavior: only trimmed line starts are checked.
-            "local add_aesop_rules safe Foo",
-            "scoped add_decl_doc foo",
-            "open X in add_aesop_rules safe Foo",
-            "-- add_aesop_rules safe Foo",
-            "-- add_decl_doc foo",
         ] {
             assert_clean(source);
         }
     }
 
     #[test]
-    fn rejects_line_start_add_commands_with_exact_token_and_line() {
+    fn rejects_add_commands_whole_word_anywhere_with_exact_token_and_line() {
         assert_errors("add_aesop_rules safe Foo", &[(1, "add_aesop_rules")]);
         assert_errors("  add_decl_doc foo", &[(1, "add_decl_doc")]);
         assert_errors("add_decl_doc", &[(1, "add_decl_doc")]);
+        assert_errors("local add_aesop_rules safe Foo", &[(1, "add_aesop_rules")]);
+        assert_errors("scoped add_decl_doc foo", &[(1, "add_decl_doc")]);
+        assert_errors(
+            "open X in add_aesop_rules safe Foo",
+            &[(1, "add_aesop_rules")],
+        );
+        assert_errors("/- -/ add_aesop_rules safe Foo", &[(1, "add_aesop_rules")]);
+        assert_errors("-- add_aesop_rules safe Foo", &[(1, "add_aesop_rules")]);
+        assert_errors("-- add_decl_doc foo", &[(1, "add_decl_doc")]);
         assert_errors(
             "import Mathlib\n\n  add_aesop_rules safe Foo",
             &[(3, "add_aesop_rules")],

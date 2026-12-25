@@ -1,0 +1,23 @@
+# ProofMesh-Verifier Rust LOC ratchet gate (C-060 / DEC-36 Option A).
+#
+# Every *.rs file in this repository defaults to <= 1000 lines.
+# Surviving >1000L files from before Wave 5 are frozen in [ratchet] at their
+# exact post-Wave-4 line counts so they may only shrink; any other/new *.rs
+# file must remain <= 1000 lines.
+
+[defaults]
+max_lines = 1000
+shrink_hint_margin = 50
+
+[ratchet]
+"rust/crates/pm-executor/src/probe.rs" = 1292
+"rust/crates/pm-executor/tests/verification.rs" = 1266
+"rust/crates/pm-verifier-server/src/draft_queue.rs" = 1020
+"rust/crates/pm-verifier-server/src/http.rs" = 2745
+"rust/crates/pm-verifier-server/src/tests.rs" = 5041
+"rust/crates/pm-worker/src/service.rs" = 2789
+"rust/crates/pm-worker/src/service/plan.rs" = 1120
+"rust/crates/pm-worker/src/service/resource_http_tests.rs" = 2397
+"rust/crates/pm-worker/src/service/tests.rs" = 3111
+"src/queue.rs" = 1685
+"src/runner.rs" = 1174
