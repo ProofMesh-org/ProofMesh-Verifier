@@ -1229,6 +1229,297 @@ echo "ProofMeshSelfcheckLean:4.36.0"
 }
 
 #[test]
+fn multi_slot_dip_and_recovery_preserves_supervisors_and_never_announces_zero() {
+    struct ForceStopOnDrop(ShutdownControl);
+    impl Drop for ForceStopOnDrop {
+        fn drop(&mut self) {
+            self.0.request_force_stop();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let mut cfg = test_cfg(
+        root.clone(),
+        Some("lab725:holdout-check"),
+        Some("runner-v1"),
+        None,
+    );
+    cfg.max_concurrency = 2;
+    cfg.poll_interval = Duration::from_millis(20);
+    fs::write(root.join("proc/self/status"), "Cpus_allowed_list:\t0-11\n").unwrap();
+    // Initial 24 GiB sample produces 2 slots so run_loop starts 2 supervisor threads.
+    let _ = super::current_capacity(&cfg).unwrap();
+    assert_eq!(cfg.ledger.budget().slots, 2);
+    // Dip available memory to 20 GiB -> calculate_slots drops 2 -> 1.
+    set_available(&root, 20);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    cfg.base = reqwest::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let shutdown = ShutdownControl::new(Duration::from_secs(DEFAULT_DRAIN_TIMEOUT_SECS), false);
+    let stop_server = shutdown.clone();
+    let ledger = cfg.ledger.clone();
+    let root_srv = root.clone();
+
+    let server = thread::spawn(move || {
+        let _guard = ForceStopOnDrop(stop_server.clone());
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut server_available_slots: u64 = 0;
+        let mut dip_claimed = false;
+        let mut recovered = false;
+        let mut next_lease_num = 1u64;
+        let mut pending_recovery_claims = Vec::new();
+        let mut pending_recovery_starts = Vec::new();
+        let mut completed = BTreeSet::new();
+
+        let make_claim_payload = |id: &str, lease_num: u64| {
+            let req = Request {
+                request_id: id.into(),
+                ..sample_req("lab725:holdout-check", b"{}")
+            };
+            let lease = ExecutionLease {
+                lease_id: pm_verifier_contract::protocol::format_lease_id(lease_num),
+                request_id: req.request_id.clone(),
+                worker_id: "worker-1".into(),
+                epoch: lease_num,
+                attempt: 1,
+                acquired_at: 100,
+                expires_at: 220,
+            };
+            json!({ "request": req, "lease": lease })
+        };
+
+        while completed.len() < 3 {
+            let (path, body, mut stream) =
+                read_http_req(accept_test_stream_until(&listener, deadline));
+            match path.as_str() {
+                "/v1/capacity" => {
+                    let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let slots = report["available_slots"].as_u64().unwrap();
+                    let reason = report["reason"].as_str().unwrap_or("");
+                    if reason != "draining" {
+                        assert!(
+                            slots > 0,
+                            "sibling supervisor clobbered active capacity with 0: {report}"
+                        );
+                    }
+                    server_available_slots = slots;
+                    // During the 2 -> 1 dip, hold the first capacity response briefly so the
+                    // sibling supervisor deterministically hits NoSlots while slot 1 is active.
+                    if !dip_claimed && slots == 1 {
+                        let hold_until = Instant::now() + Duration::from_millis(150);
+                        listener.set_nonblocking(true).unwrap();
+                        while Instant::now() < hold_until {
+                            match listener.accept() {
+                                Ok((unexpected, _)) => {
+                                    let (p, b, mut s) = read_http_req(unexpected);
+                                    write_http_json(&mut s, "200 OK", &resource_ack());
+                                    panic!(
+                                        "unexpected request while sibling should pause on NoSlots: {p} {}",
+                                        String::from_utf8_lossy(&b)
+                                    );
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    thread::sleep(Duration::from_millis(5));
+                                }
+                                Err(e) => panic!("accept error: {e}"),
+                            }
+                        }
+                        listener.set_nonblocking(false).unwrap();
+                    }
+                    write_http_json(&mut stream, "200 OK", &resource_ack());
+                }
+                "/v1/resource-claim" => {
+                    if server_available_slots == 0 {
+                        write_http_json(
+                            &mut stream,
+                            "409 Conflict",
+                            &json!({ "error": "capacity_required" }),
+                        );
+                        continue;
+                    }
+                    if !dip_claimed {
+                        assert_eq!(server_available_slots, 1);
+                        assert_eq!(ledger.used().2, 1);
+                        dip_claimed = true;
+                        let payload = make_claim_payload("dip-job-1", next_lease_num);
+                        next_lease_num += 1;
+                        write_http_json(&mut stream, "200 OK", &payload);
+                    } else if recovered {
+                        pending_recovery_claims.push(stream);
+                        if pending_recovery_claims.len() == 2 {
+                            assert_eq!(server_available_slots, 2);
+                            assert_eq!(ledger.used().2, 2);
+                            for (idx, mut s) in pending_recovery_claims.drain(..).enumerate() {
+                                let id = format!("rec-job-{}", idx + 1);
+                                let payload = make_claim_payload(&id, next_lease_num);
+                                next_lease_num += 1;
+                                write_http_json(&mut s, "200 OK", &payload);
+                            }
+                        }
+                    } else {
+                        write_http_json(&mut stream, "200 OK", &serde_json::Value::Null);
+                    }
+                }
+                "/v1/start" => {
+                    if !recovered {
+                        write_http_json(&mut stream, "200 OK", &json!({ "status": "started" }));
+                    } else {
+                        pending_recovery_starts.push(stream);
+                        if pending_recovery_starts.len() == 2 {
+                            assert_eq!(ledger.used().2, 2);
+                            for mut s in pending_recovery_starts.drain(..) {
+                                write_http_json(&mut s, "200 OK", &json!({ "status": "started" }));
+                            }
+                        }
+                    }
+                }
+                "/v1/complete" => {
+                    let receipt: Receipt = serde_json::from_slice(&body).unwrap();
+                    assert!(completed.insert(receipt.request_id.clone()));
+                    if receipt.request_id == "dip-job-1" {
+                        // Recover 20 GiB -> 24 GiB (1 -> 2 slots) before acknowledging completion.
+                        set_available(&root_srv, 24);
+                        recovered = true;
+                    }
+                    if completed.len() == 3 {
+                        stop_server.request_force_stop();
+                    }
+                    write_http_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({ "status": "completed", "receipt": receipt }),
+                    );
+                }
+                other => panic!("unexpected endpoint {other}"),
+            }
+        }
+        completed
+    });
+
+    let client = loopback_test_client(Duration::from_secs(5));
+    run_loop(&client, &client, &cfg, &shutdown).unwrap();
+    let completed = join_test_server(server);
+    assert_eq!(
+        completed,
+        BTreeSet::from(["dip-job-1".into(), "rec-job-1".into(), "rec-job-2".into()])
+    );
+    assert_eq!(cfg.ledger.used(), (0, 0, 0));
+}
+
+#[test]
+fn resource_claim_409_conflict_pauses_and_survives_in_run_loop() {
+    struct ForceStopOnDrop(ShutdownControl);
+    impl Drop for ForceStopOnDrop {
+        fn drop(&mut self) {
+            self.0.request_force_stop();
+        }
+    }
+
+    // Part 1: direct tick() treats /v1/resource-claim 409 as Paused and releases its slot.
+    let dir1 = tempfile::tempdir().unwrap();
+    let mut cfg1 = test_cfg(
+        dir1.path().to_path_buf(),
+        Some("lab725:holdout-check"),
+        Some("runner-v1"),
+        None,
+    );
+    let listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    cfg1.base =
+        reqwest::Url::parse(&format!("http://{}/", listener1.local_addr().unwrap())).unwrap();
+    let server1 = thread::spawn(move || {
+        let (path, _, mut stream) = next_work_request(&listener1);
+        assert_eq!(path, "/v1/resource-claim");
+        write_http_json(
+            &mut stream,
+            "409 Conflict",
+            &json!({ "error": "capacity_required" }),
+        );
+    });
+    let client = loopback_test_client(Duration::from_secs(5));
+    let shutdown1 = ShutdownControl::new(Duration::from_secs(DEFAULT_DRAIN_TIMEOUT_SECS), false);
+    assert_eq!(
+        tick(&client, &client, &cfg1, &shutdown1, false),
+        Ok(TickOutcome::Paused)
+    );
+    assert_eq!(cfg1.ledger.used(), (0, 0, 0));
+    join_test_server(server1);
+
+    // Part 2: run_loop (with long-poll enabled) survives 409 on /v1/resource-claim and retries.
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut cfg2 = test_cfg(
+        dir2.path().to_path_buf(),
+        Some("lab725:holdout-check"),
+        Some("runner-v1"),
+        None,
+    );
+    cfg2.wait_secs = 20;
+    cfg2.poll_interval = Duration::from_millis(20);
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    cfg2.base =
+        reqwest::Url::parse(&format!("http://{}/", listener2.local_addr().unwrap())).unwrap();
+    let shutdown2 = ShutdownControl::new(Duration::from_secs(DEFAULT_DRAIN_TIMEOUT_SECS), false);
+    let stop_server = shutdown2.clone();
+    let req = Request {
+        request_id: "recovered-after-409".into(),
+        ..sample_req("lab725:holdout-check", b"{}")
+    };
+    let lease = ExecutionLease {
+        lease_id: "lease-0000000000000001".into(),
+        request_id: req.request_id.clone(),
+        worker_id: "worker-1".into(),
+        epoch: 1,
+        attempt: 1,
+        acquired_at: 100,
+        expires_at: 220,
+    };
+    let server2 = thread::spawn(move || {
+        let _guard = ForceStopOnDrop(stop_server.clone());
+        let mut claims = 0usize;
+        let mut completed = Vec::new();
+        for _ in 0..5 {
+            let (path, body, mut stream) = next_work_request(&listener2);
+            match path.as_str() {
+                "/v1/resource-claim" => {
+                    claims += 1;
+                    if claims == 1 {
+                        write_http_json(
+                            &mut stream,
+                            "409 Conflict",
+                            &json!({ "error": "capacity_required" }),
+                        );
+                    } else {
+                        write_http_json(
+                            &mut stream,
+                            "200 OK",
+                            &json!({ "request": req, "lease": lease }),
+                        );
+                    }
+                }
+                "/v1/complete" => {
+                    let receipt: Receipt = serde_json::from_slice(&body).unwrap();
+                    completed.push(receipt.request_id.clone());
+                    stop_server.request_drain();
+                    write_http_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({ "status": "completed", "receipt": receipt }),
+                    );
+                    break;
+                }
+                other => panic!("unexpected endpoint {other}"),
+            }
+        }
+        (claims, completed)
+    });
+    run_loop(&client, &client, &cfg2, &shutdown2).unwrap();
+    let (claims, completed) = join_test_server(server2);
+    assert_eq!(claims, 2);
+    assert_eq!(completed, vec!["recovered-after-409"]);
+    assert_eq!(cfg2.ledger.used(), (0, 0, 0));
+}
+
+#[test]
 fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
     let dir = tempfile::tempdir().unwrap();
     let source = "theorem goal : True := by trivial\n";

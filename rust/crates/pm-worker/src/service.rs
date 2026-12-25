@@ -1023,6 +1023,10 @@ fn capacity_payload(cfg: &ServiceConfig, available_slots: u8, reason: &str) -> s
     })
 }
 
+fn active_announced_slots(cfg: &ServiceConfig) -> u8 {
+    cfg.ledger.used().2.min(cfg.ledger.budget().slots).min(64) as u8
+}
+
 /// Announces the current local service capacity. This request is also the
 /// protocol negotiation: an old server cannot safely receive a claim because
 /// it may dispatch a probe or honeypot whose timeout changes worker readiness.
@@ -1586,19 +1590,33 @@ fn fetch_remote_lean_payload(
     RemotePayloadFetch::Found(Box::new(Plan::Lean(local_lean.build_plan(*payload))))
 }
 
+enum ClaimResponse {
+    Claimed(Box<Claim>),
+    Empty,
+    CapacityPaused,
+}
+
 fn execute_claim_request(
     claim_req: reqwest::blocking::RequestBuilder,
-) -> Result<Option<Claim>, ServiceError> {
+) -> Result<ClaimResponse, ServiceError> {
     let claim_resp = claim_req.send().map_err(|_| ServiceError::Transport)?;
-    if claim_resp.status().as_u16() == 422 {
-        return Err(ServiceError::Config(
-            "server scope or mandatory Mathlib challenge incompatible with Worker budget",
-        ));
+    match claim_resp.status().as_u16() {
+        409 => return Ok(ClaimResponse::CapacityPaused),
+        422 => {
+            return Err(ServiceError::Config(
+                "server scope or mandatory Mathlib challenge incompatible with Worker budget",
+            ));
+        }
+        _ => {}
     }
     let claim_resp = check_status(claim_resp)?;
-    claim_resp
+    match claim_resp
         .json::<Option<Claim>>()
-        .map_err(|_| ServiceError::Decode("claim"))
+        .map_err(|_| ServiceError::Decode("claim"))?
+    {
+        Some(claim) => Ok(ClaimResponse::Claimed(Box::new(claim))),
+        None => Ok(ClaimResponse::Empty),
+    }
 }
 
 fn tick(
@@ -1671,10 +1689,15 @@ fn tick(
         let mut reservation = match cfg.ledger.try_reserve(minimum, sample.available_bytes) {
             Ok(reservation) => reservation,
             Err(err) => {
+                let used_slots = cfg.ledger.used().2;
+                if err == AdmissionError::NoSlots && (used_slots > 0 || budget.slots > 0) {
+                    return Ok(TickOutcome::Paused);
+                }
+                let available_slots = used_slots.min(budget.slots).min(64) as u8;
                 if announce_capacity(
                     client,
                     cfg,
-                    0,
+                    available_slots,
                     &format!("local resource reservation unavailable: {err:?}"),
                     shutdown,
                 )?
@@ -1723,7 +1746,7 @@ fn tick(
                         if announce_capacity(
                             client,
                             cfg,
-                            0,
+                            active_announced_slots(cfg),
                             &format!("local resource reservation unavailable: {err:?}"),
                             shutdown,
                         )?
@@ -1873,7 +1896,7 @@ fn tick(
             InterruptibleOp::Disconnected => Err(ServiceError::Transport),
         }
     };
-    let maybe_claim = match claim_result {
+    let claim_response = match claim_result {
         Ok(claim) => claim,
         Err(ServiceError::Transport) if shutdown.phase() != ShutdownPhase::Running => {
             eprintln!(
@@ -1883,14 +1906,27 @@ fn tick(
         }
         Err(err) => return Err(err),
     };
-    // A shared PAT must not reassert its name after a successful poll.
-    *cfg.display_name_header.lock().unwrap() = None;
-    let Some(Claim { lease, request }) = maybe_claim else {
-        return if shutdown.phase() != ShutdownPhase::Running {
-            Ok(TickOutcome::Stopped)
-        } else {
-            Ok(TickOutcome::Idle)
-        };
+    let Claim { lease, request } = match claim_response {
+        ClaimResponse::Claimed(claim) => {
+            // A shared PAT must not reassert its name after a successful poll.
+            *cfg.display_name_header.lock().unwrap() = None;
+            *claim
+        }
+        ClaimResponse::Empty => {
+            *cfg.display_name_header.lock().unwrap() = None;
+            return if shutdown.phase() != ShutdownPhase::Running {
+                Ok(TickOutcome::Stopped)
+            } else {
+                Ok(TickOutcome::Idle)
+            };
+        }
+        ClaimResponse::CapacityPaused => {
+            return if shutdown.phase() != ShutdownPhase::Running {
+                Ok(TickOutcome::Stopped)
+            } else {
+                Ok(TickOutcome::Paused)
+            };
+        }
     };
 
     lease.validate().map_err(|_| ServiceError::LeaseBinding)?;
@@ -2056,7 +2092,7 @@ fn tick(
             return Err(err);
         }
         drop(reservation);
-        if announce_capacity(client, cfg, 0, why, shutdown)?.is_none() {
+        if announce_capacity(client, cfg, active_announced_slots(cfg), why, shutdown)?.is_none() {
             return Ok(TickOutcome::Stopped);
         }
         if static_error && !long_poll {
