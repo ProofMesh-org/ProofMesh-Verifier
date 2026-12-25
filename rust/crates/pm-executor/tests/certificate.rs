@@ -24,6 +24,11 @@ fn only_return_rechecked_synthetic_artifacts() {
     let pin = "leanprover/lean4:v4.36.0";
     fs::write(dir.join("lean-toolchain"), pin).unwrap();
     fs::write(dir.join("lake-manifest.json"), b"{}").unwrap();
+    fs::write(
+        dir.join(".proofmesh-revision"),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    )
+    .unwrap();
     let mut v = Verifier {
         lean: tool,
         lake: Some(tool),
@@ -41,6 +46,7 @@ fn only_return_rechecked_synthetic_artifacts() {
             output_bytes: 65536,
             address_space_bytes: 8 << 30,
         },
+        sandbox: Default::default(),
     };
     let m = Module {
         source: "theorem Conjectures.Demo.Test : True := by trivial",

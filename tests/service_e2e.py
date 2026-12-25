@@ -121,6 +121,7 @@ with tempfile.TemporaryDirectory() as td:
         PM_VERIFY_PLANS=str(plans),
         PM_VERIFY_WORKER_TOKEN=execute,
         PM_VERIFY_WORKER_ID="worker",
+        PM_VERIFY_SANDBOX=os.environ.get("PM_VERIFY_SANDBOX", "unsafe-none"),
     )
     legacy_matrix(worker, worker_env)
     observed = root / "lean-argv"
@@ -274,6 +275,7 @@ with tempfile.TemporaryDirectory() as td:
         PM_VERIFY_WORKER_ID="runner-worker",
         PM_VERIFY_RUNNER_ALLOWLIST=str(Path(sys.executable).resolve()),
         PM_VERIFY_HEARTBEAT_FILE=str(runner_heartbeat),
+        PM_VERIFY_SANDBOX=os.environ.get("PM_VERIFY_SANDBOX", "unsafe-none"),
     )
     proc = start(addr, server_env)
     daemon = subprocess.Popen(
@@ -428,6 +430,7 @@ def run_drain_e2e(worker, free_addr, start, stop, post):
             PM_VERIFY_RUNNER_ALLOWLIST=str(Path(sys.executable).resolve()),
             PM_VERIFY_HEARTBEAT_FILE=str(root / "drain.heartbeat"),
             PM_VERIFY_WAIT_SECS="20",
+            PM_VERIFY_SANDBOX=os.environ.get("PM_VERIFY_SANDBOX", "unsafe-none"),
         )
         proc = start(addr, srv_env)
         try:
@@ -579,19 +582,21 @@ def run_trusted_module_probe_e2e():
                    PM_VERIFY_LAKE_BIN=str(lake), PM_VERIFY_LEAN_DIR=td,
                    PM_VERIFY_LEAN_TOOLCHAIN=pin, PM_VERIFY_PROJECT_REVISION="b" * 40,
                    PM_VERIFY_LAKE_MANIFEST_SHA256=manifest, PM_VERIFY_LEAN_MODULES="Gone,Stay",
-                   PM_VERIFY_HEARTBEAT_FILE=str(root / "heartbeat"))
+                   PM_VERIFY_HEARTBEAT_FILE=str(root / "heartbeat"),
+                   PM_VERIFY_SANDBOX=os.environ.get("PM_VERIFY_SANDBOX", "unsafe-none"))
         proc = start(addr, srv_env)
         try:
             daemon = subprocess.Popen([worker, "--service", "--poll-ms", "100"], env=env)
             try:
-                def run_job(rid, modules, comment="", expect_outage=False):
+                def run_job(rid, modules, comment="", expect_outage=False, signatures=None):
                     source = "".join(f"import {name}\n" for name in modules)
                     source += comment + "theorem goal : True := by trivial\n"
                     job = dict(schema_version=1, project_id="sample", bench_id="lean4-proof",
                                manifest_version="1", request_id=rid, work_id=rid, work_version=1,
                                delivery_id=rid, environment_id="lean436", capability="lean4:l1",
                                content_sha256=hashlib.sha256(source.encode()).hexdigest())
-                    payload = dict(request=job, source=source, signatures=["theorem goal : True"],
+                    payload = dict(request=job, source=source,
+                                   signatures=signatures or ["theorem goal : True"],
                                    allowed_imports=modules, required_modules=modules)
                     assert post(addr, "enqueue-lean", payload, submit)["status"] == "enqueued"
                     deadline = time.monotonic() + 75
@@ -608,7 +613,15 @@ def run_trusted_module_probe_e2e():
                     raise AssertionError((rid, result))
 
                 modules = ["Gone", "Stay"]
-                fault = run_job("source-env", modules, "-- @[simp]\n")
+                simp_rejected = run_job("source-simp", modules, "-- @[simp]\n")
+                assert (simp_rejected["outcome"], simp_rejected["failure_class"], simp_rejected["attempt"]) == (
+                    "failed", "proof_rejected", 1
+                ), simp_rejected
+                fault = run_job(
+                    "source-env",
+                    modules,
+                    signatures=["theorem goal : True", "theorem goal : True"],
+                )
                 assert (fault["outcome"], fault["failure_class"], fault["attempt"]) == (
                     "infra_fault", "environment", 3
                 ), fault

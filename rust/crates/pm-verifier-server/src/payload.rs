@@ -50,9 +50,14 @@ pub struct LeanPayload {
 
 impl LeanPayload {
     pub fn requires_mathlib(&self) -> bool {
-        self.allowed_imports
-            .as_ref()
-            .is_none_or(pm_verifier_contract::protocol::needs_mathlib)
+        match &self.allowed_imports {
+            Some(imports) => pm_verifier_contract::protocol::needs_mathlib_in_source(
+                &self.source,
+                imports,
+                true,
+            ),
+            None => true,
+        }
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -369,5 +374,42 @@ mod tests {
             "lean": "/bin/sh"
         });
         assert!(serde_json::from_value::<LeanPayload>(with_lean_path).is_err());
+    }
+
+    #[test]
+    fn requires_mathlib_inspects_comment_masked_source_and_missing_allowlist() {
+        let mut init_only =
+            sample_payload("init-1", "import Init\ntheorem goal : True := by trivial\n");
+        init_only.allowed_imports = Some(BTreeSet::from(["Init".into()]));
+        assert!(!init_only.requires_mathlib());
+
+        // Commented-out Mathlib import does not force Mathlib heap.
+        let mut commented = sample_payload(
+            "init-2",
+            "/- import Mathlib -/\nimport Init\ntheorem goal : True := by trivial\n",
+        );
+        commented.allowed_imports = Some(BTreeSet::from(["Init".into()]));
+        assert!(!commented.requires_mathlib());
+
+        // Real Mathlib import in source (including Basic.lean:578-585 close) forces Mathlib.
+        let mut hidden_mathlib = sample_payload(
+            "mathlib-1",
+            "/-/- -/\nimport Mathlib\n-- -/\ntheorem goal : True := by trivial\n",
+        );
+        hidden_mathlib.allowed_imports = Some(BTreeSet::from(["Init".into()]));
+        assert!(hidden_mathlib.requires_mathlib());
+
+        // Unbalanced comment or omitted allowed_imports fails closed to Mathlib=true.
+        let mut unbalanced = sample_payload(
+            "mathlib-2",
+            "/- unclosed\ntheorem goal : True := by trivial\n",
+        );
+        unbalanced.allowed_imports = Some(BTreeSet::from(["Init".into()]));
+        assert!(unbalanced.requires_mathlib());
+
+        let mut missing_allowlist =
+            sample_payload("mathlib-3", "theorem goal : True := by trivial\n");
+        missing_allowlist.allowed_imports = None;
+        assert!(missing_allowlist.requires_mathlib());
     }
 }

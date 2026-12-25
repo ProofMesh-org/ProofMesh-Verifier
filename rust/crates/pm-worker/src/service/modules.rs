@@ -3,10 +3,11 @@ use super::{
     plan::{LocalLeanConfig, MATHLIB_LEAN_MEMORY_MB},
     ServiceError,
 };
-use pm_executor::{verification::Verifier, Limits, TrustedBaseline};
+use pm_executor::{verification::Verifier, Limits, SandboxPolicy, TrustedBaseline};
 use pm_verifier_contract::lean::valid_module_name;
 use std::{
     collections::BTreeSet,
+    path::Path,
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
@@ -53,9 +54,20 @@ pub(super) struct Measurement {
     pub(super) retry: Vec<String>,
 }
 
+#[cfg(test)]
 pub(super) fn measure(
     local: &LocalLeanConfig,
     configured: &[String],
+    stop: &AtomicBool,
+) -> Measurement {
+    measure_with_options(local, configured, None, &SandboxPolicy::default(), stop)
+}
+
+pub(super) fn measure_with_options(
+    local: &LocalLeanConfig,
+    configured: &[String],
+    workspace_lock: Option<&Path>,
+    sandbox: &SandboxPolicy,
     stop: &AtomicBool,
 ) -> Measurement {
     let baseline = TrustedBaseline {
@@ -68,7 +80,8 @@ pub(super) fn measure(
     }
     let start = Instant::now();
 
-    let lock = local.directory.join(".workspace.lock");
+    let default_lock = local.directory.join(".workspace.lock");
+    let lock = workspace_lock.unwrap_or(&default_lock);
     let mut result = Measurement::default();
     for (index, name) in configured.iter().enumerate() {
         if stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -91,7 +104,7 @@ pub(super) fn measure(
             lean: &local.lean,
             lake: local.lake.as_deref(),
             directory: &local.directory,
-            workspace_lock: &lock,
+            workspace_lock: lock,
             baseline,
             memory_mb: if needs_mathlib(name) {
                 local.memory_mb.max(MATHLIB_LEAN_MEMORY_MB)
@@ -104,6 +117,7 @@ pub(super) fn measure(
                 output_bytes: 65_536,
                 address_space_bytes: pm_executor::UNLIMITED_ADDRESS_SPACE,
             },
+            sandbox: sandbox.clone(),
         };
         match verifier.check_environment(&[name.as_str()], stop) {
             Ok(_) => {
@@ -123,12 +137,15 @@ pub(super) fn measure(
 pub(super) fn measure_until_shutdown(
     local: &LocalLeanConfig,
     configured: &[String],
+    workspace_lock: Option<&Path>,
+    sandbox: &SandboxPolicy,
     shutdown: &super::ShutdownControl,
     heartbeat: &std::path::Path,
 ) -> Measurement {
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let task = scope.spawn(|| measure(local, configured, &stop));
+        let task =
+            scope.spawn(|| measure_with_options(local, configured, workspace_lock, sandbox, &stop));
         let mut last_heartbeat = Instant::now();
         while !task.is_finished() {
             if last_heartbeat.elapsed() >= Duration::from_secs(15) {

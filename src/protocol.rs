@@ -15,6 +15,34 @@ pub fn needs_mathlib<'a>(imports: impl IntoIterator<Item = &'a String>) -> bool 
         .any(|name| name == "Mathlib" || name.starts_with("Mathlib."))
 }
 
+/// Conservative Mathlib detection over both declared imports and comment-masked
+/// Lean source. Callers with missing metadata or unbalanced comments assume Mathlib.
+pub fn needs_mathlib_in_source<'a>(
+    source: &str,
+    imports: impl IntoIterator<Item = &'a String>,
+    metadata_known: bool,
+) -> bool {
+    if !metadata_known {
+        return true;
+    }
+    if needs_mathlib(imports) {
+        return true;
+    }
+    let Some(visible) = crate::lean::mask_comments(source) else {
+        // An invalid source must never be admitted with an understated heap.
+        return true;
+    };
+    visible.lines().any(|line| {
+        let line = line.trim_start();
+        line.strip_prefix("import")
+            .and_then(|rest| rest.strip_prefix([' ', '\t']))
+            .is_some_and(|rest| {
+                rest.split_whitespace()
+                    .any(|name| name == "Mathlib" || name.starts_with("Mathlib."))
+            })
+    })
+}
+
 pub const SCHEMA_VERSION: u8 = 1;
 pub const MAX_IDENTIFIER_LEN: usize = 128;
 pub const MAX_PREVIEW_BYTES: usize = 16_384;
@@ -379,5 +407,29 @@ impl Receipt {
             && self.capability == req.capability
             && self.environment_id == req.environment_id
             && self.content_sha256 == req.content_sha256
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_mathlib_in_source;
+
+    #[test]
+    fn needs_mathlib_in_source_uses_canonical_comment_masker() {
+        let empty: [&String; 0] = [];
+        assert!(needs_mathlib_in_source("theorem x : True := trivial", empty, false));
+        assert!(needs_mathlib_in_source(
+            "/-/- -/\nimport Mathlib\n-- -/\ntheorem x : True := trivial",
+            empty,
+            true
+        ));
+        assert!(!needs_mathlib_in_source(
+            "/- import Mathlib -/\nimport Init\ntheorem x : True := trivial",
+            empty,
+            true
+        ));
+        assert!(needs_mathlib_in_source("/- unbalanced import Init", empty, true));
+        let mathlib = "Mathlib.Data.Nat.Basic".to_owned();
+        assert!(needs_mathlib_in_source("theorem x : True := trivial", [&mathlib], true));
     }
 }

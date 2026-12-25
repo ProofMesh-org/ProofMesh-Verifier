@@ -133,6 +133,8 @@ pub struct WorkerState {
     pub synthetic_retry_until: u64,
     pub synthetic_excluded_config: Option<String>,
     pub compat: Option<CompatBinding>,
+    /// Verified Lean modules last advertised by this worker on `/v1/resource-claim`.
+    pub verified_modules: BTreeSet<String>,
 }
 
 impl WorkerState {
@@ -240,6 +242,14 @@ impl WorkerRegistry {
             {
                 w.ready = false;
                 w.trusted_ready = false;
+                w.verified_modules.clear();
+            }
+            if (w.is_static
+                && w.last_seen > 0
+                && now.saturating_sub(w.last_seen) >= WORKER_ONLINE_WINDOW_SECS)
+                || (w.capacity_config_id.is_some() && w.capacity_expires_at <= now)
+            {
+                w.verified_modules.clear();
             }
         }
         self.workers.retain(|_, w| {
@@ -436,6 +446,7 @@ impl WorkerRegistry {
         let mut busy_slots = 0u64;
         let mut total_slots = 0u64;
         let mut seen_ids = BTreeSet::new();
+        let empty_modules: BTreeSet<String> = BTreeSet::new();
         let backend = capability_backend(cap);
 
         for (wid, w) in &self.workers {
@@ -543,6 +554,7 @@ impl WorkerRegistry {
                 "capacity_expires_at": capacity_reported.then_some(w.capacity_expires_at),
                 "config_id": w.capacity_config_id,
                 "mathlib": capacity_reported.then_some(w.capacity_mathlib),
+                "verified_modules": if trusted_dispatch { &w.verified_modules } else { &empty_modules },
                 "jobs_completed": w.jobs_completed,
                 "jobs_failed": w.jobs_failed,
                 "verification_checks": w.verification_checks,
@@ -596,6 +608,7 @@ impl WorkerRegistry {
                 "cooldown_reason": Value::Null,
                 "quarantined": true,
                 "quarantine_reason": rec.reason,
+                "verified_modules": [],
                 "last_seen": rec.detected_at,
             }));
         }

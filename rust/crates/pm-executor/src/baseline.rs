@@ -63,8 +63,17 @@ impl TrustedBaseline<'_> {
         self.check_version(dir, true).map(|_| ())
     }
 
+    /// Used exclusively by standalone `run_baseline_probe` where an absent
+    /// `.proofmesh-revision` marker remains permitted.
     pub(crate) fn checked_version(&self, dir: &Path) -> Result<&str, &'static str> {
         self.check_version(dir, false)
+    }
+
+    /// Strict baseline check for deployed verifiers (`Verifier`, `overlay`,
+    /// `certificate`): requires a matching published `.proofmesh-revision`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn checked_deployed_version(&self, dir: &Path) -> Result<&str, &'static str> {
+        self.check_version(dir, true)
     }
 
     fn check_version(&self, dir: &Path, require_revision: bool) -> Result<&str, &'static str> {

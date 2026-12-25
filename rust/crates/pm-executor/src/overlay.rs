@@ -88,6 +88,10 @@ pub struct Prepared {
     root: PathBuf,
 }
 impl Prepared {
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub(crate) fn path_for(&self, v: &Verifier<'_>) -> Option<&OsStr> {
         (runtime(v)? == self.runtime
             && private(&self.root)
@@ -254,6 +258,25 @@ impl<'a> Budget<'a> {
                 path,
                 sysroot: None,
             },
+            &[],
+        )
+    }
+
+    pub(crate) fn invoke_writable(
+        &mut self,
+        program: &Path,
+        args: &[&OsStr],
+        path: Option<&OsStr>,
+        writable_binds: &[&Path],
+    ) -> Result<Vec<u8>> {
+        self.invoke_with_env(
+            program,
+            args,
+            crate::LeanEnv {
+                path,
+                sysroot: None,
+            },
+            writable_binds,
         )
     }
 
@@ -262,13 +285,20 @@ impl<'a> Budget<'a> {
         program: &Path,
         args: &[&OsStr],
         env: crate::LeanEnv<'_>,
+        writable_binds: &[&Path],
     ) -> Result<Vec<u8>> {
         let out = crate::run_with_lean_env(
             program,
             args,
             self.v.directory,
             b"",
-            self.limits()?,
+            &crate::RunOptions {
+                limits: self.limits()?,
+                sandbox: &self.v.sandbox,
+                readonly_stdin: false,
+                writable_binds,
+                ro_binds: &[],
+            },
             self.stop,
             env,
         )
@@ -314,7 +344,7 @@ pub fn prepare(
     let _reader = budget.lock(v.workspace_lock, false)?;
     let version = v
         .baseline
-        .checked_version(v.directory)
+        .checked_deployed_version(v.directory)
         .map_err(|_| EnvFault)?;
     let mut static_names = BTreeSet::new();
     for item in inventory.required_builds {
@@ -414,7 +444,7 @@ pub fn prepare(
                 object.as_os_str(),
                 source.as_os_str(),
             ]);
-            budget.invoke(v.lean, &argv, Some(&search))?;
+            budget.invoke_writable(v.lean, &argv, Some(&search), &[root])?;
             if object.canonicalize().as_ref().ok() != Some(&object)
                 || !object
                     .symlink_metadata()

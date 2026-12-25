@@ -289,6 +289,8 @@ struct ServiceConfig {
     environment: Option<String>,
     plans: Option<PathBuf>,
     local_lean: Option<LocalLeanConfig>,
+    workspace_lock: Option<PathBuf>,
+    sandbox: pm_executor::SandboxPolicy,
     verified_modules: std::sync::Mutex<BTreeSet<String>>,
     pending_modules: Mutex<Vec<String>>,
     specialized: Option<lanes::Specialized>,
@@ -387,6 +389,15 @@ impl ServiceConfig {
             }
         }
         let local_lean = parse_local_lean_config(optional_env_var)?;
+        if let Some(ref local) = local_lean {
+            pm_executor::TrustedBaseline {
+                lean_toolchain: &local.toolchain,
+                lake_manifest_sha256: &local.manifest_sha256,
+                project_revision: &local.revision,
+            }
+            .validate_deployed(&local.directory)
+            .map_err(ServiceError::Config)?;
+        }
         let configured_modules =
             modules::parse(optional_env_var("PM_VERIFY_LEAN_MODULES")?.as_deref())?;
         if !configured_modules.is_empty() {
@@ -407,6 +418,14 @@ impl ServiceConfig {
             local_lean.as_ref(),
             optional_env_var,
         )?;
+        let is_build_lane = specialized.as_ref().is_some_and(|s| s.lane.is_build());
+        let workspace_lock = parse_workspace_lock(
+            optional_env_var("PM_VERIFY_WORKSPACE_LOCK")?,
+            is_build_lane,
+        )?;
+        let sandbox_mode =
+            parse_sandbox_mode(optional_env_var("PM_VERIFY_SANDBOX")?.as_deref())?;
+        let sandbox = resolve_sandbox_policy(sandbox_mode)?;
         if plans.is_none() && local_lean.is_none() {
             return Err(ServiceError::Config(
                 "PM_VERIFY_PLANS or complete PM_VERIFY_LEAN_* baseline required",
@@ -511,6 +530,8 @@ impl ServiceConfig {
             environment,
             plans,
             local_lean,
+            workspace_lock,
+            sandbox,
             verified_modules: std::sync::Mutex::new(BTreeSet::new()),
             pending_modules: Mutex::new(configured_modules.into_iter().collect()),
             specialized,
@@ -649,6 +670,132 @@ fn optional_env_var(name: &'static str) -> Result<Option<String>, ServiceError> 
         Ok(v) if v.is_empty() => Ok(None),
         Ok(v) => Ok(Some(v)),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SandboxMode {
+    Auto,
+    Bwrap,
+    External,
+    UnsafeNone,
+}
+
+fn parse_sandbox_mode(raw: Option<&str>) -> Result<SandboxMode, ServiceError> {
+    match raw {
+        None | Some("auto") => Ok(SandboxMode::Auto),
+        Some("bwrap") => Ok(SandboxMode::Bwrap),
+        Some("external") => Ok(SandboxMode::External),
+        Some("unsafe-none") => Ok(SandboxMode::UnsafeNone),
+        Some(_) => Err(ServiceError::Config(
+            "invalid PM_VERIFY_SANDBOX (expected auto|bwrap|external|unsafe-none)",
+        )),
+    }
+}
+
+fn resolve_sandbox_policy_with(
+    mode: SandboxMode,
+    external_isolated: bool,
+    bwrap_probe: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<pm_executor::SandboxPolicy, ServiceError> {
+    match mode {
+        SandboxMode::Auto => {
+            if external_isolated {
+                return Ok(pm_executor::SandboxPolicy::Direct {
+                    readonly_stdin: true,
+                });
+            }
+            match bwrap_probe() {
+                Ok(bwrap_bin) => Ok(pm_executor::SandboxPolicy::Bubblewrap {
+                    bwrap_bin,
+                    readonly_stdin: true,
+                }),
+                Err(reason) => {
+                    eprintln!(
+                        concat!(
+                            "verifier service error: PM_VERIFY_SANDBOX=auto fail-closed: ",
+                            "no external isolation detected and bwrap probe failed ({})"
+                        ),
+                        reason
+                    );
+                    Err(ServiceError::Config(concat!(
+                        "no OS sandbox available (container/systemd external isolation or ",
+                        "working bwrap required; set PM_VERIFY_SANDBOX=unsafe-none only for ",
+                        "trusted local testing)"
+                    )))
+                }
+            }
+        }
+        SandboxMode::Bwrap => match bwrap_probe() {
+            Ok(bwrap_bin) => Ok(pm_executor::SandboxPolicy::Bubblewrap {
+                bwrap_bin,
+                readonly_stdin: true,
+            }),
+            Err(reason) => {
+                eprintln!("verifier service error: PM_VERIFY_SANDBOX=bwrap failed: {reason}");
+                Err(ServiceError::Config(
+                    "PM_VERIFY_SANDBOX=bwrap requires a working bwrap binary",
+                ))
+            }
+        },
+        SandboxMode::External => {
+            if external_isolated {
+                Ok(pm_executor::SandboxPolicy::Direct {
+                    readonly_stdin: true,
+                })
+            } else {
+                Err(ServiceError::Config(concat!(
+                    "PM_VERIFY_SANDBOX=external requires external isolation ",
+                    "(NoNewPrivs=1, zero CapEff, and container or zero CapBnd)"
+                )))
+            }
+        }
+        SandboxMode::UnsafeNone => {
+            eprintln!(concat!(
+                "verifier service warning: PM_VERIFY_SANDBOX=unsafe-none selected; ",
+                "running without container/bwrap isolation"
+            ));
+            Ok(pm_executor::SandboxPolicy::Direct {
+                readonly_stdin: false,
+            })
+        }
+    }
+}
+
+fn resolve_sandbox_policy(mode: SandboxMode) -> Result<pm_executor::SandboxPolicy, ServiceError> {
+    let external = pm_executor::detect_external_isolation();
+    resolve_sandbox_policy_with(mode, external, || {
+        let bin = pm_executor::default_bwrap_path().ok_or_else(|| {
+            "bwrap binary not found in /usr/bin, /bin, or /usr/local/bin".to_owned()
+        })?;
+        pm_executor::probe_bwrap(&bin)?;
+        Ok(bin)
+    })
+}
+
+fn parse_workspace_lock(
+    raw: Option<String>,
+    is_build_lane: bool,
+) -> Result<Option<PathBuf>, ServiceError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if is_build_lane {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_WORKSPACE_LOCK is not allowed on build lanes",
+        ));
+    }
+    let path = PathBuf::from(val);
+    if !is_safe_abs_path(&path) {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_WORKSPACE_LOCK must be an absolute path without parent traversal",
+        ));
+    }
+    if path.file_name().is_none() || path.parent().is_none_or(|p| !p.is_dir()) {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_WORKSPACE_LOCK must point inside an existing directory",
+        ));
+    }
+    Ok(Some(path))
 }
 
 fn is_lower_hex(value: &str, len: usize) -> bool {
@@ -1708,8 +1855,14 @@ fn tick(
         if configured.is_empty() {
             break (reservation, budget, minimum);
         }
-        let result =
-            modules::measure_until_shutdown(local, &configured, shutdown, &cfg.heartbeat_file);
+        let result = modules::measure_until_shutdown(
+            local,
+            &configured,
+            cfg.workspace_lock.as_deref(),
+            &cfg.sandbox,
+            shutdown,
+            &cfg.heartbeat_file,
+        );
         if shutdown.phase() != ShutdownPhase::Running {
             return Ok(TickOutcome::Stopped);
         }

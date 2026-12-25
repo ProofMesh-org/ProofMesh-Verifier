@@ -361,6 +361,7 @@ fn check_required(
                 timeout,
                 ..verifier.limits
             },
+            sandbox: verifier.sandbox.clone(),
         };
         probe
             .check_environment_diagnostic(chunk, stop)
@@ -417,11 +418,15 @@ impl DispatchOutcome {
 }
 
 fn execute_lean(plan: &LeanPlan, cfg: &ServiceConfig, cancel: &AtomicBool) -> DispatchOutcome {
+    let lock_path = cfg
+        .workspace_lock
+        .clone()
+        .unwrap_or_else(|| plan.directory.join(".workspace.lock"));
     let verifier = Verifier {
         lean: &plan.lean,
         lake: plan.lake.as_deref(),
         directory: &plan.directory,
-        workspace_lock: &plan.directory.join(".workspace.lock"),
+        workspace_lock: &lock_path,
         baseline: TrustedBaseline {
             lean_toolchain: &plan.toolchain,
             lake_manifest_sha256: &plan.manifest_sha256,
@@ -434,6 +439,7 @@ fn execute_lean(plan: &LeanPlan, cfg: &ServiceConfig, cancel: &AtomicBool) -> Di
             output_bytes: 65_536,
             address_space_bytes: pm_executor::UNLIMITED_ADDRESS_SPACE,
         },
+        sandbox: cfg.sandbox.clone(),
     };
     let required: Vec<&str> = plan.required_modules.iter().map(String::as_str).collect();
     if let Err((class, withdraw_modules)) = check_required(&verifier, &required, cancel) {

@@ -680,6 +680,11 @@ pub async fn claim_once_for_worker(
         if generation.is_some_and(|g| !w.accepts_generation(g, t)) {
             return Ok(None);
         }
+        if resource_config.is_some() {
+            w.verified_modules = modules.clone();
+        } else {
+            w.verified_modules.clear();
+        }
         if let Some(name) = metadata.display_name {
             w.display_name = name;
         }
@@ -812,10 +817,11 @@ pub async fn claim_once_for_worker(
                         {
                             return false;
                         }
-                        if let Some((_, false, _)) = trusted_resource_config {
+                        if c.cap.starts_with("lean4:")
+                            && matches!(trusted_resource_config, Some((_, false, _)))
+                        {
                             match c.payloads.load_for_job(job) {
                                 Ok(Some(payload)) if !payload.requires_mathlib() => {}
-                                Ok(None) => {}
                                 _ => return false,
                             }
                         }
@@ -1942,6 +1948,7 @@ async fn handle_synthetic_complete(
                         w.ready = false;
                         w.trusted_ready = false;
                         w.trusted = false;
+                        w.verified_modules.clear();
                     }
                 }
                 eprintln!(

@@ -1,6 +1,11 @@
 //! Local subprocess execution for trusted compiler invocations. No network or Host policy.
 use std::{
-    ffi::OsStr, io, path::Path, process::ExitStatus, sync::atomic::AtomicBool, time::Duration,
+    ffi::OsStr,
+    io,
+    path::{Path, PathBuf},
+    process::ExitStatus,
+    sync::atomic::AtomicBool,
+    time::Duration,
 };
 
 mod baseline;
@@ -42,6 +47,128 @@ pub struct Limits {
     pub address_space_bytes: u64,
 }
 
+/// Subprocess OS isolation policy for Lean/Lake/toolkit invocations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxPolicy {
+    /// Execute directly with unconditional Linux `pre_exec` hardening
+    /// (`PR_SET_PDEATHSIG`, `PR_SET_NO_NEW_PRIVS`, `RLIMIT_CORE=0`).
+    /// When `readonly_stdin` is true, direct `lean --stdin` probes (`lake.is_none()`)
+    /// additionally enforce `RLIMIT_FSIZE=0`.
+    Direct { readonly_stdin: bool },
+    /// Wrap execution in `bubblewrap` (`bwrap`) with user/net/pid/ipc/uts
+    /// namespaces, read-only rootfs (`--ro-bind / /`), `/dev`, `/proc`, and
+    /// private `/tmp`. Writable bind mounts are granted only for Lake builds,
+    /// overlay caches, and certificate/preflight scratch directories.
+    Bubblewrap {
+        bwrap_bin: PathBuf,
+        readonly_stdin: bool,
+    },
+}
+
+impl Default for SandboxPolicy {
+    fn default() -> Self {
+        Self::Direct {
+            readonly_stdin: false,
+        }
+    }
+}
+
+impl SandboxPolicy {
+    pub fn readonly_stdin(&self) -> bool {
+        match self {
+            Self::Direct { readonly_stdin } | Self::Bubblewrap { readonly_stdin, .. } => {
+                *readonly_stdin
+            }
+        }
+    }
+}
+
+/// Execution options pairing resource [`Limits`] with an OS [`SandboxPolicy`]
+/// and per-invocation bind/write permissions.
+#[derive(Debug, Clone)]
+pub struct RunOptions<'a> {
+    pub limits: Limits,
+    pub sandbox: &'a SandboxPolicy,
+    pub readonly_stdin: bool,
+    pub writable_binds: &'a [&'a Path],
+    pub ro_binds: &'a [&'a Path],
+}
+
+/// Pure helper parsing `/proc/self/status` fields to verify external OS
+/// isolation: `NoNewPrivs: 1` and zero effective capabilities inside either
+/// a container (`/.dockerenv` or `/run/.containerenv`) or a hardened unit
+/// with an empty capability bounding set (`CapBnd: 0000000000000000`).
+pub fn parse_external_isolation_status(status: &str, in_container: bool) -> bool {
+    let mut no_new_privs = false;
+    let mut cap_eff_zero = false;
+    let mut cap_bnd_zero = false;
+    for line in status.lines() {
+        if let Some(val) = line.strip_prefix("NoNewPrivs:") {
+            no_new_privs = val.trim() == "1";
+        } else if let Some(val) = line.strip_prefix("CapEff:") {
+            cap_eff_zero = val.trim() == "0000000000000000";
+        } else if let Some(val) = line.strip_prefix("CapBnd:") {
+            cap_bnd_zero = val.trim() == "0000000000000000";
+        }
+    }
+    no_new_privs && cap_eff_zero && (in_container || cap_bnd_zero)
+}
+
+/// Detect whether the current process already runs inside an externally
+/// isolated container or hardened systemd unit.
+pub fn detect_external_isolation() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+            return false;
+        };
+        let in_container =
+            Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
+        parse_external_isolation_status(&status, in_container)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Locate a trusted system `bwrap` binary in standard absolute paths.
+pub fn default_bwrap_path() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for candidate in ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"] {
+            let path = Path::new(candidate);
+            if path
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            {
+                return Some(path.to_path_buf());
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Verify that `bwrap_bin` can create unprivileged namespaces and a read-only
+/// rootfs. Returns an actionable diagnostic (including Ubuntu 24.04 AppArmor
+/// `apparmor_restrict_unprivileged_userns` guidance) on failure.
+pub fn probe_bwrap(bwrap_bin: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::probe_bwrap(bwrap_bin)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = bwrap_bin;
+        Err("bubblewrap sandboxing requires Linux".into())
+    }
+}
+
 #[derive(Debug)]
 pub enum Termination {
     Exited(ExitStatus),
@@ -67,27 +194,41 @@ pub fn run(
     limits: Limits,
     cancelled: &AtomicBool,
 ) -> io::Result<Output> {
-    run_with_path(program, args, directory, input, limits, cancelled, None)
+    let sandbox = SandboxPolicy::default();
+    run_with_options(
+        program,
+        args,
+        directory,
+        input,
+        &RunOptions {
+            limits,
+            sandbox: &sandbox,
+            readonly_stdin: false,
+            writable_binds: &[],
+            ro_binds: &[],
+        },
+        cancelled,
+    )
 }
 
-fn run_with_path(
+/// Run an absolute executable under an explicit [`RunOptions`] sandbox configuration.
+pub fn run_with_options(
     program: &Path,
     args: &[&OsStr],
     directory: &Path,
     input: &[u8],
-    limits: Limits,
+    options: &RunOptions<'_>,
     cancelled: &AtomicBool,
-    lean_path: Option<&OsStr>,
 ) -> io::Result<Output> {
     run_with_lean_env(
         program,
         args,
         directory,
         input,
-        limits,
+        options,
         cancelled,
         LeanEnv {
-            path: lean_path,
+            path: None,
             sysroot: None,
         },
     )
@@ -95,34 +236,45 @@ fn run_with_path(
 
 /// Explicit allowlist, independent of the service process environment.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-struct LeanEnv<'a> {
-    path: Option<&'a OsStr>,
-    sysroot: Option<&'a Path>,
+pub(crate) struct LeanEnv<'a> {
+    pub(crate) path: Option<&'a OsStr>,
+    pub(crate) sysroot: Option<&'a Path>,
 }
 
-fn run_with_lean_env(
+pub(crate) fn run_with_lean_env(
     program: &Path,
     args: &[&OsStr],
     directory: &Path,
     input: &[u8],
-    limits: Limits,
+    options: &RunOptions<'_>,
     cancelled: &AtomicBool,
     env: LeanEnv<'_>,
 ) -> io::Result<Output> {
+    let limits = options.limits;
     if !program.is_absolute()
         || !directory.is_absolute()
         || limits.timeout.is_zero()
         || limits.output_bytes == 0
         || limits.address_space_bytes == 0
+        || options.writable_binds.iter().any(|p| !p.is_absolute())
+        || options.ro_binds.iter().any(|p| !p.is_absolute())
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "absolute paths and positive limits required",
         ));
     }
+    if let SandboxPolicy::Bubblewrap { bwrap_bin, .. } = options.sandbox {
+        if !bwrap_bin.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "absolute bwrap path required",
+            ));
+        }
+    }
     #[cfg(target_os = "linux")]
     {
-        linux::run(program, args, directory, input, limits, cancelled, env)
+        linux::run(program, args, directory, input, options, cancelled, env)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -324,5 +476,48 @@ mod workspace_tests {
         drop(lock(false).unwrap());
         drop(reader);
         drop(lock(true).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod sandbox_tests {
+    use super::*;
+
+    #[test]
+    fn external_isolation_detection_matches_container_and_systemd_contracts() {
+        let docker_hardened = concat!(
+            "Name:\tpm-worker\n",
+            "NoNewPrivs:\t1\n",
+            "CapEff:\t0000000000000000\n",
+            "CapBnd:\t00000000a80425fb\n",
+        );
+        assert!(parse_external_isolation_status(docker_hardened, true));
+        assert!(!parse_external_isolation_status(docker_hardened, false));
+
+        let systemd_hardened = concat!(
+            "Name:\tpm-worker\n",
+            "NoNewPrivs:\t1\n",
+            "CapEff:\t0000000000000000\n",
+            "CapBnd:\t0000000000000000\n",
+        );
+        assert!(parse_external_isolation_status(systemd_hardened, false));
+        assert!(parse_external_isolation_status(systemd_hardened, true));
+
+        let unhardened_host = concat!(
+            "Name:\tpm-worker\n",
+            "NoNewPrivs:\t0\n",
+            "CapEff:\t0000000000000000\n",
+            "CapBnd:\t0000000000000000\n",
+        );
+        assert!(!parse_external_isolation_status(unhardened_host, false));
+        assert!(!parse_external_isolation_status(unhardened_host, true));
+
+        let privileged_container = concat!(
+            "Name:\tpm-worker\n",
+            "NoNewPrivs:\t1\n",
+            "CapEff:\t0000000000000001\n",
+            "CapBnd:\t0000000000000000\n",
+        );
+        assert!(!parse_external_isolation_status(privileged_container, true));
     }
 }

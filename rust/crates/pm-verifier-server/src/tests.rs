@@ -2690,7 +2690,9 @@ async fn resource_and_module_filters_apply_together_before_lease() {
 }
 
 #[tokio::test]
-async fn legacy_local_job_without_sidecar_can_use_non_mathlib_capacity() {
+async fn missing_sidecar_blocks_non_mathlib_on_lean_cap_but_allows_runner_cap() {
+    // 1. On a `lean4:*` queue, missing sidecar conservatively assumes Mathlib:
+    //    `mathlib: false` gets `null`, while `mathlib: true` claims cleanly.
     let td = tempfile::tempdir().unwrap();
     let router = build_router(static_test_app(td.path(), KEY_V1, None));
     let (code, _, _) = send_json(
@@ -2702,13 +2704,49 @@ async fn legacy_local_job_without_sidecar_can_use_non_mathlib_capacity() {
     )
     .await;
     assert_eq!(code, Code::OK);
-    let report = json!({"protocol":1,"available_slots":1,"reason":"ready","config_id":"no-mathlib-1","mathlib":false});
+    let no_mathlib = json!({
+        "protocol": 1,
+        "available_slots": 1,
+        "reason": "ready",
+        "config_id": "no-mathlib-1",
+        "mathlib": false
+    });
     let (code, _, _) = send_json(
         &router,
         Method::POST,
         "/v1/capacity",
         Some(WORKER_TOKEN),
-        Some(report),
+        Some(no_mathlib),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, blocked) = send_json(
+        &router,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(WORKER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(
+        blocked.is_null(),
+        "lean4:* job without sidecar must not dispatch to mathlib:false worker"
+    );
+
+    let with_mathlib = json!({
+        "protocol": 1,
+        "available_slots": 1,
+        "reason": "ready",
+        "config_id": "with-mathlib-1",
+        "mathlib": true
+    });
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(with_mathlib),
     )
     .await;
     assert_eq!(code, Code::OK);
@@ -2722,6 +2760,277 @@ async fn legacy_local_job_without_sidecar_can_use_non_mathlib_capacity() {
     .await;
     assert_eq!(code, Code::OK);
     assert_eq!(claim["request"]["request_id"], "local-no-sidecar");
+
+    // 2. On a non-Lean runner capability (`lab725:holdout-check`), `mathlib: false`
+    //    workers MUST NOT be starved by missing Lean sidecars (X02 SEAM-01).
+    let runner_td = tempfile::tempdir().unwrap();
+    let mut runner_cfg = static_test_app(runner_td.path(), KEY_V1, None);
+    {
+        let cfg_mut = Arc::get_mut(&mut runner_cfg).unwrap();
+        cfg_mut.cap = "lab725:holdout-check".into();
+        cfg_mut.environment = "runner-v1".into();
+    }
+    let runner_router = build_router(runner_cfg);
+    let mut runner_job = sample_job("runner-no-lean-sidecar", 'b');
+    runner_job["bench_id"] = json!("parity-725");
+    runner_job["capability"] = json!("lab725:holdout-check");
+    runner_job["environment_id"] = json!("runner-v1");
+    let (code, _, _) = send_json(
+        &runner_router,
+        Method::POST,
+        "/v1/enqueue",
+        Some(HOST_TOKEN),
+        Some(runner_job),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let runner_cap = json!({
+        "protocol": 1,
+        "available_slots": 1,
+        "reason": "ready",
+        "config_id": "runner-nomath-1",
+        "mathlib": false
+    });
+    let (code, _, _) = send_json(
+        &runner_router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        Some(runner_cap),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    let (code, _, runner_claim) = send_json(
+        &runner_router,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(WORKER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(
+        runner_claim["request"]["request_id"],
+        "runner-no-lean-sidecar"
+    );
+}
+
+#[tokio::test]
+async fn verified_modules_surface_in_stats_and_clear_on_expiry_or_absence() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = static_test_app(td.path(), KEY_V1, None);
+    let router = build_router(cfg.clone());
+    let ready = json!({
+        "protocol": 1,
+        "available_slots": 1,
+        "reason": "ready",
+        "config_id": "mods-1",
+        "mathlib": true
+    });
+
+    // 1. Advertise modules via /v1/resource-claim -> surfaced in /v1/stats.
+    assert_eq!(
+        send_json(
+            &router,
+            Method::POST,
+            "/v1/capacity",
+            Some(WORKER_TOKEN),
+            Some(ready.clone()),
+        )
+        .await
+        .0,
+        Code::OK
+    );
+    let headers = module_headers("worker-1", "ResearchSupport.GRH,Mathlib");
+    assert_eq!(
+        send_req(
+            &router,
+            Method::POST,
+            "/v1/resource-claim",
+            Some(WORKER_TOKEN),
+            &headers,
+            None,
+        )
+        .await
+        .0,
+        Code::OK
+    );
+    let (code, _, stats) =
+        send_json(&router, Method::GET, "/v1/stats", Some(HOST_TOKEN), None).await;
+    assert_eq!(code, Code::OK);
+    let row = stats["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker_id"] == "worker-1")
+        .unwrap();
+    assert_eq!(
+        row["verified_modules"],
+        json!(["Mathlib", "ResearchSupport.GRH"])
+    );
+
+    // 2. Capacity expiry clears verified_modules in /v1/stats.
+    cfg.registry
+        .lock()
+        .unwrap()
+        .workers
+        .get_mut("worker-1")
+        .unwrap()
+        .capacity_expires_at = 0;
+    let (code, _, stats_expired) =
+        send_json(&router, Method::GET, "/v1/stats", Some(HOST_TOKEN), None).await;
+    assert_eq!(code, Code::OK);
+    let row_expired = stats_expired["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker_id"] == "worker-1")
+        .unwrap();
+    assert_eq!(row_expired["verified_modules"], json!([]));
+
+    // 3. Re-advertising then sending a claim without module header clears them.
+    assert_eq!(
+        send_json(
+            &router,
+            Method::POST,
+            "/v1/capacity",
+            Some(WORKER_TOKEN),
+            Some(ready.clone()),
+        )
+        .await
+        .0,
+        Code::OK
+    );
+    assert_eq!(
+        send_req(
+            &router,
+            Method::POST,
+            "/v1/resource-claim",
+            Some(WORKER_TOKEN),
+            &headers,
+            None,
+        )
+        .await
+        .0,
+        Code::OK
+    );
+    assert_eq!(
+        send_json(
+            &router,
+            Method::POST,
+            "/v1/capacity",
+            Some(WORKER_TOKEN),
+            Some(ready),
+        )
+        .await
+        .0,
+        Code::OK
+    );
+    assert_eq!(
+        send_json(
+            &router,
+            Method::POST,
+            "/v1/resource-claim",
+            Some(WORKER_TOKEN),
+            None,
+        )
+        .await
+        .0,
+        Code::OK
+    );
+    let (code, _, stats_cleared) =
+        send_json(&router, Method::GET, "/v1/stats", Some(HOST_TOKEN), None).await;
+    assert_eq!(code, Code::OK);
+    let row_cleared = stats_cleared["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["worker_id"] == "worker-1")
+        .unwrap();
+    assert_eq!(row_cleared["verified_modules"], json!([]));
+}
+
+#[tokio::test]
+async fn source_mathlib_import_blocks_non_mathlib_worker_even_when_allowlist_omits_mathlib() {
+    let td = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(td.path(), KEY_V1, None));
+    let mut payload = sample_lean_payload(
+        "hidden-mathlib-src",
+        "lean4:l1",
+        "/-/- -/\nimport Mathlib\n-- -/\ntheorem goal : True := by trivial\n",
+        false,
+        None,
+    );
+    payload["allowed_imports"] = json!(["Init"]);
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let no_mathlib = json!({
+        "protocol": 1,
+        "available_slots": 1,
+        "reason": "ready",
+        "config_id": "nomath-src-1",
+        "mathlib": false
+    });
+    assert_eq!(
+        send_json(
+            &router,
+            Method::POST,
+            "/v1/capacity",
+            Some(WORKER_TOKEN),
+            Some(no_mathlib),
+        )
+        .await
+        .0,
+        Code::OK
+    );
+    let (code, _, blocked) = send_json(
+        &router,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(WORKER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(blocked.is_null());
+
+    let with_mathlib = json!({
+        "protocol": 1,
+        "available_slots": 1,
+        "reason": "ready",
+        "config_id": "math-src-1",
+        "mathlib": true
+    });
+    assert_eq!(
+        send_json(
+            &router,
+            Method::POST,
+            "/v1/capacity",
+            Some(WORKER_TOKEN),
+            Some(with_mathlib),
+        )
+        .await
+        .0,
+        Code::OK
+    );
+    let (code, _, claim) = send_json(
+        &router,
+        Method::POST,
+        "/v1/resource-claim",
+        Some(WORKER_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(claim["request"]["request_id"], "hidden-mathlib-src");
 }
 
 #[tokio::test]

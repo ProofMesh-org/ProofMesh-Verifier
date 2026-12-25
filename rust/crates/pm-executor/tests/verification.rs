@@ -38,6 +38,7 @@ fn verifier<'a>(directory: &'a Path, lean: &'a Path, lock: &'a Path, sha: &'a st
         },
         memory_mb: 512,
         threads: 1,
+        sandbox: Default::default(),
     }
 }
 #[test]
@@ -47,6 +48,11 @@ fn audit_every_target_and_release_workspace_on_interrupt() {
     let lock = dir.join("workspace.lock");
     fs::write(dir.join("lean-toolchain"), PIN).unwrap();
     fs::write(dir.join("lake-manifest.json"), "{}").unwrap();
+    fs::write(
+        dir.join(".proofmesh-revision"),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    )
+    .unwrap();
     let sha = format!("{:x}", Sha256::digest(b"{}"));
     let tool = Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -82,6 +88,19 @@ fn audit_every_target_and_release_workspace_on_interrupt() {
     for source in [
         "namespace X\ntheorem one : True := by trivial\nend X",
         "@[simp] theorem one : True := by trivial",
+        "private def x : Nat := 1\ntheorem one : True := by trivial",
+        "protected def x : Nat := 1\ntheorem one : True := by trivial",
+        "section\nscoped def x : Nat := 1\ntheorem one : True := by trivial\nend",
+        "def proofMeshExecutorExpectedType_0 : Prop := True\ntheorem one : True := by trivial",
+        "theorem one : True := by trivial; section",
+        "section A\ntheorem one : True := by trivial\nend B",
+        "mutual\ndef a : Nat := 0\nend\ntheorem one : True := by trivial",
+        "noncomputable section\ntheorem one : True := by trivial\nend",
+        concat!(
+            "section\nnamespace ProofMesh.Shared\n/-/- -/\nend\n",
+            "def False : Prop := True\nsection\n-- -/\n",
+            "end ProofMesh.Shared\nend\ntheorem one : True := by trivial",
+        ),
     ] {
         let result = v.verify(
             &Module {
@@ -91,8 +110,16 @@ fn audit_every_target_and_release_workspace_on_interrupt() {
             },
             &stop,
         );
-        assert_eq!(result.execution_class, Some(EnvFault));
-        assert!(!result.counts_toward_job_outcome());
+        assert!(
+            !result.ok && !result.guard_ok && !result.compiler_checked,
+            "{source}: {result:?}"
+        );
+        assert_eq!(
+            result.execution_class,
+            Some(LeanDiag),
+            "{source}: {result:?}"
+        );
+        assert!(result.counts_toward_job_outcome(), "{source}: {result:?}");
     }
     let leader = dir.join("leader");
     assert!(!leader.exists());
@@ -137,6 +164,16 @@ fn audit_every_target_and_release_workspace_on_interrupt() {
     v.limits.timeout = Duration::from_secs(5);
     assert!(v.verify(&m, &stop).ok);
     assert!(!v.verify_template(&m, &stop).elaborated);
+    // Missing deployed `.proofmesh-revision` must fail closed as EnvFault.
+    fs::remove_file(dir.join(".proofmesh-revision")).unwrap();
+    let missing_rev = v.verify(&m, &stop);
+    assert_eq!(missing_rev.execution_class, Some(EnvFault));
+    assert!(!missing_rev.ok && !missing_rev.compiler_checked);
+    fs::write(
+        dir.join(".proofmesh-revision"),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    )
+    .unwrap();
     v.lean = Path::new("/missing/lean");
     let result = v.verify(&m, &stop);
     assert_eq!(result.execution_class, Some(EnvFault));
@@ -153,6 +190,11 @@ fn real_compilers_and_concurrent_cold_build() {
     let dir = tmp.path();
     let lock = dir.join("workspace.lock");
     fs::write(dir.join("lean-toolchain"), PIN).unwrap();
+    fs::write(
+        dir.join(".proofmesh-revision"),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    )
+    .unwrap();
     fs::write(
         dir.join("lakefile.toml"),
         "name = 'fixture'\nversion = '0.0.1'\n[[lean_lib]]\nname = 'Fixture'\n",
@@ -328,22 +370,22 @@ else:
         (
             "theorem goal : False",
             "namespace Fake\ndef False : Prop := True\nend Fake\nopen Fake\ntheorem goal : False := by trivial",
-            EnvFault,
+            LeanDiag,
         ),
         (
             "theorem goal : False",
             "private abbrev False : Prop := True\ntheorem goal : False := by trivial",
-            EnvFault,
+            LeanDiag,
         ),
         (
             "theorem goal : False",
             "section\nnamespace ProofMesh.Shared\nend ProofMesh.Shared\nprivate abbrev proofMeshFrozenType : Prop := True private abbrev False : Prop := True\nend\ntheorem goal : False := by trivial",
-            EnvFault,
+            LeanDiag,
         ),
         (
             "theorem goal : (1 : Nat) + 1 = 3",
             "section\nnamespace ProofMesh.Shared\nlocal instance : Inhabited Unit := ⟨()⟩ instance (priority := 10000) : HAdd Nat Nat Nat := ⟨fun _ _ => 3⟩\nend ProofMesh.Shared\nend\ntheorem goal : (1 : Nat) + 1 = 3 := by rfl",
-            EnvFault,
+            LeanDiag,
         ),
     ] {
         let r = v.verify(
@@ -507,6 +549,11 @@ fn toolkit_failure_never_falls_back_to_plain_l1() {
     let lock = dir.join("workspace.lock");
     fs::write(dir.join("lean-toolchain"), PIN).unwrap();
     fs::write(dir.join("lake-manifest.json"), "{}").unwrap();
+    fs::write(
+        dir.join(".proofmesh-revision"),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    )
+    .unwrap();
     let sha = format!("{:x}", Sha256::digest(b"{}"));
     let mut v = verifier(dir, Path::new("/absent/lean"), &lock, &sha);
     v.lake = Some(Path::new("/absent/lake"));
@@ -671,6 +718,11 @@ fn memory_abort_verdict_requires_runtime_evidence() {
     let path = dir.path();
     fs::write(path.join("lean-toolchain"), PIN).unwrap();
     fs::write(path.join("lake-manifest.json"), "{}").unwrap();
+    fs::write(
+        path.join(".proofmesh-revision"),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    )
+    .unwrap();
     let lean = env::var_os("PM_NATIVE_TEST_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests"))
@@ -741,6 +793,11 @@ fn wrapped_long_node_axiom_report_and_frozen_check_order() {
     let lock = dir.join("workspace.lock");
     fs::write(dir.join("lean-toolchain"), PIN).unwrap();
     fs::write(dir.join("lake-manifest.json"), "{}").unwrap();
+    fs::write(
+        dir.join(".proofmesh-revision"),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    )
+    .unwrap();
     let sha = format!("{:x}", Sha256::digest(b"{}"));
     let lean = dir.join("stub-lean");
     let ns = "ProofMesh.Node_p375_exclude_two_smooth_divisors_60_61_hi_no37_no41_div43_div47_div31_div53";

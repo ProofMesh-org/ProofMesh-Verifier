@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import http.server
 import json
+import os
 from pathlib import Path
 import secrets
 import socket
@@ -74,13 +75,15 @@ def run_plan():
     alias = post(worker_url, "/v1/draft/enroll", pat)[0]["worker_alias"]
     manifest = hashlib.sha256((workspace / "lake-manifest.json").read_bytes()).hexdigest()
     revision = workspace / ".proofmesh-revision"
+    assert revision.is_file(), f"missing deployed revision marker: {revision}"
     subprocess.run([bins / "pm-worker", "--service-once"], check=True, timeout=210, env=dict(
         PM_VERIFY_URL=worker_url, PM_VERIFY_WORKER_ID=alias, PM_VERIFY_WORKER_TOKEN=pat,
         PM_VERIFY_LEAN_BIN=str(lean / "lean"), PM_VERIFY_LAKE_BIN=str(lean / "lake"),
         PM_VERIFY_LEAN_DIR=str(workspace), PM_VERIFY_LEAN_MEMORY_MB="8192",
         PM_VERIFY_LEAN_TOOLCHAIN=(workspace / "lean-toolchain").read_text().strip(),
-        PM_VERIFY_PROJECT_REVISION=revision.read_text().strip() if revision.exists() else manifest[:40],
-        PM_VERIFY_LAKE_MANIFEST_SHA256=manifest))
+        PM_VERIFY_PROJECT_REVISION=revision.read_text().strip(),
+        PM_VERIFY_LAKE_MANIFEST_SHA256=manifest,
+        PM_VERIFY_SANDBOX=os.environ.get("PM_VERIFY_SANDBOX", "unsafe-none")))
 
 
 if __name__ == "__main__":

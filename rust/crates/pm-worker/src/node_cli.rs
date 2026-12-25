@@ -184,6 +184,7 @@ pub fn run(options: Options, shared: bool) -> Result<(), Error> {
             address_space_bytes: pm_executor::UNLIMITED_ADDRESS_SPACE,
             output_bytes: 1024 * 1024,
         },
+        sandbox: pm_executor::SandboxPolicy::default(),
     };
     let host = Host::new(
         &options.url.map_or_else(|| required("PROOFMESH_URL"), Ok)?,
