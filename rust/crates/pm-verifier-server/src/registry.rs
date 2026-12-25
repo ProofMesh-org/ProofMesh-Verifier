@@ -151,6 +151,16 @@ impl WorkerState {
         }
     }
 
+    pub fn admission_slots(&self, now: u64) -> u8 {
+        if self.capacity_config_id.is_none() {
+            1
+        } else if self.capacity_expires_at > now {
+            self.max_slots().min(self.capacity_available_slots)
+        } else {
+            0
+        }
+    }
+
     pub fn accepts_generation(&self, generation: u64, now: u64) -> bool {
         self.capacity_generation == generation
             && self.capacity_expires_at > now
@@ -451,6 +461,7 @@ impl WorkerRegistry {
         let mut draft_workers = 0u64;
         let mut quarantined_workers = 0u64;
         let mut busy_slots = 0u64;
+        let mut available_slots = 0u64;
         let mut total_slots = 0u64;
         let mut max_concurrency = 0u64;
         let mut seen_ids = BTreeSet::new();
@@ -470,19 +481,20 @@ impl WorkerRegistry {
             let capacity_reported = w.capacity_config_id.is_some();
             let max_slots = w.max_slots();
             max_concurrency = max_concurrency.max(u64::from(max_slots));
-            let resource_slots = if !capacity_reported {
-                1
-            } else if w.capacity_expires_at > now {
-                w.capacity_available_slots
-            } else {
-                0
-            };
+            let resource_slots = w.admission_slots(now);
             let ready = !quarantined && !cooling && !probing && resource_slots > 0;
             let trusted_dispatch = online && ready && w.trusted;
 
             let active_jobs = trusted_active_by_worker.get(wid).copied().unwrap_or(0)
                 + draft_active_by_worker.get(wid).copied().unwrap_or(0)
                 + u64::from(w.synthetic.is_some());
+
+            let available = if ready && online {
+                u64::from(resource_slots).saturating_sub(active_jobs)
+            } else {
+                0
+            };
+            available_slots += available;
 
             if quarantined {
                 quarantined_workers += 1;
@@ -560,11 +572,7 @@ impl WorkerRegistry {
                 "max_concurrency": max_slots,
                 "total_slots": max_slots,
                 "busy_slots": active_jobs.min(u64::from(max_slots)),
-                "available_slots": if ready && online {
-                    u64::from(max_slots).saturating_sub(active_jobs)
-                } else {
-                    0
-                },
+                "available_slots": available,
                 "capacity_reason": if capacity_reported && w.capacity_expires_at > now { w.capacity_reason.as_deref() } else if capacity_reported { Some("capacity_expired") } else { None },
                 "capacity_expires_at": capacity_reported.then_some(w.capacity_expires_at),
                 "config_id": w.capacity_config_id,
@@ -636,6 +644,7 @@ impl WorkerRegistry {
             "draft_workers": draft_workers,
             "quarantined_workers": quarantined_workers,
             "busy_slots": busy_slots,
+            "available_slots": available_slots,
             "total_slots": total_slots,
             "max_concurrency": max_concurrency,
             "queued_jobs": trusted_queued.saturating_add(draft_queued),

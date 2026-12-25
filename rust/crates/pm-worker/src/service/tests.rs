@@ -91,6 +91,7 @@ fn test_cfg(
         runner_allowlist: allowlist,
         runner_max_mem_bytes: DEFAULT_RUNNER_MAX_MEM_BYTES,
         heartbeat_file,
+        max_concurrency: 1,
         ledger: pm_executor::capacity::ReservationLedger::new(
             pm_executor::capacity::ResourceBudget {
                 cpu_millis: 4000,
@@ -1096,6 +1097,138 @@ fn remote_lean_payload_rejects_injected_executable_fields() {
 }
 
 #[test]
+fn sampled_slots_recover_after_memory_dip_unless_serial_is_configured() {
+    for (limit, expected) in [(2, [2, 1, 2]), (1, [1, 1, 1])] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_cfg(dir.path().to_owned(), None, None, None);
+        cfg.max_concurrency = limit;
+        let need = pm_executor::resources::lean_need(1, DEFAULT_LEAN_MEMORY_MB, 4000);
+        let active = cfg.ledger.try_reserve(need, Some(24 << 30)).unwrap();
+        let actual = [24, 20, 24].map(|gib| {
+            set_available(dir.path(), gib);
+            let sample = super::current_capacity(&cfg).unwrap();
+            assert_eq!(cfg.ledger.used().2, 1);
+            let extra = cfg.ledger.try_reserve(need, sample.available_bytes);
+            assert_eq!(extra.is_ok(), limit == 2 && gib == 24);
+            cfg.ledger.budget().slots
+        });
+        assert_eq!(actual, expected);
+        drop(active);
+        assert_eq!(cfg.ledger.used(), (0, 0, 0));
+    }
+}
+
+#[test]
+fn two_default_mathlib_tasks_share_cpu_and_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut cfg = test_cfg(root.to_owned(), Some("lean4:l1"), Some("lean436"), None);
+    cfg.max_concurrency = 2;
+    cfg.mathlib = true;
+    cfg.plans = None;
+    fs::write(root.join("proc/self/status"), "Cpus_allowed_list:\t0-11\n").unwrap();
+    let toolchain = "leanprover/lean4:v4.36.0";
+    let revision = "c".repeat(40);
+    let manifest = b"{}";
+    fs::write(root.join("lean-toolchain"), toolchain).unwrap();
+    fs::write(root.join("lake-manifest.json"), manifest).unwrap();
+    fs::write(root.join(".proofmesh-revision"), &revision).unwrap();
+    let lean = root.join("lean");
+    fs::write(
+        &lean,
+        r#"#!/bin/sh
+case " $* " in
+  *" -j 6 "*) ;;
+  *) exit 2 ;;
+esac
+echo "'goal' does not depend on any axioms"
+echo "ProofMeshSelfcheckLean:4.36.0"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&lean, fs::Permissions::from_mode(0o755)).unwrap();
+    cfg.local_lean = Some(LocalLeanConfig {
+        lean,
+        lake: None,
+        directory: root.to_owned(),
+        revision,
+        toolchain: toolchain.into(),
+        manifest_sha256: hex::encode(Sha256::digest(manifest)),
+        timeout_secs: 5,
+        memory_mb: DEFAULT_LEAN_MEMORY_MB,
+        memory_explicit: false,
+        threads: 1,
+        threads_explicit: false,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    cfg.base = reqwest::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let client = loopback_test_client(TEST_SERVER_ACCEPT_LIMIT);
+    let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
+    let source = "import Mathlib\ntheorem goal : True := by trivial\n";
+    let request = |id: &str| Request {
+        request_id: id.into(),
+        environment_id: "lean436".into(),
+        ..sample_req("lean4:l1", source.as_bytes())
+    };
+    thread::scope(|scope| {
+        let workers =
+            [0, 1].map(|_| scope.spawn(|| tick(&client, &client, &cfg, &shutdown, false)));
+        // Hold each pair of responses until both supervisors reach the same stage.
+        for stage in [
+            "/v1/capacity",
+            "/v1/resource-claim",
+            "/v1/payload",
+            "/v1/start",
+            "/v1/complete",
+        ] {
+            let pair = [0, 1].map(|_| {
+                let (path, body, stream) = read_http_req(accept_test_stream_until(
+                    &listener,
+                    Instant::now() + TEST_SERVER_ACCEPT_LIMIT,
+                ));
+                assert_eq!(path, stage);
+                (body, stream)
+            });
+            if stage == "/v1/start" {
+                let expected = pm_executor::resources::lean_need(6, MATHLIB_LEAN_MEMORY_MB, 12000);
+                assert_eq!(cfg.ledger.used(), (12000, 2 * expected.memory_bytes, 2));
+            }
+            let mut completed = BTreeSet::new();
+            for (index, (body, mut stream)) in pair.into_iter().enumerate() {
+                let reply = match stage {
+                    "/v1/capacity" => resource_ack(),
+                    "/v1/resource-claim" => {
+                        let id = format!("mathlib-{index}");
+                        json!({"request":request(&id),"lease":{
+                            "request_id":id,"lease_id":pm_verifier_contract::protocol::format_lease_id(index as u64 + 1),
+                            "worker_id":"worker-1","epoch":1,"attempt":1,"acquired_at":100,"expires_at":220
+                        }})
+                    }
+                    "/v1/payload" => {
+                        let binding: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        json!({"request":request(binding["request_id"].as_str().unwrap()),"source":source,
+                            "signatures":["theorem goal : True"],"allowed_imports":["Mathlib"]})
+                    }
+                    "/v1/start" => json!({"status":"started"}),
+                    "/v1/complete" => {
+                        let receipt: Receipt = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(receipt.outcome, Outcome::Passed);
+                        assert!(completed.insert(receipt.request_id.clone()));
+                        json!({"status":"completed","receipt":receipt})
+                    }
+                    _ => unreachable!(),
+                };
+                write_http_json(&mut stream, "200 OK", &reply);
+            }
+        }
+        for worker in workers {
+            assert_eq!(worker.join().unwrap(), Ok(TickOutcome::Processed));
+        }
+    });
+    assert_eq!(cfg.ledger.used(), (0, 0, 0));
+}
+
+#[test]
 fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
     let dir = tempfile::tempdir().unwrap();
     let source = "theorem goal : True := by trivial\n";
@@ -1345,6 +1478,16 @@ fn long_poll_claim_stops_promptly_when_stop_requested() {
 #[test]
 fn lean_threads_use_shared_effective_cpu_budget() {
     use pm_executor::settings::{resolve_lean_threads, ThreadConfigError};
+    let budget = super::ResourceBudget {
+        cpu_millis: 11_500,
+        memory_bytes: 32 << 30,
+        slots: 2,
+    };
+    assert_eq!(super::slot_lean_threads(None, budget), Ok(5));
+    assert_eq!(
+        super::slot_lean_threads(Some(6), budget),
+        Err(ThreadConfigError::OverBudget)
+    );
     assert_eq!(resolve_lean_threads(None, 24, 4_000), Ok(4));
     assert_eq!(resolve_lean_threads(None, 24, 24_000), Ok(16));
     assert_eq!(resolve_lean_threads(None, 24, 500), Ok(1));

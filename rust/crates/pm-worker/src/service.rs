@@ -15,7 +15,7 @@ use self::plan::{
     MAX_LEAN_THREADS, MAX_REMOTE_PAYLOAD_BYTES, MIN_LEAN_MEMORY_MB, MIN_LEAN_THREADS,
 };
 use pm_executor::capacity::{
-    AdmissionError, MemoryPressure, MemorySample, ReservationLedger, ResourceNeed,
+    AdmissionError, MemoryPressure, MemorySample, ReservationLedger, ResourceBudget, ResourceNeed,
 };
 use pm_verifier_contract::protocol::{
     is_valid_identifier, is_valid_sha256_hex, ExecutionLease, FailureClass, Outcome, Receipt,
@@ -304,6 +304,7 @@ struct ServiceConfig {
     pub(super) proc_path: PathBuf,
     pub(super) cgroups_path: PathBuf,
     pub(super) pressure: Arc<Mutex<MemoryPressure>>,
+    max_concurrency: u16,
     pub(super) ledger: ReservationLedger,
 }
 
@@ -459,7 +460,8 @@ impl ServiceConfig {
             options.drain_timeout_secs,
             optional_env_var("PM_VERIFY_DRAIN_TIMEOUT_SECS")?,
         )?;
-        pm_executor::resources::max_concurrency_limit().map_err(ServiceError::Config)?;
+        let max_concurrency =
+            pm_executor::resources::max_concurrency_limit().map_err(ServiceError::Config)?;
 
         let runner_allowlist = parse_runner_allowlist_env(env::var("PM_VERIFY_RUNNER_ALLOWLIST"))?;
         let runner_max_mem_bytes =
@@ -482,12 +484,18 @@ impl ServiceConfig {
             &local_lean,
             runner_max_mem_bytes,
         );
-        let (budget, _memory_sample) = pm_executor::resources::sample_budget_with_threads(
+        let (budget, _memory_sample) = pm_executor::resources::sample_budget_with_limit(
             Path::new("/proc"),
             Path::new("/sys/fs/cgroup"),
             local_lean.as_ref().map_or(1, |lean| lean.threads),
+            max_concurrency,
         );
         if let Some(lean) = &local_lean {
+            if lean.threads_explicit && budget.cpu_millis > 0 {
+                slot_lean_threads(Some(lean.threads), budget).map_err(|_| {
+                    ServiceError::Config("PM_VERIFY_LEAN_THREADS exceeds per-slot CPU budget")
+                })?;
+            }
             eprintln!(
                 "Lean configuration: memory={} MiB ({}), threads={}, timeout={}s",
                 lean.memory_mb,
@@ -532,6 +540,7 @@ impl ServiceConfig {
             heartbeat_file,
             config_id,
             mathlib,
+            max_concurrency,
             proc_path: PathBuf::from("/proc"),
             cgroups_path: PathBuf::from("/sys/fs/cgroup"),
             pressure: Arc::new(Mutex::new(MemoryPressure::default())),
@@ -882,18 +891,12 @@ fn capacity_url(cfg: &ServiceConfig) -> Result<reqwest::Url, ServiceError> {
 
 fn current_capacity(cfg: &ServiceConfig) -> Result<MemorySample, &'static str> {
     let mut pressure = cfg.pressure.lock().unwrap_or_else(|e| e.into_inner());
-    let configured = cfg.ledger.budget();
-    let (mut budget, sample) = pm_executor::resources::sample_budget_with_threads(
+    let (budget, sample) = pm_executor::resources::sample_budget_with_limit(
         &cfg.proc_path,
         &cfg.cgroups_path,
         cfg.local_lean.as_ref().map_or(1, |lean| lean.threads),
+        cfg.max_concurrency,
     );
-    // A preconfigured one-slot ledger is an explicit serial compatibility
-    // mode. This also preserves the legacy Worker fixture contract while
-    // sampled high-capacity nodes still use their calculated slot count.
-    if configured.slots == 1 {
-        budget.slots = 1;
-    }
     cfg.ledger.update_budget(budget);
     pressure.update(Instant::now(), || {
         if budget.cpu_millis == 0 || budget.memory_bytes == 0 {
@@ -915,8 +918,24 @@ fn current_capacity(cfg: &ServiceConfig) -> Result<MemorySample, &'static str> {
     Ok(sample)
 }
 
+// The shared resolver rounds fractional quotas up. Only a sub-core worker
+// needs that exception: whole threads on all slots must fit simultaneously.
+fn slot_lean_threads(
+    explicit: Option<u16>,
+    budget: ResourceBudget,
+) -> Result<u16, pm_executor::settings::ThreadConfigError> {
+    let share = budget.cpu_millis / u64::from(budget.slots.max(1));
+    let quota = if share < 1000 {
+        share
+    } else {
+        share / 1000 * 1000
+    };
+    pm_executor::settings::resolve_lean_threads(explicit, u16::MAX, quota)
+}
+
 fn plan_need(plan: &mut Plan, cfg: &ServiceConfig) -> Result<ResourceNeed, &'static str> {
-    let cpu = cfg.ledger.budget().cpu_millis;
+    let budget = cfg.ledger.budget();
+    let cpu = budget.cpu_millis;
     match plan {
         Plan::Lean(lean) => {
             if let Some(operator) = &cfg.local_lean {
@@ -933,12 +952,8 @@ fn plan_need(plan: &mut Plan, cfg: &ServiceConfig) -> Result<ResourceNeed, &'sta
                     }
                 }
             }
-            lean.threads = pm_executor::settings::resolve_lean_threads(
-                lean.threads_explicit.then_some(lean.threads),
-                u16::MAX,
-                cpu,
-            )
-            .map_err(|_| "Lean threads exceed effective CPU quota")?;
+            lean.threads = slot_lean_threads(lean.threads_explicit.then_some(lean.threads), budget)
+                .map_err(|_| "Lean threads exceed effective CPU quota")?;
             if lean.mathlib_required && lean.memory_mb < plan::MATHLIB_LEAN_MEMORY_MB {
                 return Err("Mathlib exceeds explicit Lean memory ceiling");
             }
@@ -983,6 +998,7 @@ fn capacity_payload(cfg: &ServiceConfig, available_slots: u8, reason: &str) -> s
         "{}:{}:{}:{}",
         cfg.config_id, budget.cpu_millis, budget.memory_bytes, budget.slots
     )));
+    let max_slots = budget.slots.min(64) as u8;
     let mathlib = cfg.mathlib
         && pm_executor::resources::lean_need(
             1,
@@ -998,9 +1014,9 @@ fn capacity_payload(cfg: &ServiceConfig, available_slots: u8, reason: &str) -> s
             <= budget.memory_bytes;
     json!({
         "protocol": 1,
-        "available_slots": available_slots,
-        "max_slots": budget.slots.min(64),
-        "max_concurrency": budget.slots.min(64),
+        "available_slots": available_slots.min(max_slots),
+        "max_slots": max_slots,
+        "max_concurrency": max_slots,
         "reason": reason,
         "config_id": config_id,
         "mathlib": mathlib,
@@ -1610,14 +1626,7 @@ fn tick(
         };
         let budget = cfg.ledger.budget();
         if let Some(lean) = &cfg.local_lean {
-            if lean.threads_explicit
-                && pm_executor::settings::resolve_lean_threads(
-                    Some(lean.threads),
-                    u16::MAX,
-                    budget.cpu_millis,
-                )
-                .is_err()
-            {
+            if lean.threads_explicit && slot_lean_threads(Some(lean.threads), budget).is_err() {
                 if announce_capacity(
                     client,
                     cfg,
@@ -1997,6 +2006,9 @@ fn tick(
             reservation
                 .adjust(need, fresh.available_bytes)
                 .map_err(|err| match err {
+                    AdmissionError::Cpu if need.cpu_millis <= cfg.ledger.budget().cpu_millis => {
+                        (false, "CPU budget temporarily occupied")
+                    }
                     AdmissionError::Cpu | AdmissionError::Memory => {
                         (true, "task exceeds static budget")
                     }

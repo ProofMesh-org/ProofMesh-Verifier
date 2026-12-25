@@ -738,7 +738,7 @@ pub async fn claim_once_for_worker(
     }
 
     // Serialize only the short queue transaction. The lock is deliberately
-    // released before execution, allowing up to max_slots active leases.
+    // released before execution, sharing the reported limit across both queues.
     let _dispatch = if let Some(generation) = generation {
         let gate = {
             let reg = cfg.registry.lock().unwrap();
@@ -756,14 +756,14 @@ pub async fn claim_once_for_worker(
         };
         let worker = identity.worker_id.clone();
         let active = active_jobs_for_worker(cfg, &worker).await?;
-        let max_slots = cfg
+        let admission_slots = cfg
             .registry
             .lock()
             .unwrap()
             .workers
             .get(&worker)
-            .map_or(1, |w| u64::from(w.max_slots()));
-        if active >= max_slots {
+            .map_or(0, |w| u64::from(w.admission_slots(now())));
+        if active >= admission_slots {
             return Ok(None);
         }
         Some(guard)
@@ -1088,7 +1088,7 @@ async fn claim_inner(
             .filter(|w| w.capacity_expires_at > now() && w.capacity_available_slots > 0)
             .ok_or_else(|| ApiError::new(Code::CONFLICT, "capacity_required"))?;
         // Multiple polls are allowed. The short claim gate and active lease
-        // count enforce max_slots when a queue transaction is attempted.
+        // count enforce the reported admission limit when a queue transaction is attempted.
         if let Some(name) = display_name.take() {
             w.display_name = name;
         }

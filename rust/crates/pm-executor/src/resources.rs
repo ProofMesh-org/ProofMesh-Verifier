@@ -55,12 +55,23 @@ pub fn sample_budget_with_threads(
     cgroups: &Path,
     lean_threads: u16,
 ) -> (ResourceBudget, MemorySample) {
+    sample_budget_with_limit(
+        proc,
+        cgroups,
+        lean_threads,
+        max_concurrency_limit().unwrap_or(1),
+    )
+}
+
+/// Sample dynamic resources against the operator limit captured at startup.
+pub fn sample_budget_with_limit(
+    proc: &Path,
+    cgroups: &Path,
+    lean_threads: u16,
+    max_concurrency: u16,
+) -> (ResourceBudget, MemorySample) {
     let memory = sample_memory(proc, cgroups);
     let cpu_millis = cpu_budget(proc, cgroups).unwrap_or(0);
-    // Keep this infallible API safe for non-Worker callers. The Worker performs
-    // strict validation before entering its service loop and therefore never
-    // silently accepts a malformed operator setting.
-    let max_concurrency = max_concurrency_limit().unwrap_or(1);
     let budget = ResourceBudget {
         cpu_millis,
         memory_bytes: memory.total_bytes.unwrap_or(0),
