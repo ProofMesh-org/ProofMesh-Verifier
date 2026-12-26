@@ -260,6 +260,27 @@ async fn degrade_with_drafts(router: &Router, count: usize) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn legacy_claims_with_capacity_start_immediately_and_keep_the_leased_config() {
+    for capability in ["lean4:l1", "lean4:l1-draft"] {
+        let dir = tempfile::tempdir().unwrap();
+        let router = admitted_worker(dir.path()).await;
+        enqueue_lean(&router, "legacy-before-rotation", capability).await;
+        let job = claim(&router, RECOVERY_WORKER).await;
+        assert_eq!(job["request"]["request_id"], "legacy-before-rotation");
+
+        report_config(&router, "config-b").await;
+        let probe_b = passing_probe(&router).await;
+        submit(&router, RECOVERY_WORKER, &probe_b).await;
+        let fault = make_receipt(&job, "infra_fault", Some("environment"));
+        assert_eq!(
+            submit(&router, RECOVERY_WORKER, &fault).await["status"],
+            "requeued"
+        );
+        assert_eq!(worker_stats(&router).await["health_status"], "HEALTHY");
+    }
+}
+
+#[tokio::test]
 async fn config_rotation_requires_the_returning_config_to_pass_its_own_probe() {
     for (return_before_completion, legacy_probe) in [(true, false), (false, false), (true, true)] {
         let dir = tempfile::tempdir().unwrap();

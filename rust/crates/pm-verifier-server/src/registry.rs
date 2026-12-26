@@ -1,6 +1,10 @@
 //! Unified worker registry tracking static operator workers and live PAT
 //! participants across probing, canary admission, cooldown, and stats.
 
+mod claim;
+
+pub use claim::{ClaimCapacityState, ResolvedClaimConfig};
+
 use crate::{
     auth::WorkerIdentity,
     canary::{CanaryEngine, CanaryKind},
