@@ -104,6 +104,7 @@ impl DraftQueue {
             if let Some(a) = self.active.remove(&id) {
                 if a.job.attempts < DRAFT_MAX_ATTEMPTS {
                     let mut job = a.job;
+                    job.temporary_declines = 0;
                     insert_bounded(&mut job.failed_workers, a.lease.worker_id, now);
                     self.pending.push_front(job);
                 } else {
@@ -378,6 +379,7 @@ impl DraftQueue {
             && receipt.failure_class != Some(FailureClass::InvalidInput)
             && job.attempts < DRAFT_MAX_ATTEMPTS
         {
+            job.temporary_declines = 0;
             insert_bounded(&mut job.failed_workers, worker_id.to_owned(), now);
             self.pending.push_back(job);
             return Ok((DraftCompleteOutcome::Requeued, config_id));
