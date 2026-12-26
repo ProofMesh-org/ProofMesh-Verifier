@@ -3,8 +3,10 @@
 # (pm-verifier-server) staging/production deploys.
 #
 # Protocol:
+#   SSH_ORIGINAL_COMMAND = "status"
+#     Read-only query; prints current 40-char SHA from pm-verifier-server.release (or "none").
 #   SSH_ORIGINAL_COMMAND = "<40-char lowercase hex git SHA>"
-#   stdin                = gzipped tar archive containing:
+#     Force-deploys stdin gzipped tar archive containing:
 #     bin/pm-verifier-server         (x86_64 static ELF binary)
 #     bin/pm-verifier-server.sha256  ("<hex>  bin/pm-verifier-server")
 set -euo pipefail
@@ -16,10 +18,24 @@ INTERNAL_HEALTH_URL="http://127.0.0.1:8791/healthz"
 WORKER_HEALTH_URL="http://127.0.0.1:8792/v1/claim"
 LOCK_FILE="${BASE_DIR}/.deploy-verifier.lock"
 
-sha="${SSH_ORIGINAL_COMMAND:-}"
-sha="$(printf '%s' "$sha" | tr -d '\r\n')"
+cmd="${SSH_ORIGINAL_COMMAND:-}"
+cmd="$(printf '%s' "$cmd" | tr -d '\r\n')"
+if [ "$cmd" = "status" ]; then
+  release_file="${BASE_DIR}/pm-verifier-server.release"
+  if [ -f "$release_file" ]; then
+    live_sha="$(awk -F= '$1=="sha" {print tolower($2); exit}' "$release_file" | tr -d '\r\n')"
+    if [[ "$live_sha" =~ ^[0-9a-f]{40}$ ]]; then
+      printf '%s\n' "$live_sha"
+      exit 0
+    fi
+  fi
+  printf 'none\n'
+  exit 0
+fi
+
+sha="$cmd"
 if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-  echo "Rejected deploy: expected 40-char lowercase hex SHA in SSH_ORIGINAL_COMMAND" >&2
+  echo "Rejected deploy: expected 'status' or 40-char lowercase hex SHA in SSH_ORIGINAL_COMMAND" >&2
   exit 1
 fi
 short_sha="${sha:0:12}"

@@ -1,12 +1,42 @@
 name: Deploy Production Unified Verifier Server
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [dev, main]
     paths:
       - '.github/workflows/deploy-production.yml'
       - 'deploy/proofmesh-verifier-deploy.sh'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      target_sha:
+        description: Optional 40-char ProofMesh-Verifier commit SHA to build and force-deploy
+        required: false
+        type: string
+        default: ''
+      deploy_environment:
+        description: GitHub Environment name for deployment secrets (default prod-deploy)
+        required: false
+        type: string
+        default: prod-deploy
+      health_base:
+        description: Public production base URL for post-deploy smoke verification
+        required: false
+        type: string
+        default: https://proofmesh.goldbach.tech
+    secrets:
+      PRODUCTION_HOST:
+        required: true
+      PRODUCTION_PORT:
+        required: false
+      PRODUCTION_USER:
+        required: true
+      PRODUCTION_SSH_KEY:
+        required: true
+      PRODUCTION_SSH_KNOWN_HOSTS:
+        required: true
 
 permissions:
   contents: read
@@ -19,10 +49,36 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      target_sha: ${{ steps.resolve.outputs.target_sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          repository: ProofMesh-org/ProofMesh-Verifier
+          ref: ${{ inputs.target_sha || '' }}
           persist-credentials: false
+      - name: Resolve target commit SHA
+        id: resolve
+        env:
+          INPUT_TARGET_SHA: ${{ inputs.target_sha }}
+        run: |
+          set -euo pipefail
+          head_sha="$(git rev-parse HEAD)"
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_call" && -z "$INPUT_TARGET_SHA" ]]; then
+            echo "ERROR: target_sha input is required for workflow_call" >&2
+            exit 1
+          fi
+          if [[ -n "$INPUT_TARGET_SHA" ]]; then
+            if [[ ! "$INPUT_TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "ERROR: target_sha must be a 40-char lowercase hex SHA, got '$INPUT_TARGET_SHA'" >&2
+              exit 1
+            fi
+            if [[ "$head_sha" != "$INPUT_TARGET_SHA" ]]; then
+              echo "ERROR: checked out HEAD ($head_sha) != target_sha ($INPUT_TARGET_SHA)" >&2
+              exit 1
+            fi
+          fi
+          echo "target_sha=$head_sha" >> "$GITHUB_OUTPUT"
       - name: Install musl toolchain for static Linux x86_64 binary
         run: |
           sudo apt-get update -qq
@@ -79,12 +135,13 @@ jobs:
   deploy:
     needs: [build]
     if: >-
-      github.event_name == 'workflow_dispatch' &&
-      github.ref == 'refs/heads/main' &&
-      github.repository == 'ProofMesh-org/ProofMesh-Verifier'
+      github.event_name == 'workflow_call' ||
+      ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+       github.ref == 'refs/heads/main' &&
+       github.repository == 'ProofMesh-org/ProofMesh-Verifier')
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    environment: prod-deploy
+    environment: ${{ inputs.deploy_environment || 'prod-deploy' }}
     concurrency:
       group: deploy-production-verifier-ssh
       cancel-in-progress: false
@@ -93,8 +150,9 @@ jobs:
         with:
           name: pm-verifier-production-release
           path: ${{ runner.temp }}
-      - name: Deploy production pm-verifier-server archive over SSH
+      - name: Force-deploy production pm-verifier-server archive over SSH
         env:
+          TARGET_SHA: ${{ needs.build.outputs.target_sha }}
           PRODUCTION_HOST: ${{ secrets.PRODUCTION_HOST }}
           PRODUCTION_PORT: ${{ secrets.PRODUCTION_PORT }}
           PRODUCTION_USER: ${{ secrets.PRODUCTION_USER }}
@@ -102,6 +160,7 @@ jobs:
           PRODUCTION_SSH_KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
           host="$(printf '%s' "$PRODUCTION_HOST" | tr -d '\r\n')"
           port="$(printf '%s' "${PRODUCTION_PORT:-22}" | tr -d '\r\n')"
           user="$(printf '%s' "$PRODUCTION_USER" | tr -d '\r\n')"
@@ -114,20 +173,28 @@ jobs:
           chmod 644 "$HOME/.ssh/known_hosts"
           trap 'rm -f "$HOME/.ssh/deploy_key"' EXIT
 
+          ssh_opts=(
+            -i "$HOME/.ssh/deploy_key"
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=yes
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts"
+            -o ConnectTimeout=15
+            -o ServerAliveInterval=15
+            -o ServerAliveCountMax=4
+            -o TCPKeepAlive=yes
+            -o Compression=no
+            -p "$port"
+          )
+
+          # Best-effort audit query only; never skips deployment (force-upgrade mode).
+          previous_sha="$(ssh "${ssh_opts[@]}" "${user}@${host}" status 2>/dev/null | tr -d '\r\n' || true)"
+          if [[ ! "$previous_sha" =~ ^([0-9a-f]{40}|none)$ ]]; then
+            previous_sha="unknown"
+          fi
+          echo "Force-upgrading pm-verifier-server: ${previous_sha} -> ${TARGET_SHA}"
+
           for attempt in 1 2; do
-            if ssh \
-              -i "$HOME/.ssh/deploy_key" \
-              -o BatchMode=yes \
-              -o StrictHostKeyChecking=yes \
-              -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
-              -o ConnectTimeout=15 \
-              -o ServerAliveInterval=15 \
-              -o ServerAliveCountMax=4 \
-              -o TCPKeepAlive=yes \
-              -o Compression=no \
-              -p "$port" \
-              "${user}@${host}" \
-              "${GITHUB_SHA}" < "$archive"; then
+            if ssh "${ssh_opts[@]}" "${user}@${host}" "${TARGET_SHA}" < "$archive"; then
               break
             fi
             if [ "$attempt" -lt 2 ]; then
@@ -137,9 +204,17 @@ jobs:
               exit 1
             fi
           done
+          {
+            echo "### Production Verifier Force-Upgrade"
+            echo ""
+            echo "- **Trigger**: \`${GITHUB_EVENT_NAME}\`"
+            echo "- **Mode**: \`force-upgrade\` (always deploy and restart)"
+            echo "- **Previous SHA**: \`${previous_sha}\`"
+            echo "- **Deployed SHA**: \`${TARGET_SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: External production worker endpoint smoke check
         env:
-          PRODUCTION_HEALTH_BASE: ${{ vars.PRODUCTION_HEALTH_BASE || 'https://proofmesh.goldbach.tech' }}
+          PRODUCTION_HEALTH_BASE: ${{ inputs.health_base || vars.PRODUCTION_HEALTH_BASE || 'https://proofmesh.goldbach.tech' }}
         run: |
           set -euo pipefail
           base="${PRODUCTION_HEALTH_BASE%/}"
