@@ -22,6 +22,8 @@ struct SettledDraft {
     outcome: Outcome,
     failure_class: Option<FailureClass>,
     detail: Option<String>,
+    elapsed_ms: Option<u64>,
+    peak_rss_kb: Option<u64>,
 }
 
 #[derive(Default)]
@@ -51,6 +53,39 @@ impl DraftHistory {
         }
     }
 
+    pub(super) fn record_receipt(
+        &mut self,
+        job: DraftJob,
+        worker_id: String,
+        r: &crate::draft_queue::Receipt,
+        now: u64,
+    ) {
+        self.record(
+            job,
+            worker_id,
+            r.outcome,
+            r.failure_class,
+            r.detail.clone(),
+            r.elapsed_ms,
+            r.peak_rss_kb,
+            now,
+        );
+    }
+
+    pub(super) fn record_timeout(&mut self, job: DraftJob, worker_id: String, now: u64) {
+        self.record(
+            job,
+            worker_id,
+            Outcome::InfraFault,
+            Some(FailureClass::Timeout),
+            Some("draft verification lease expired".into()),
+            None,
+            None,
+            now,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn record(
         &mut self,
         job: DraftJob,
@@ -58,6 +93,8 @@ impl DraftHistory {
         outcome: Outcome,
         failure_class: Option<FailureClass>,
         detail: Option<String>,
+        elapsed_ms: Option<u64>,
+        peak_rss_kb: Option<u64>,
         now: u64,
     ) {
         let request = job.payload.request;
@@ -74,6 +111,8 @@ impl DraftHistory {
                 outcome,
                 failure_class,
                 detail,
+                elapsed_ms,
+                peak_rss_kb,
             },
         );
         self.prune(now);
@@ -86,6 +125,10 @@ impl DraftHistory {
 
     pub(super) fn status(&self, request_id: &str) -> Option<Value> {
         let res = self.by_id.get(request_id)?;
+        let peak_rss_mb = res
+            .peak_rss_kb
+            .filter(|&kb| kb > 0)
+            .map(crate::telemetry::kb_to_mb);
         Some(json!({
             "state": "completed",
             "request": res.request,
@@ -96,6 +139,8 @@ impl DraftHistory {
                 "outcome": res.outcome,
                 "failure_class": res.failure_class,
                 "detail": res.detail,
+                "elapsed_ms": res.elapsed_ms,
+                "peak_rss_mb": peak_rss_mb,
                 "trusted": false,
             },
         }))

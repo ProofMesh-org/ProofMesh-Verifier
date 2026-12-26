@@ -2,7 +2,10 @@ use super::{Output, RunOptions, SandboxPolicy, Termination};
 use std::{
     ffi::{OsStr, OsString},
     io::{self, Read, Seek, Write},
-    os::{fd::AsRawFd, unix::process::CommandExt},
+    os::{
+        fd::AsRawFd,
+        unix::process::{CommandExt, ExitStatusExt},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -32,18 +35,35 @@ impl Job {
             Ok(info.si_pid() != 0)
         }
     }
-    fn finish(&mut self) -> io::Result<ExitStatus> {
+    fn finish(&mut self) -> io::Result<(ExitStatus, Option<u64>)> {
         let child = self.0.as_mut().unwrap();
+        let pid = child.id() as libc::pid_t;
         // SAFETY: process_group(0) created a new group led by this owned child.
-        if unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) } < 0 {
+        if unsafe { libc::kill(-pid, libc::SIGKILL) } < 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() != Some(libc::ESRCH) {
                 return Err(err);
             }
         }
-        let status = child.wait()?;
+        let mut raw_status: libc::c_int = 0;
+        let mut rusage: libc::rusage = unsafe { std::mem::zeroed() };
+        let waited = loop {
+            // SAFETY: pid is the owned child process and pointers are valid.
+            let rc = unsafe { libc::wait4(pid, &mut raw_status, 0, &mut rusage) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            break rc;
+        };
         self.0.take();
-        Ok(status)
+        let status = ExitStatus::from_raw(raw_status);
+        let peak_rss_kb =
+            (waited == pid && rusage.ru_maxrss > 0).then_some(rusage.ru_maxrss as u64);
+        Ok((status, peak_rss_kb))
     }
 }
 impl Drop for Job {
@@ -214,6 +234,7 @@ pub(super) fn run(
             termination: Termination::Cancelled,
             diagnostic,
             elapsed: start.elapsed(),
+            peak_rss_kb: None,
         });
     }
     let mut source = tempfile::tempfile()?;
@@ -336,6 +357,7 @@ pub(super) fn run(
             Err(e) => Err(e),
         }
     };
+    let mut peak_rss_kb: Option<u64> = None;
     let termination = loop {
         if cancelled.load(Ordering::Acquire) {
             break Termination::Cancelled;
@@ -349,7 +371,8 @@ pub(super) fn run(
         }
         match job.exited() {
             Ok(true) => {
-                let status = job.finish()?;
+                let (status, rss) = job.finish()?;
+                peak_rss_kb = rss;
                 let mut result = Termination::Exited(status);
                 while let Some(overflow) = read_chunk()? {
                     if overflow {
@@ -374,12 +397,16 @@ pub(super) fn run(
         }
     };
     if job.0.is_some() {
-        job.finish()?;
+        let (_, rss) = job.finish()?;
+        if peak_rss_kb.is_none() {
+            peak_rss_kb = rss;
+        }
     }
     Ok(Output {
         termination,
         diagnostic,
         elapsed: start.elapsed(),
+        peak_rss_kb,
     })
 }
 

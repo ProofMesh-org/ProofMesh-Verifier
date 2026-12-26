@@ -16,6 +16,7 @@ mod payload;
 mod quarantine;
 mod registry;
 mod signing;
+mod telemetry;
 #[cfg(test)]
 mod tests;
 

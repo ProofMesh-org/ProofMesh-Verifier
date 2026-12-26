@@ -360,6 +360,7 @@ fn cleanup_pruned(cfg: &Config, pruned: &[String], new_payload: Option<&str>) {
     for rid in pruned {
         cfg.signer.remove(rid);
         reg.remove_submitter(rid);
+        reg.telemetry.forget(rid);
         if Some(rid.as_str()) != new_payload {
             cfg.payloads.remove(rid);
             cfg.runner_payloads.remove(rid);
@@ -389,6 +390,7 @@ async fn enqueue(
             "lean_payload_required",
         ));
     }
+    let request_id_for_tel = job.request_id.clone();
     let out = run_blocking(cfg.clone(), move |c| {
         let t = now();
         let (val, _) = c.queue.transact_maybe_then(
@@ -407,7 +409,14 @@ async fn enqueue(
                 .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))?;
                 Ok(((val, pruned), true))
             },
-            |(_, pruned)| cleanup_pruned(c, pruned, None),
+            |(_, pruned)| {
+                cleanup_pruned(c, pruned, None);
+                c.registry
+                    .lock()
+                    .unwrap()
+                    .telemetry
+                    .record_enqueue(&request_id_for_tel, crate::telemetry::now_ms());
+            },
         )?;
         Ok(val)
     })
@@ -435,6 +444,11 @@ async fn enqueue_lean(
         }
         let request_id = payload.request.request_id.clone();
         let status = cfg.draft_queue.lock().unwrap().enqueue(payload, now())?;
+        cfg.registry
+            .lock()
+            .unwrap()
+            .telemetry
+            .record_enqueue(&request_id, crate::telemetry::now_ms());
         cfg.notify_draft.notify_waiters();
         return Ok(Json(json!({
             "status": status,
@@ -504,10 +518,10 @@ async fn enqueue_lean(
             },
             |(_, pruned, _)| {
                 cleanup_pruned(c, pruned, Some(&request_id_for_map));
-                c.registry
-                    .lock()
-                    .unwrap()
-                    .record_submitter(&request_id_for_map, submitter.as_deref());
+                let mut reg = c.registry.lock().unwrap();
+                reg.record_submitter(&request_id_for_map, submitter.as_deref());
+                reg.telemetry
+                    .record_enqueue(&request_id_for_map, crate::telemetry::now_ms());
             },
             |(_, _, wrote_new_payload)| {
                 if *wrote_new_payload {
@@ -596,6 +610,11 @@ async fn enqueue_runner(
             },
             |(_, pruned, _)| {
                 cleanup_pruned(c, pruned, Some(&request_id_for_cleanup));
+                c.registry
+                    .lock()
+                    .unwrap()
+                    .telemetry
+                    .record_enqueue(&request_id_for_cleanup, crate::telemetry::now_ms());
             },
             |(_, _, wrote_new_payload)| {
                 if *wrote_new_payload {
@@ -915,7 +934,8 @@ pub(crate) async fn claim_once_for_worker_locked(
         if w.synthetic_excluded_config.is_some() && !excluded {
             w.synthetic_excluded_config = None;
         }
-        if w.is_cooling(t) || w.synthetic_retry_until > t || excluded {
+        if w.is_cooling(t) || w.is_chronically_degraded() || w.synthetic_retry_until > t || excluded
+        {
             (true, None, false)
         } else if let Some(existing) = w.synthetic.as_mut() {
             // A retry may only recover its own protocol and configuration.
@@ -1097,10 +1117,14 @@ pub(crate) async fn claim_once_for_worker_locked(
             if let Some((request, lease, payload_opt)) = claimed {
                 // Advance canary counter at Trusted dispatch time so burst claims
                 // cannot lease multiple trusted jobs at `jobs_since_canary == 0`.
-                if !fresh_id.is_static {
+                {
                     let mut reg = cfg.registry.lock().unwrap();
-                    if let Some(w) = reg.workers.get_mut(&fresh_id.worker_id) {
-                        w.jobs_since_canary = w.jobs_since_canary.saturating_add(1);
+                    reg.telemetry
+                        .record_claim(&request.request_id, crate::telemetry::now_ms());
+                    if !fresh_id.is_static {
+                        if let Some(w) = reg.workers.get_mut(&fresh_id.worker_id) {
+                            w.jobs_since_canary = w.jobs_since_canary.saturating_add(1);
+                        }
                     }
                 }
                 let payload = match payload_opt {
@@ -1149,6 +1173,11 @@ pub(crate) async fn claim_once_for_worker_locked(
             cfg.lease_ttl_secs,
             admission_cap,
         ) {
+            cfg.registry
+                .lock()
+                .unwrap()
+                .telemetry
+                .record_claim(&request.request_id, crate::telemetry::now_ms());
             return Ok(Some(ClaimedDispatch {
                 kind: ClaimedKind::Draft,
                 request,
@@ -1226,6 +1255,9 @@ async fn capacity(
     let Some(w) = reg.touch(&identity, t) else {
         return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_workers"));
     };
+    let version_changed = worker_version
+        .as_deref()
+        .is_some_and(|v| w.worker_version.as_deref() != Some(v));
     if let Some(version) = worker_version {
         w.worker_version = Some(version);
     }
@@ -1235,6 +1267,9 @@ async fn capacity(
         .capacity_config_id
         .as_deref()
         .is_some_and(|prev| prev != report.config_id);
+    if config_changed || version_changed {
+        w.recent_outcomes.clear();
+    }
     if config_changed {
         if w.capacity_config_changes_window_start == 0
             || t.saturating_sub(w.capacity_config_changes_window_start)
@@ -1578,9 +1613,10 @@ async fn start_execution(
                     return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
                 }
                 s.started = true;
-                w.last_seen = t;
+                w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
                 return Ok(Json(json!({"status":"started"})));
             }
+            w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
         }
     }
     if cfg.supports_draft_queue() {
@@ -1753,7 +1789,7 @@ async fn fetch_payload(
     {
         let mut reg = cfg.registry.lock().unwrap();
         if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
-            w.last_seen = t;
+            w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
             if let Some(synth) = &w.synthetic {
                 if synth.request.request_id == r.request_id {
                     if synth.lease.lease_id == r.lease_id && synth.lease.expires_at > t {
@@ -1823,7 +1859,7 @@ async fn fetch_runner_payload(
     {
         let mut reg = cfg.registry.lock().unwrap();
         if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
-            w.last_seen = t;
+            w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
         }
     }
     let wid = identity.worker_id.clone();
@@ -1894,7 +1930,7 @@ async fn renew(
     {
         let mut reg = cfg.registry.lock().unwrap();
         if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
-            w.last_seen = t;
+            w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
             if let Some(synth) = w.synthetic.as_mut() {
                 if synth.request.request_id == r.request_id {
                     if synth.lease.lease_id != r.lease_id || synth.lease.expires_at <= t {
@@ -2074,7 +2110,7 @@ async fn complete(
             }) {
                 w.compat = None;
             }
-            w.last_seen = t;
+            w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
             Some(synth)
         } else {
             None
@@ -2106,8 +2142,10 @@ async fn complete(
             .complete(&identity.worker_id, &r, t)?;
         {
             let mut reg = cfg.registry.lock().unwrap();
+            let terminal = matches!(outcome, DraftCompleteOutcome::Completed { .. });
             if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
-                w.last_seen = t;
+                w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
+                w.record_peak_rss_kb(r.peak_rss_kb);
                 if w.compat
                     .as_ref()
                     .is_some_and(|b| b.request.request_id == r.request_id)
@@ -2123,13 +2161,24 @@ async fn complete(
                     )
                 );
                 w.record_check_outcome(r.outcome, r.failure_class, t);
-                if matches!(outcome, DraftCompleteOutcome::Completed { .. }) {
-                    w.jobs_since_canary = w.jobs_since_canary.saturating_add(1);
-                } else if !is_job_budget_fault {
+                if r.outcome == Outcome::InfraFault && !is_job_budget_fault && !w.is_static {
                     w.ready = false;
                     w.trusted_ready = false;
+                } else if terminal {
+                    w.jobs_since_canary = w.jobs_since_canary.saturating_add(1);
                 }
             }
+            reg.telemetry.record_completion(
+                &r.request_id,
+                &identity.worker_id,
+                identity.member_id.as_deref(),
+                r.outcome,
+                r.failure_class,
+                r.elapsed_ms,
+                r.peak_rss_kb,
+                terminal,
+                crate::telemetry::now_ms(),
+            );
         }
         if matches!(outcome, DraftCompleteOutcome::Requeued) {
             cfg.notify_draft.notify_waiters();
@@ -2428,29 +2477,38 @@ async fn stats(State(cfg): State<App>, headers: HeaderMap) -> Result<Json<Value>
     verify_host(&cfg, &headers)?;
     run_blocking(cfg, move |c| {
         let t = now();
-        let (trusted_queued, trusted_leased, trusted_active_by_worker) = c.queue.read(|q| {
-            let mut queued: u64 = 0;
-            let mut leased: u64 = 0;
-            let mut by_worker: HashMap<String, u64> = HashMap::new();
-            for job in q.jobs.values() {
-                match job.state {
-                    JobState::Queued => queued += 1,
-                    JobState::Leased => match &job.active_lease {
-                        Some(l) if l.expires_at > t => {
-                            leased += 1;
-                            *by_worker.entry(l.worker_id.clone()).or_insert(0) += 1;
+        let (trusted_queued, trusted_leased, trusted_active_by_worker, mut queued_ids) =
+            c.queue.read(|q| {
+                let mut queued: u64 = 0;
+                let mut leased: u64 = 0;
+                let mut by_worker: HashMap<String, u64> = HashMap::new();
+                let mut ids: Vec<String> = Vec::new();
+                for job in q.jobs.values() {
+                    match job.state {
+                        JobState::Queued => {
+                            queued += 1;
+                            ids.push(job.request.request_id.clone());
                         }
-                        _ => queued += 1,
-                    },
-                    JobState::Completed | JobState::Exhausted => {}
+                        JobState::Leased => match &job.active_lease {
+                            Some(l) if l.expires_at > t => {
+                                leased += 1;
+                                *by_worker.entry(l.worker_id.clone()).or_insert(0) += 1;
+                            }
+                            _ => {
+                                queued += 1;
+                                ids.push(job.request.request_id.clone());
+                            }
+                        },
+                        JobState::Completed | JobState::Exhausted => {}
+                    }
                 }
-            }
-            Ok((queued, leased, by_worker))
-        })?;
+                Ok((queued, leased, by_worker, ids))
+            })?;
 
         let (draft_queued, draft_leased, draft_active_by_worker) = if c.supports_draft_queue() {
             let mut dq = c.draft_queue.lock().unwrap();
             let (q, l) = dq.counts(t);
+            queued_ids.extend(dq.queued_request_ids());
             let mut by_worker = HashMap::new();
             let reg = c.registry.lock().unwrap();
             for wid in reg.workers.keys() {
@@ -2466,6 +2524,9 @@ async fn stats(State(cfg): State<App>, headers: HeaderMap) -> Result<Json<Value>
 
         let lane_name = LeanLane::from_scope(&c.cap, &c.environment).map(LeanLane::capacity_lane);
         let mut reg = c.registry.lock().unwrap();
+        let max_wait = reg
+            .telemetry
+            .max_queued_wait_ms(&queued_ids, crate::telemetry::now_ms());
         let payload = reg.build_stats_json(
             t,
             &c.cap,
@@ -2480,6 +2541,7 @@ async fn stats(State(cfg): State<App>, headers: HeaderMap) -> Result<Json<Value>
             draft_leased,
             &draft_active_by_worker,
             &c.quarantine,
+            max_wait,
         );
         Ok(payload)
     })

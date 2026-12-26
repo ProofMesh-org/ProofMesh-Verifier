@@ -6,13 +6,17 @@ use crate::{
     canary::{CanaryEngine, CanaryKind},
     payload::LeanPayload,
     quarantine::QuarantineStore,
+    telemetry::{
+        kb_to_mb, TelemetryTracker, CHRONIC_RECENT_MIN_ENV_FAULTS, CHRONIC_RECENT_MIN_SAMPLES,
+        CHRONIC_RECENT_WINDOW, CHRONIC_ZERO_PASS_ENV_FAULTS,
+    },
 };
 use pm_verifier_contract::protocol::{
     format_lease_id, ExecutionLease, FailureClass, Outcome, Request,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 pub const MAX_WORKERS: usize = 2_048;
 pub const WORKER_ONLINE_WINDOW_SECS: u64 = 120;
@@ -148,6 +152,10 @@ pub struct WorkerState {
     pub compat: Option<CompatBinding>,
     /// Verified Lean modules last advertised by this worker on `/v1/resource-claim`.
     pub verified_modules: BTreeSet<String>,
+    /// Rolling window of recent check outcomes: 0=passed, 1=failed, 2=env_fault.
+    pub recent_outcomes: VecDeque<u8>,
+    pub last_peak_rss_mb: Option<f64>,
+    pub max_peak_rss_mb: Option<f64>,
 }
 
 impl WorkerState {
@@ -214,9 +222,52 @@ impl WorkerState {
         self.last_seen > 0 && now.saturating_sub(self.last_seen) < WORKER_ONLINE_WINDOW_SECS
     }
 
+    /// Keep active capacity alive while a worker is executing/renewing a leased job.
+    pub fn touch_active_capacity(&mut self, now: u64, ttl_secs: u64) {
+        self.last_seen = now;
+        if self.capacity_config_id.is_some() && self.capacity_available_slots > 0 {
+            self.capacity_expires_at = self.capacity_expires_at.max(now.saturating_add(ttl_secs));
+        }
+    }
+
+    pub fn record_peak_rss_kb(&mut self, peak_rss_kb: Option<u64>) {
+        if let Some(kb) = peak_rss_kb.filter(|&k| k > 0) {
+            let mb = kb_to_mb(kb);
+            self.last_peak_rss_mb = Some(mb);
+            self.max_peak_rss_mb = Some(self.max_peak_rss_mb.map_or(mb, |m| m.max(mb)));
+        }
+    }
+
+    fn push_recent_outcome(&mut self, kind: u8) {
+        if self.recent_outcomes.len() >= CHRONIC_RECENT_WINDOW {
+            self.recent_outcomes.pop_front();
+        }
+        self.recent_outcomes.push_back(kind);
+    }
+
+    /// Detects workers with chronic environment faults (e.g. 0 passes with >=10
+    /// env faults, or >=50% env faults across the recent attempt window).
+    pub fn is_chronically_degraded(&self) -> bool {
+        if self.is_static {
+            return false;
+        }
+        if self.environment_faults >= CHRONIC_ZERO_PASS_ENV_FAULTS && self.jobs_completed == 0 {
+            return true;
+        }
+        let recent_total = self.recent_outcomes.len();
+        if recent_total >= CHRONIC_RECENT_MIN_SAMPLES {
+            let recent_env = self.recent_outcomes.iter().filter(|&&o| o == 2).count();
+            if recent_env >= CHRONIC_RECENT_MIN_ENV_FAULTS && recent_env * 2 >= recent_total {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn record_fault(&mut self, now: u64) {
         self.environment_faults = self.environment_faults.saturating_add(1);
         self.jobs_failed = self.jobs_failed.saturating_add(1);
+        self.push_recent_outcome(2);
         if !self.is_static {
             self.fault_streak = self.fault_streak.saturating_add(1);
             let penalty = if self.fault_streak >= 2 {
@@ -238,12 +289,14 @@ impl WorkerState {
             Outcome::Passed => {
                 self.jobs_completed = self.jobs_completed.saturating_add(1);
                 self.verification_checks = self.verification_checks.saturating_add(1);
+                self.push_recent_outcome(0);
                 self.fault_streak = 0;
                 self.cooldown_until = 0;
             }
             Outcome::Failed => {
                 self.jobs_failed = self.jobs_failed.saturating_add(1);
                 self.verification_checks = self.verification_checks.saturating_add(1);
+                self.push_recent_outcome(1);
                 self.fault_streak = 0;
                 self.cooldown_until = 0;
             }
@@ -276,6 +329,7 @@ pub struct WorkerRegistry {
     /// `request_id -> submitter_member_id` for anti-self-verification.
     pub submitters: HashMap<String, String>,
     pub declined_synthetic: HashMap<(String, String, String), u64>,
+    pub telemetry: TelemetryTracker,
 }
 
 impl WorkerRegistry {
@@ -506,6 +560,7 @@ impl WorkerRegistry {
         draft_leased: u64,
         draft_active_by_worker: &HashMap<String, u64>,
         quarantine: &QuarantineStore,
+        max_queued_wait_ms: Option<u64>,
     ) -> Value {
         self.reap(now);
         let mut workers_json = Vec::new();
@@ -528,6 +583,7 @@ impl WorkerRegistry {
             let q_rec = quarantine.get_for_identity(wid, w.member_id.as_deref());
             let quarantined = q_rec.is_some();
             let online = !quarantined && w.is_online(now);
+            let degraded = !quarantined && w.is_chronically_degraded();
             let cooling = !quarantined && w.is_cooling(now);
             let probing = !quarantined
                 && !w.is_static
@@ -538,7 +594,7 @@ impl WorkerRegistry {
             let max_slots = w.max_slots();
             max_concurrency = max_concurrency.max(u64::from(max_slots));
             let resource_slots = w.admission_slots(now);
-            let ready = !quarantined && !cooling && !probing && resource_slots > 0;
+            let ready = !quarantined && !degraded && !cooling && !probing && resource_slots > 0;
             let trusted_dispatch = online && ready && w.trusted;
 
             let trusted_active = trusted_active_by_worker.get(wid).copied().unwrap_or(0);
@@ -588,6 +644,8 @@ impl WorkerRegistry {
                 "QUARANTINED"
             } else if !online {
                 "OFFLINE"
+            } else if degraded {
+                "DEGRADED"
             } else if cooling {
                 "COOLDOWN"
             } else if probing {
@@ -648,6 +706,9 @@ impl WorkerRegistry {
                 "jobs_failed": w.jobs_failed,
                 "verification_checks": w.verification_checks,
                 "environment_faults": w.environment_faults,
+                "degraded_reason": degraded.then_some("CHRONIC_ENV_FAULTS"),
+                "peak_rss_mb": w.last_peak_rss_mb,
+                "max_peak_rss_mb": w.max_peak_rss_mb,
                 "canary_passed": w.canary_passed,
                 "canary_failed": w.canary_failed,
                 "cooldown_until": cooling.then_some(w.cooldown_until),
@@ -708,7 +769,9 @@ impl WorkerRegistry {
         }
 
         workers_json.sort_by(|a, b| a["worker_id"].as_str().cmp(&b["worker_id"].as_str()));
-        json!({
+        let queued_total = trusted_queued.saturating_add(draft_queued);
+        let leased_total = trusted_leased.saturating_add(draft_leased);
+        let mut payload = json!({
             "online_workers": online_workers,
             "total_workers": workers_json.len() as u64,
             "trusted_workers": trusted_workers,
@@ -720,12 +783,19 @@ impl WorkerRegistry {
             "available_draft_slots": available_draft_slots,
             "total_slots": total_slots,
             "max_concurrency": max_concurrency,
-            "queued_jobs": trusted_queued.saturating_add(draft_queued),
+            "queued_jobs": queued_total,
             "queued_trusted_jobs": trusted_queued,
             "queued_draft_jobs": draft_queued,
-            "leased_jobs": trusted_leased.saturating_add(draft_leased),
+            "leased_jobs": leased_total,
             "workers": workers_json,
-        })
+        });
+        self.telemetry.merge_into_stats(
+            &mut payload,
+            queued_total,
+            leased_total,
+            max_queued_wait_ms,
+        );
+        payload
     }
 }
 
@@ -767,6 +837,7 @@ mod tests {
             0,
             &HashMap::new(),
             &quarantine,
+            None,
         );
         assert_eq!(payload["max_concurrency"], 4);
         assert_eq!(payload["total_slots"], 4);
@@ -778,6 +849,63 @@ mod tests {
         assert_eq!(row["available_slots"], 2);
         assert_eq!(row["available_trusted_slots"], 0);
         assert_eq!(row["available_draft_slots"], 2);
+    }
+
+    #[test]
+    fn chronic_env_fault_worker_is_marked_degraded_and_not_ready() {
+        let temp = tempfile::tempdir().unwrap();
+        let quarantine = QuarantineStore::load(temp.path()).unwrap();
+        let mut registry = WorkerRegistry::default();
+        let mut w = WorkerState {
+            worker_version: Some("compat-v3".into()),
+            last_seen: 1_000,
+            ready: true,
+            trusted: false,
+            canary_verified: true,
+            ..Default::default()
+        };
+        for i in 0..10 {
+            w.record_fault(500 + i);
+        }
+        // Cooldown expired by t=1_000, yet chronic env faults with 0 passes must remain DEGRADED.
+        assert!(!w.is_cooling(1_000));
+        assert!(w.is_chronically_degraded());
+        registry.workers.insert("compat-1".into(), w);
+        let payload = registry.build_stats_json(
+            1_000,
+            "lean4:l1",
+            "env",
+            Some("L1"),
+            true,
+            0,
+            0,
+            0,
+            &HashMap::new(),
+            0,
+            0,
+            &HashMap::new(),
+            &quarantine,
+            None,
+        );
+        let row = &payload["workers"][0];
+        assert_eq!(row["health_status"], "DEGRADED");
+        assert_eq!(row["ready"], false);
+        assert_eq!(row["available_slots"], 0);
+        assert_eq!(row["degraded_reason"], "CHRONIC_ENV_FAULTS");
+    }
+
+    #[test]
+    fn active_capacity_touch_prevents_mid_job_capacity_expiry() {
+        let mut w = WorkerState {
+            capacity_config_id: Some("cfg-1".into()),
+            capacity_available_slots: 1,
+            capacity_max_slots: 1,
+            capacity_expires_at: 1_090,
+            ..Default::default()
+        };
+        w.touch_active_capacity(1_080, 90);
+        assert_eq!(w.capacity_expires_at, 1_170);
+        assert_eq!(w.admission_slots(1_150), 1);
     }
 
     #[test]
@@ -813,6 +941,7 @@ mod tests {
                 0,
                 &HashMap::new(),
                 &quarantine,
+                None,
             )
         };
         // Legacy workers have one slot each. Both accept drafts and only

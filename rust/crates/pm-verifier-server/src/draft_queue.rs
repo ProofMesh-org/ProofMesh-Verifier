@@ -91,14 +91,7 @@ impl DraftQueue {
                     job.failed_workers.insert(a.lease.worker_id, now);
                     self.pending.push_front(job);
                 } else {
-                    self.settled.record(
-                        a.job,
-                        a.lease.worker_id,
-                        Outcome::InfraFault,
-                        Some(FailureClass::Timeout),
-                        Some("draft verification lease expired".into()),
-                        now,
-                    );
+                    self.settled.record_timeout(a.job, a.lease.worker_id, now);
                 }
             }
         }
@@ -421,15 +414,16 @@ impl DraftQueue {
             return Ok(DraftCompleteOutcome::Requeued);
         }
         let passed = receipt.outcome == Outcome::Passed;
-        self.settled.record(
-            job,
-            worker_id.to_owned(),
-            receipt.outcome,
-            receipt.failure_class,
-            receipt.detail.clone(),
-            now,
-        );
+        self.settled
+            .record_receipt(job, worker_id.to_owned(), receipt, now);
         Ok(DraftCompleteOutcome::Completed { passed })
+    }
+
+    pub fn queued_request_ids(&self) -> Vec<String> {
+        self.pending
+            .iter()
+            .map(|j| j.payload.request.request_id.clone())
+            .collect()
     }
 
     pub fn status(&mut self, request_id: &str, now: u64) -> Option<Value> {

@@ -475,24 +475,28 @@ pub(super) struct DispatchOutcome {
     pub(super) failure: Option<FailureClass>,
     pub(super) detail: Option<String>,
     pub(super) withdraw_modules: BTreeSet<String>,
+    pub(super) elapsed_ms: Option<u64>,
+    pub(super) peak_rss_kb: Option<u64>,
 }
 
 impl DispatchOutcome {
-    pub(super) fn new(
-        outcome: Outcome,
-        failure: Option<FailureClass>,
-        detail: Option<String>,
-    ) -> Self {
+    pub(super) fn new(o: Outcome, f: Option<FailureClass>, d: Option<String>) -> Self {
         Self {
-            outcome,
-            failure,
-            detail,
+            outcome: o,
+            failure: f,
+            detail: d,
             withdraw_modules: BTreeSet::new(),
+            elapsed_ms: None,
+            peak_rss_kb: None,
         }
     }
-
     pub(super) fn env_fault(detail: Option<String>) -> Self {
         Self::new(Outcome::InfraFault, Some(FailureClass::Environment), detail)
+    }
+    fn with_metrics(mut self, elapsed: Duration, peak_rss_kb: Option<u64>) -> Self {
+        self.elapsed_ms = Some(elapsed.as_millis() as u64);
+        self.peak_rss_kb = peak_rss_kb;
+        self
     }
 }
 
@@ -523,17 +527,11 @@ fn execute_lean(plan: &LeanPlan, cfg: &ServiceConfig, cancel: &AtomicBool) -> Di
     let required: Vec<&str> = plan.required_modules.iter().map(String::as_str).collect();
     if let Err((class, withdraw_modules)) = check_required(&verifier, &required, cancel) {
         return DispatchOutcome {
-            outcome: Outcome::InfraFault,
-            failure: Some(class),
-            detail: None,
             withdraw_modules,
+            ..DispatchOutcome::new(Outcome::InfraFault, Some(class), None)
         };
     }
-    let signatures = plan
-        .signatures
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
+    let signatures: Vec<&str> = plan.signatures.iter().map(String::as_str).collect();
     let module = Module {
         source: &plan.source,
         signatures: &signatures,
@@ -541,33 +539,34 @@ fn execute_lean(plan: &LeanPlan, cfg: &ServiceConfig, cancel: &AtomicBool) -> Di
         target_module: plan.target_module.as_deref(),
     };
     if let Some(specialized) = &cfg.specialized {
+        let started = Instant::now();
         let (outcome, failure, detail) =
             specialized.execute(verifier, &module, &plan.request, cancel);
-        return DispatchOutcome::new(outcome, failure, detail);
+        return DispatchOutcome::new(outcome, failure, detail)
+            .with_metrics(started.elapsed(), None);
     }
     if plan.allow_sorry {
         let result = verifier.verify_template(&module, cancel);
         let detail = detail_from_diagnostic(&result.diagnostic);
-        if result.elaborated && result.guard_ok && result.compiler_checked {
+        let out = if result.elaborated && result.guard_ok && result.compiler_checked {
             DispatchOutcome::new(Outcome::Passed, None, None)
         } else if result.execution_class == Some(ExecutionClass::LeanDiag) {
             DispatchOutcome::new(Outcome::Failed, Some(FailureClass::ProofRejected), detail)
         } else {
             let class = failure_class_for_non_diag(result.execution_class, &result.diagnostic);
             DispatchOutcome::new(Outcome::InfraFault, Some(class), detail)
-        }
+        };
+        out.with_metrics(result.elapsed, result.peak_rss_kb)
     } else {
         let result = verifier.verify(&module, cancel);
         let detail = detail_from_diagnostic(&result.diagnostic);
-        if result.ok && result.guard_ok && result.compiler_checked {
+        let out = if result.ok && result.guard_ok && result.compiler_checked {
             DispatchOutcome::new(Outcome::Passed, None, None)
         } else if result.counts_toward_job_outcome() {
             if let Err((class, withdraw_modules)) = check_required(&verifier, &required, cancel) {
                 DispatchOutcome {
-                    outcome: Outcome::InfraFault,
-                    failure: Some(class),
-                    detail: None,
                     withdraw_modules,
+                    ..DispatchOutcome::new(Outcome::InfraFault, Some(class), None)
                 }
             } else {
                 DispatchOutcome::new(Outcome::Failed, Some(FailureClass::ProofRejected), detail)
@@ -577,18 +576,17 @@ fn execute_lean(plan: &LeanPlan, cfg: &ServiceConfig, cancel: &AtomicBool) -> Di
             let withdraw_modules = if class == FailureClass::Environment && result.guard_ok {
                 check_required(&verifier, &required, cancel)
                     .err()
-                    .map(|(_, missing)| missing)
+                    .map(|(_, m)| m)
                     .unwrap_or_default()
             } else {
                 BTreeSet::new()
             };
             DispatchOutcome {
-                outcome: Outcome::InfraFault,
-                failure: Some(class),
-                detail,
                 withdraw_modules,
+                ..DispatchOutcome::new(Outcome::InfraFault, Some(class), detail)
             }
-        }
+        };
+        out.with_metrics(result.elapsed, result.peak_rss_kb)
     }
 }
 
@@ -1103,6 +1101,7 @@ pub(super) fn dispatch_plan(
         Plan::Lean(p) if validate_lean_plan(&p, request, cfg) => execute_lean(&p, cfg, cancel),
         Plan::Runner(p) => match validate_runner_plan(&p, request, cfg) {
             Some((program, job_json, parsed_job)) => {
+                let started = Instant::now();
                 let (o, f, detail) = execute_runner(
                     &p,
                     &program,
@@ -1111,7 +1110,7 @@ pub(super) fn dispatch_plan(
                     cfg.runner_max_mem_bytes,
                     cancel,
                 );
-                DispatchOutcome::new(o, f, detail)
+                DispatchOutcome::new(o, f, detail).with_metrics(started.elapsed(), None)
             }
             None => DispatchOutcome::env_fault(Some("invalid runner plan or job_json".into())),
         },
