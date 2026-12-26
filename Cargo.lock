@@ -703,7 +703,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pm-executor"
-version = "4.2.0"
+version = "4.2.1"
 dependencies = [
  "libc",
  "pm-verifier-contract",
@@ -725,14 +725,14 @@ dependencies = [
 
 [[package]]
 name = "pm-verifier-domain"
-version = "4.2.0"
+version = "4.2.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "pm-verifier-server"
-version = "4.2.0"
+version = "4.2.1"
 dependencies = [
  "axum",
  "getrandom 0.2.17",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "pm-worker"
-version = "4.2.0"
+version = "4.2.1"
 dependencies = [
  "getrandom 0.2.17",
  "hex",

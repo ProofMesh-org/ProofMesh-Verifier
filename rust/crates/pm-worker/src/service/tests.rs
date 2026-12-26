@@ -1939,7 +1939,7 @@ fn lean_threads_use_shared_effective_cpu_budget() {
         Err(ThreadConfigError::OverBudget)
     );
     assert_eq!(resolve_lean_threads(None, 24, 4_000), Ok(4));
-    assert_eq!(resolve_lean_threads(None, 24, 24_000), Ok(16));
+    assert_eq!(resolve_lean_threads(None, 24, 24_000), Ok(8));
     assert_eq!(resolve_lean_threads(None, 24, 500), Ok(1));
     assert_eq!(resolve_lean_threads(Some(4), 24, 4_000), Ok(4));
     assert_eq!(

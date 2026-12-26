@@ -3,6 +3,8 @@ use std::sync::mpsc;
 
 #[path = "completion_compat.rs"]
 mod completion_compat;
+#[path = "probe_422_tests.rs"]
+mod probe_422_tests;
 
 /// Change the sampled host *after* receiving the HTTP long poll. The first
 /// lease must be returned without a receipt, then three spaced samples must
