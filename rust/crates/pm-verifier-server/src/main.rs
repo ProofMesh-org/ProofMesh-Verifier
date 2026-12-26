@@ -71,6 +71,7 @@ const MAX_WORKER_CONNECTIONS_LIMIT: usize = 8_192;
 const MAX_BLOCKING_SLOTS: usize = 16;
 // Exceeds max long-poll window (25s) with comfortable margin.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(40);
+const DEFAULT_MAX_QUEUE_WAIT_SECS: u64 = 86_400;
 const BACKGROUND_PRUNE_INTERVAL: Duration = Duration::from_secs(600);
 
 #[derive(Debug)]
@@ -446,6 +447,16 @@ fn load_config() -> Result<LoadedServer, StartupError> {
         },
         10_000,
     )?;
+    let max_queue_wait_secs = parse_u64_env(
+        "PM_VERIFY_MAX_QUEUE_WAIT_SECS",
+        DEFAULT_MAX_QUEUE_WAIT_SECS,
+        365 * 86_400,
+    )?;
+    if max_queue_wait_secs == 0 {
+        return Err(StartupError::InvalidConfig(
+            "PM_VERIFY_MAX_QUEUE_WAIT_SECS must be positive",
+        ));
+    }
     let retention_secs = parse_u64_env(
         "PM_VERIFY_RETENTION_SECS",
         DEFAULT_RETENTION_SECS,
@@ -526,6 +537,7 @@ fn load_config() -> Result<LoadedServer, StartupError> {
         allow_self_verify,
         canary_interval,
         retention_secs,
+        max_queue_wait_secs,
         max_retained_jobs: DEFAULT_MAX_RETAINED_JOBS,
         enable_draft_compat,
         host_callback_token,
@@ -656,14 +668,27 @@ async fn run() -> Result<(), StartupError> {
         );
     }
 
-    // Background periodic pruner to keep queue.json well below 4096 entries.
+    // Reap on startup and periodically even when every worker is offline.
+    // Keep the more expensive sidecar sweep on its own schedule.
     let prune_cfg = loaded.cfg.clone();
     let prune_stop = shutdown.clone();
     tokio::spawn(async move {
+        let mut reap = tokio::time::interval(Duration::from_secs(prune_cfg.lease_ttl_secs.min(30)));
+        let mut prune = tokio::time::interval_at(
+            tokio::time::Instant::now() + BACKGROUND_PRUNE_INTERVAL,
+            BACKGROUND_PRUNE_INTERVAL,
+        );
+        reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = prune_stop.notified() => break,
-                _ = tokio::time::sleep(BACKGROUND_PRUNE_INTERVAL) => {
+                _ = reap.tick() => {
+                    if let Err(err) = http::recover_stalled_jobs(&prune_cfg).await {
+                        eprintln!("pm-verifier-server: queue recovery failed ({})", err.code);
+                    }
+                }
+                _ = prune.tick() => {
                     prune_settled_queue_entries(&prune_cfg).await;
                 }
             }

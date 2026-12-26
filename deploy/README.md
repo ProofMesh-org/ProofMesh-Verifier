@@ -27,7 +27,8 @@ PM_VERIFY_CANARY_INTERVAL=10
 PM_VERIFY_ENABLE_DRAFT_COMPAT=1
 # Optional tuning:
 # PM_VERIFY_LEASE_TTL_SECS=120         # range [5, 3600]
-# PM_VERIFY_RETENTION_SECS=86400       # settled-job pruning TTL (max 365d; cap 3072 jobs, pruned every 600s)
+# PM_VERIFY_MAX_QUEUE_WAIT_SECS=86400  # time from enqueue to last allowed dispatch, 1s to 365d
+# PM_VERIFY_RETENTION_SECS=86400       # minimum settled-job retention (max 365d, 0 keeps latest 3072 settled jobs)
 # PM_VERIFY_ALLOW_NON_LOOPBACK=0       # set 1 only behind TLS proxy
 # Optional worker connection cap (128..=8192, default 2560; clamped to RLIMIT_NOFILE - 512):
 # PM_VERIFY_MAX_CONNECTIONS=2560
