@@ -125,6 +125,9 @@ pub struct WorkerState {
     pub jobs_failed: u64,
     pub verification_checks: u64,
     pub environment_faults: u64,
+    /// Health is scoped to the current capacity config, unlike lifetime stats.
+    pub config_environment_faults: u64,
+    pub config_has_passed: bool,
     pub send_memory_mb: bool,
     pub client_sets_memory_mb: bool,
     pub synthetic: Option<SyntheticJob>,
@@ -245,13 +248,27 @@ impl WorkerState {
         self.recent_outcomes.push_back(kind);
     }
 
+    pub fn reset_config_health(&mut self) {
+        if self.is_chronically_degraded() {
+            // Require a fresh probe before releasing real work to the repaired worker.
+            self.ready = false;
+            self.trusted_ready = false;
+            self.fault_streak = 0;
+            self.cooldown_until = 0;
+        }
+        self.config_environment_faults = 0;
+        self.config_has_passed = false;
+        self.recent_outcomes.clear();
+    }
+
     /// Detects workers with chronic environment faults (e.g. 0 passes with >=10
     /// env faults, or >=50% env faults across the recent attempt window).
     pub fn is_chronically_degraded(&self) -> bool {
         if self.is_static {
             return false;
         }
-        if self.environment_faults >= CHRONIC_ZERO_PASS_ENV_FAULTS && self.jobs_completed == 0 {
+        if !self.config_has_passed && self.config_environment_faults >= CHRONIC_ZERO_PASS_ENV_FAULTS
+        {
             return true;
         }
         let recent_total = self.recent_outcomes.len();
@@ -266,6 +283,7 @@ impl WorkerState {
 
     pub fn record_fault(&mut self, now: u64) {
         self.environment_faults = self.environment_faults.saturating_add(1);
+        self.config_environment_faults = self.config_environment_faults.saturating_add(1);
         self.jobs_failed = self.jobs_failed.saturating_add(1);
         self.push_recent_outcome(2);
         if !self.is_static {
@@ -287,6 +305,7 @@ impl WorkerState {
     ) {
         match outcome {
             Outcome::Passed => {
+                self.config_has_passed = true;
                 self.jobs_completed = self.jobs_completed.saturating_add(1);
                 self.verification_checks = self.verification_checks.saturating_add(1);
                 self.push_recent_outcome(0);

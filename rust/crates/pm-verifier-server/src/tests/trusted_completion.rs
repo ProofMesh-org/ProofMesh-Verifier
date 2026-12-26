@@ -56,6 +56,124 @@ async fn worker_stats(router: &Router) -> Value {
 }
 
 #[tokio::test]
+async fn completion_merges_optional_headers_before_signing_and_replay() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = static_test_app(td.path(), KEY_V1, None);
+    let router = build_router(cfg.clone());
+    for id in ["headers", "mixed", "body"] {
+        enqueue(&router, id).await;
+        let lease = claim_as(&router, WORKER_TOKEN, &[], Code::OK).await;
+        let mut receipt = make_receipt(&lease, "passed", None);
+        if id != "headers" {
+            receipt["elapsed_ms"] = json!(0);
+        }
+        if id == "body" {
+            receipt["peak_rss_kb"] = json!(1024);
+        }
+        let (code, _, result) = send_req(
+            &router,
+            Method::POST,
+            "/v1/complete",
+            Some(WORKER_TOKEN),
+            &[("x-pm-elapsed-ms", "123"), ("x-pm-peak-rss-kb", "4096")],
+            Some(receipt),
+        )
+        .await;
+        assert_eq!(code, Code::OK, "{result}");
+        let merged = &result["receipt"];
+        assert_eq!(merged["elapsed_ms"], if id == "headers" { 123 } else { 0 });
+        assert_eq!(
+            merged["peak_rss_kb"],
+            if id == "body" { 1024 } else { 4096 }
+        );
+        let expected = serde_json::from_value(merged.clone()).unwrap();
+        let signed = cfg.signer.load(id, &expected).unwrap().unwrap();
+        assert_eq!(signed, cfg.signer.sign(&expected).unwrap());
+        assert_eq!(
+            submit(&router, WORKER_TOKEN, merged).await["status"],
+            "replayed"
+        );
+    }
+    let (_, _, stats) = send_json(&router, Method::GET, "/v1/stats", Some(HOST_TOKEN), None).await;
+    assert_eq!(stats["worker_attempt_ms"]["samples"], 3);
+    assert_eq!(stats["peak_rss_mb"]["max"], 4.0);
+}
+
+#[tokio::test]
+async fn degraded_worker_needs_a_new_config_and_passing_probe_before_dispatch() {
+    let td = tempfile::tempdir().unwrap();
+    let token = "pmt_recovery_worker_0123456789abcdef";
+    let host = Arc::new(Mutex::new(MockHostState::default()));
+    host.lock().unwrap().tokens.insert(
+        token.into(),
+        ("verifier".into(), vec!["trusted_verifier".into()]),
+    );
+    let cfg = unified_test_app(td.path(), spawn_mock_host(host).await, 0, false);
+    let router = build_router(cfg.clone());
+    let post = |path, body| send_json(&router, Method::POST, path, Some(token), body);
+    let start_probe = async || {
+        let (code, _, probe) = post("/v1/resource-claim", None).await;
+        assert_eq!(code, Code::OK);
+        assert!(
+            probe["request"]["request_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("probe-")),
+            "{probe}"
+        );
+        let start = json!({
+            "request_id": probe["request"]["request_id"],
+            "lease_id": probe["lease"]["lease_id"]
+        });
+        assert_eq!(post("/v1/start", Some(start)).await.0, Code::OK);
+        probe
+    };
+    let report = |id: &str| {
+        Some(json!({
+            "protocol": 1, "available_slots": 1, "reason": "ready", "config_id": id, "mathlib": true
+        }))
+    };
+    assert_eq!(
+        post("/v1/capacity", report("config-broken")).await.0,
+        Code::OK
+    );
+    let worker_id = pat_worker_id(token);
+    for attempt in 1..=10 {
+        let probe = start_probe().await;
+        let fault = make_receipt(&probe, "infra_fault", Some("environment"));
+        let (code, _, error) = post("/v1/complete", Some(fault)).await;
+        assert_eq!(code, Code::UNPROCESSABLE_ENTITY);
+        assert_eq!(error["error"], "probe_failed");
+        let mut reg = cfg.registry.lock().unwrap();
+        let worker = reg.workers.get_mut(&worker_id).unwrap();
+        assert_eq!(worker.is_chronically_degraded(), attempt == 10);
+        // Simulate cooldown expiry without sleeping through ten backoffs.
+        worker.cooldown_until = 0;
+    }
+    enqueue(&router, "after-repair").await;
+    assert_eq!(
+        post("/v1/capacity", report("config-broken")).await.0,
+        Code::OK
+    );
+    assert_eq!(worker_stats(&router).await["health_status"], "DEGRADED");
+    let (code, _, blocked) = post("/v1/resource-claim", None).await;
+    assert_eq!(code, Code::OK);
+    assert!(blocked.is_null());
+
+    assert_eq!(
+        post("/v1/capacity", report("config-fixed")).await.0,
+        Code::OK
+    );
+    let probe = start_probe().await;
+    submit(&router, token, &make_receipt(&probe, "passed", None)).await;
+    let stats = worker_stats(&router).await;
+    assert_eq!(stats["health_status"], "HEALTHY");
+    assert_eq!(stats["environment_faults"], 10);
+    let (code, _, job) = post("/v1/resource-claim", None).await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(job["request"]["request_id"], "after-repair");
+}
+
+#[tokio::test]
 async fn concurrent_rejection_and_signature_repair_count_one_check() {
     let td = tempfile::tempdir().unwrap();
     let cfg = static_test_app(td.path(), KEY_V1, Some("first"));

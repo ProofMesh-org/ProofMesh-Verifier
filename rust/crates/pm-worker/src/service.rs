@@ -23,7 +23,7 @@ use pm_executor::capacity::{
 };
 use pm_verifier_contract::protocol::{
     is_valid_identifier, is_valid_sha256_hex, ExecutionLease, FailureClass, Outcome, Receipt,
-    Request,
+    Request, ELAPSED_MS_HEADER, PEAK_RSS_KB_HEADER,
 };
 use reqwest::blocking::Client;
 use serde::Deserialize;
@@ -2589,23 +2589,24 @@ fn tick(
         out.failure,
         matches!(out.outcome, Outcome::Passed | Outcome::Failed),
         out.detail,
-    )
-    .with_metrics(out.elapsed_ms, out.peak_rss_kb);
+    );
     // Keep the renewer alive during POST /v1/complete so short lease TTLs survive
     // slow completions; mark completing so a racing 404/409 renew cannot cancel us.
     control.completing.store(true, Ordering::Release);
-    let complete_req = client
+    let mut complete_req = client
         .post(complete_url)
         .bearer_auth(&cfg.token)
         .json(&receipt);
-    let complete_req = if declared
-        && out.failure == Some(FailureClass::Environment)
-        && out.withdraw_modules.is_empty()
+    if let Some(ms) = out.elapsed_ms {
+        complete_req = complete_req.header(ELAPSED_MS_HEADER, ms);
+    }
+    if let Some(kb) = out.peak_rss_kb {
+        complete_req = complete_req.header(PEAK_RSS_KB_HEADER, kb);
+    }
+    if declared && out.failure == Some(FailureClass::Environment) && out.withdraw_modules.is_empty()
     {
-        complete_req.header("x-pm-module-fault", "none")
-    } else {
-        complete_req
-    };
+        complete_req = complete_req.header("x-pm-module-fault", "none");
+    }
     enum CompleteOutcome {
         Processed,
         LeaseLost,

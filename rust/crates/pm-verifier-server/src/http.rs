@@ -34,6 +34,7 @@ use pm_verifier_contract::{
     lean::{valid_module_name, LeanLane},
     protocol::{
         is_valid_identifier, is_valid_lease_id, FailureClass, Outcome, Receipt, Request as Job,
+        ELAPSED_MS_HEADER, PEAK_RSS_KB_HEADER,
     },
     queue::{JobState, QueueError, QueueState, QueueStore},
 };
@@ -1258,19 +1259,10 @@ async fn capacity(
     let version_changed = worker_version
         .as_deref()
         .is_some_and(|v| w.worker_version.as_deref() != Some(v));
-    if let Some(version) = worker_version {
-        w.worker_version = Some(version);
-    }
     // Rate-limit distinct config_id rotations (burst 6 per 300s); same-config_id
     // pause/resume (available_slots changes) is never penalized.
-    let config_changed = w
-        .capacity_config_id
-        .as_deref()
-        .is_some_and(|prev| prev != report.config_id);
-    if config_changed || version_changed {
-        w.recent_outcomes.clear();
-    }
-    if config_changed {
+    let config_changed = w.capacity_config_id.as_deref() != Some(report.config_id.as_str());
+    if config_changed && w.capacity_config_id.is_some() {
         if w.capacity_config_changes_window_start == 0
             || t.saturating_sub(w.capacity_config_changes_window_start)
                 >= CAPACITY_CONFIG_CHURN_WINDOW_SECS
@@ -1286,7 +1278,15 @@ async fn capacity(
             w.capacity_config_changes = w.capacity_config_changes.saturating_add(1);
         }
     }
-    let changed = w.capacity_config_id.as_deref() != Some(report.config_id.as_str())
+    if let Some(version) = worker_version {
+        w.worker_version = Some(version);
+    }
+    if config_changed {
+        w.reset_config_health();
+    } else if version_changed && !w.is_chronically_degraded() {
+        w.recent_outcomes.clear();
+    }
+    let changed = config_changed
         || w.capacity_mathlib != report.mathlib
         || w.capacity_max_slots != max_slots
         || w.capacity_available_slots != report.available_slots;
@@ -2047,6 +2047,11 @@ async fn complete(
     {
         return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
     }
+    // Normalize both wire formats before queue replay comparison and HMAC signing.
+    // Older workers sent metrics in the body. Invalid optional headers are ignored.
+    let metric = |name: &str| headers.get(name)?.to_str().ok()?.parse::<u64>().ok();
+    r.elapsed_ms = r.elapsed_ms.or_else(|| metric(ELAPSED_MS_HEADER));
+    r.peak_rss_kb = r.peak_rss_kb.or_else(|| metric(PEAK_RSS_KB_HEADER));
     if r.validate().is_err() {
         return Err(ApiError::new(Code::BAD_REQUEST, "invalid_receipt"));
     }

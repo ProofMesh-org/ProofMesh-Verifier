@@ -44,6 +44,9 @@ pub fn needs_mathlib_in_source<'a>(
 }
 
 pub const SCHEMA_VERSION: u8 = 1;
+/// Optional completion headers keep v1 receipt JSON readable by strict older servers.
+pub const ELAPSED_MS_HEADER: &str = "x-pm-elapsed-ms";
+pub const PEAK_RSS_KB_HEADER: &str = "x-pm-peak-rss-kb";
 pub const MAX_IDENTIFIER_LEN: usize = 128;
 pub const MAX_PREVIEW_BYTES: usize = 16_384;
 pub const MAX_DETAIL_LEN: usize = 4_096;

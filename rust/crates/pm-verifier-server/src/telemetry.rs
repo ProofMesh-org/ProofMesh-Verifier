@@ -151,6 +151,8 @@ impl TelemetryTracker {
         let claimed = self.claimed_at_ms.remove(request_id);
         if terminal {
             self.enqueued_at_ms.remove(request_id);
+            let status = job_status_label(outcome, failure_class);
+            *self.jobs_by_status.entry(status.to_owned()).or_insert(0) += 1;
         }
         let duration_ms = elapsed_ms.or_else(|| claimed.map(|c| ts_ms.saturating_sub(c)));
         if let Some(ms) = duration_ms {
@@ -161,15 +163,6 @@ impl TelemetryTracker {
         }
         let class = attempt_class_label(outcome, failure_class);
         *self.attempt_classes.entry(class.to_owned()).or_insert(0) += 1;
-
-        let status = job_status_label(outcome, failure_class);
-        if terminal
-            || status == "FAILED_ENV"
-            || status == "FAILED_RESOURCE"
-            || status == "FAILED_TRANSPORT"
-        {
-            *self.jobs_by_status.entry(status.to_owned()).or_insert(0) += 1;
-        }
 
         if self.by_worker.contains_key(worker_id) || self.by_worker.len() < MAX_ENTITY_BUCKETS {
             *self
@@ -278,6 +271,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retried_environment_fault_counts_two_attempts_and_one_terminal_job() {
+        let mut tracker = TelemetryTracker::default();
+        tracker.record_enqueue("job", 100);
+        tracker.record_claim("job", 110);
+        tracker.record_completion(
+            "job",
+            "w1",
+            None,
+            Outcome::InfraFault,
+            Some(FailureClass::Environment),
+            None,
+            None,
+            false,
+            120,
+        );
+        tracker.record_claim("job", 130);
+        tracker.record_completion(
+            "job",
+            "w2",
+            None,
+            Outcome::Passed,
+            None,
+            None,
+            None,
+            true,
+            140,
+        );
+
+        let mut stats = json!({});
+        tracker.merge_into_stats(&mut stats, 0, 0, None);
+        assert_eq!(stats["attempt_classes"]["environment"], 1);
+        assert_eq!(stats["attempt_classes"]["passed"], 1);
+        assert_eq!(stats["jobs"]["DONE"], 1);
+        assert_eq!(stats["jobs"]["FAILED_ENV"], 0);
+    }
+
+    #[test]
     fn telemetry_tracks_failed_env_latency_and_rss() {
         let mut tracker = TelemetryTracker::default();
         tracker.record_enqueue("req-1", 1_000);
@@ -303,7 +333,7 @@ mod tests {
             Some(FailureClass::Environment),
             None,
             None,
-            false,
+            true,
             3_100,
         );
         tracker.record_enqueue("req-3", 2_900);
