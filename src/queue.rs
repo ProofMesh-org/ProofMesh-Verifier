@@ -216,6 +216,10 @@ pub struct JobRecord {
 }
 
 impl JobRecord {
+    pub fn resource_config_id(&self) -> Option<&str> {
+        self.resource.as_ref().map(|lease| lease.config_id.as_str())
+    }
+
     /// An unversioned retry cannot establish that an incompatible configuration changed.
     pub fn resource_eligible(&self, worker: &str, config: Option<&str>, now: u64) -> bool {
         self.declines

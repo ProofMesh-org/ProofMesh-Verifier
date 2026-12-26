@@ -1912,16 +1912,27 @@ fn resource_limit_and_timeout_do_not_trip_worker_env_fault_cooldown() {
     w.record_check_outcome(
         Outcome::InfraFault,
         Some(FailureClass::ResourceLimit),
+        None,
         1_001,
     );
-    w.record_check_outcome(Outcome::InfraFault, Some(FailureClass::Timeout), 1_002);
+    w.record_check_outcome(
+        Outcome::InfraFault,
+        Some(FailureClass::Timeout),
+        None,
+        1_002,
+    );
     assert_eq!(w.environment_faults, 0);
     assert_eq!(w.fault_streak, 0);
     assert_eq!(w.cooldown_until, 0);
     assert_eq!(w.jobs_failed, 2);
 
     // Genuine environment fault MUST still increment environment_faults and trip cooldown.
-    w.record_check_outcome(Outcome::InfraFault, Some(FailureClass::Environment), 1_003);
+    w.record_check_outcome(
+        Outcome::InfraFault,
+        Some(FailureClass::Environment),
+        None,
+        1_003,
+    );
     assert_eq!(w.environment_faults, 1);
     assert_eq!(w.fault_streak, 1);
     assert!(w.cooldown_until > 1_003);
@@ -4860,8 +4871,13 @@ async fn invalid_input_and_not_run_preserve_readiness_and_invalid_input_does_not
         last_seen: 1_000,
         ..Default::default()
     };
-    w.record_check_outcome(Outcome::InfraFault, Some(FailureClass::InvalidInput), 1_001);
-    w.record_check_outcome(Outcome::NotRun, None, 1_002);
+    w.record_check_outcome(
+        Outcome::InfraFault,
+        Some(FailureClass::InvalidInput),
+        None,
+        1_001,
+    );
+    w.record_check_outcome(Outcome::NotRun, None, None, 1_002);
     assert_eq!(w.environment_faults, 0);
     assert_eq!(w.fault_streak, 0);
     assert_eq!(w.cooldown_until, 0);

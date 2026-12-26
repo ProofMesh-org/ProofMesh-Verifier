@@ -386,7 +386,7 @@ impl DraftQueue {
         worker_id: &str,
         receipt: &Receipt,
         now: u64,
-    ) -> Result<DraftCompleteOutcome, ApiError> {
+    ) -> Result<(DraftCompleteOutcome, Option<String>), ApiError> {
         self.reap(now);
         let active = self
             .active
@@ -404,19 +404,21 @@ impl DraftQueue {
         {
             return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
         }
-        let mut job = self.active.remove(&receipt.request_id).unwrap().job;
+        let ActiveDraft {
+            mut job, config_id, ..
+        } = self.active.remove(&receipt.request_id).unwrap();
         if receipt.outcome == Outcome::InfraFault
             && receipt.failure_class != Some(FailureClass::InvalidInput)
             && job.attempts < DRAFT_MAX_ATTEMPTS
         {
             job.failed_workers.insert(worker_id.to_owned(), now);
             self.pending.push_back(job);
-            return Ok(DraftCompleteOutcome::Requeued);
+            return Ok((DraftCompleteOutcome::Requeued, config_id));
         }
         let passed = receipt.outcome == Outcome::Passed;
         self.settled
             .record_receipt(job, worker_id.to_owned(), receipt, now);
-        Ok(DraftCompleteOutcome::Completed { passed })
+        Ok((DraftCompleteOutcome::Completed { passed }, config_id))
     }
 
     pub fn queued_request_ids(&self) -> Vec<String> {
@@ -527,7 +529,7 @@ mod tests {
         );
         assert_eq!(
             q.complete("w-new", &receipt, 110).unwrap(),
-            DraftCompleteOutcome::Completed { passed: true }
+            (DraftCompleteOutcome::Completed { passed: true }, None)
         );
         let status = q.status("draft-1", 111).unwrap();
         assert_eq!(status["state"], "completed");
@@ -598,7 +600,10 @@ mod tests {
             .is_err());
         assert_eq!(
             q.complete("w1", &receipt, 106).unwrap(),
-            DraftCompleteOutcome::Completed { passed: true }
+            (
+                DraftCompleteOutcome::Completed { passed: true },
+                Some("cfg-bb".into())
+            )
         );
     }
 
@@ -629,7 +634,7 @@ mod tests {
         );
         assert_eq!(
             q.complete("w1", &fail1, 281).unwrap(),
-            DraftCompleteOutcome::Requeued
+            (DraftCompleteOutcome::Requeued, None)
         );
 
         // Failing worker w1 cannot reclaim during the failure-time backoff window.
@@ -656,7 +661,7 @@ mod tests {
         );
         assert_eq!(
             q.complete("w2", &fail2, 300).unwrap(),
-            DraftCompleteOutcome::Requeued
+            (DraftCompleteOutcome::Requeued, None)
         );
         assert!(q.claim("w2", true, 315, 120).is_none());
         let (req3, lease3, _) = q
@@ -731,7 +736,7 @@ mod tests {
         );
         assert_eq!(
             q.complete("w2", &done, 222).unwrap(),
-            DraftCompleteOutcome::Completed { passed: true }
+            (DraftCompleteOutcome::Completed { passed: true }, None)
         );
     }
 
@@ -817,7 +822,10 @@ mod tests {
         );
         assert_eq!(
             q.complete("w1", &done, 121).unwrap(),
-            DraftCompleteOutcome::Completed { passed: true }
+            (
+                DraftCompleteOutcome::Completed { passed: true },
+                Some("cfg-1".into())
+            )
         );
         let settled = q.status("draft-same-worker", 122).unwrap();
         assert_eq!(settled["state"], "completed");
@@ -921,7 +929,7 @@ mod tests {
                 false,
                 Some("fixture fault".into()),
             );
-            let result = q.complete(worker, &fault, now + 1).unwrap();
+            let (result, _) = q.complete(worker, &fault, now + 1).unwrap();
             if worker == "w3" {
                 assert_eq!(result, DraftCompleteOutcome::Completed { passed: false });
             } else {

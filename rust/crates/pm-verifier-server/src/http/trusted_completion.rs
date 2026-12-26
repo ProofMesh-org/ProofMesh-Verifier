@@ -14,9 +14,12 @@ pub(super) fn settle(
     let (elapsed_ms, peak_rss_kb) = (receipt.elapsed_ms, receipt.peak_rss_kb);
     let mut sample = None;
     let mut declared_job = false;
-    let result = cfg.queue.transact_maybe_with_rollback(
+    let (result, _) = cfg.queue.transact_maybe_with_rollback(
         |q| {
+            // Settlement clears the active resource lease, including on retry.
+            let mut lease_config_id = None;
             if let Some(job) = q.jobs.get(&request_id) {
+                lease_config_id = job.resource_config_id().map(str::to_owned);
                 declared_job = !job.required_modules.is_empty();
                 // A completed replay may have already removed its sidecar.
                 if declared_job && job.state == JobState::Leased {
@@ -45,9 +48,9 @@ pub(super) fn settle(
                 }
                 CompleteResult::Requeued { .. } => {}
             }
-            Ok((result, true))
+            Ok(((result, lease_config_id), true))
         },
-        |result| {
+        |(result, lease_config_id)| {
             let terminal = !matches!(result, CompleteResult::Requeued { .. });
             if terminal {
                 cfg.payloads.remove(&request_id);
@@ -73,19 +76,7 @@ pub(super) fn settle(
             if let Some(w) = reg.touch(worker, t) {
                 w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
                 w.record_peak_rss_kb(peak_rss_kb);
-                w.record_check_outcome(outcome, failure_class, t);
-                let is_job_budget_fault = matches!(
-                    failure_class,
-                    Some(
-                        FailureClass::ResourceLimit
-                            | FailureClass::Timeout
-                            | FailureClass::InvalidInput
-                    )
-                );
-                if outcome == Outcome::InfraFault && !worker.is_static && !is_job_budget_fault {
-                    w.ready = false;
-                    w.trusted_ready = false;
-                }
+                w.record_check_outcome(outcome, failure_class, lease_config_id.as_deref(), t);
             }
             reg.telemetry.record_completion(
                 &request_id,
@@ -99,7 +90,7 @@ pub(super) fn settle(
                 crate::telemetry::now_ms(),
             );
         },
-        |result| {
+        |(result, _)| {
             // A repaired signature for a previously committed receipt remains valid.
             if matches!(result, CompleteResult::Completed { .. }) {
                 cfg.signer.remove(&request_id);

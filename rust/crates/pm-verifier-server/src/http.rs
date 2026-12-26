@@ -16,7 +16,7 @@ use crate::{
         MAX_RUNNER_PAYLOAD_BYTES,
     },
     quarantine::{trigger_host_quarantine_notify, QuarantineRecord, QuarantineStore},
-    registry::{CompatTarget, SyntheticKind, WorkerRegistry, WorkerState},
+    registry::{is_worker_fault, CompatTarget, SyntheticKind, WorkerRegistry, WorkerState},
     signing::ReceiptSigner,
 };
 use axum::{
@@ -940,7 +940,7 @@ pub(crate) async fn claim_once_for_worker_locked(
             (true, None, false)
         } else if let Some(existing) = w.synthetic.as_mut() {
             // A retry may only recover its own protocol and configuration.
-            if existing.resource_config_id.as_ref() != resource_config.as_ref().map(|(id, _, _)| id)
+            if existing.config_id.as_ref() != resource_config.as_ref().map(|(id, _, _)| id)
                 || existing.started
                 || existing.claimed
             {
@@ -959,21 +959,18 @@ pub(crate) async fn claim_once_for_worker_locked(
                 "mathlib_challenge_required",
             ));
         } else if reg.needs_probe(identity) || reg.needs_canary(identity, cfg.canary_interval) {
-            let job = if reg.needs_probe(identity) {
+            let mut job = if reg.needs_probe(identity) {
                 reg.start_probe(identity, &cfg.cap, &cfg.environment, t, cfg.lease_ttl_secs)
             } else {
                 reg.start_canary(identity, &cfg.cap, &cfg.environment, t, cfg.lease_ttl_secs)
             };
-            if let Some(active) = reg
-                .workers
-                .get_mut(&identity.worker_id)
-                .and_then(|w| w.synthetic.as_mut())
-            {
-                active.resource_config_id = resource_config.as_ref().map(|(id, _, _)| id.clone());
-                active.claimed = true;
-            }
-            let mut job = job;
+            let w = reg.workers.get_mut(&identity.worker_id).unwrap();
+            // Legacy claims start immediately. Snapshot capacity for both protocols
+            // so an in-flight legacy probe cannot grant readiness across a switch.
+            job.started = resource_config.is_none();
+            job.config_id.clone_from(&w.capacity_config_id);
             job.claimed = true;
+            w.synthetic = Some(job.clone());
             (false, Some(job), false)
         } else {
             let w = reg.workers.get(&identity.worker_id).unwrap();
@@ -1607,7 +1604,7 @@ async fn start_execution(
             {
                 if s.lease.lease_id != r.lease_id
                     || s.lease.expires_at <= t
-                    || s.resource_config_id.is_none()
+                    || s.config_id.is_none()
                     || s.started
                 {
                     return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
@@ -1683,12 +1680,12 @@ async fn decline_resources(
                 if s.lease.lease_id != r.lease_id
                     || s.lease.expires_at <= t
                     || s.started
-                    || s.resource_config_id.is_none()
+                    || s.config_id.is_none()
                 {
                     return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
                 }
                 let was_canary = matches!(s.kind, SyntheticKind::Canary { .. });
-                let config_id = s.resource_config_id.clone().unwrap();
+                let config_id = s.config_id.clone().unwrap();
                 w.synthetic = None;
                 if was_canary {
                     w.next_canary_idx = w.next_canary_idx.saturating_sub(1);
@@ -2103,7 +2100,7 @@ async fn complete(
                 && synth.lease.epoch == r.epoch
                 && synth.lease.attempt == r.attempt
                 && synth.lease.expires_at > t
-                && (synth.resource_config_id.is_none() || synth.started)
+                && synth.started
                 && r.matches_request(&synth.request)
                 && r.outcome != Outcome::NotRun;
             if !valid {
@@ -2140,11 +2137,11 @@ async fn complete(
         if !cfg.supports_draft_queue() {
             return Err(ApiError::new(Code::FORBIDDEN, "scope_mismatch"));
         }
-        let outcome = cfg
-            .draft_queue
-            .lock()
-            .unwrap()
-            .complete(&identity.worker_id, &r, t)?;
+        let (outcome, lease_config_id) =
+            cfg.draft_queue
+                .lock()
+                .unwrap()
+                .complete(&identity.worker_id, &r, t)?;
         {
             let mut reg = cfg.registry.lock().unwrap();
             let terminal = matches!(outcome, DraftCompleteOutcome::Completed { .. });
@@ -2157,19 +2154,12 @@ async fn complete(
                 {
                     w.compat = None;
                 }
-                let is_job_budget_fault = matches!(
-                    r.failure_class,
-                    Some(
-                        FailureClass::ResourceLimit
-                            | FailureClass::Timeout
-                            | FailureClass::InvalidInput
-                    )
-                );
-                w.record_check_outcome(r.outcome, r.failure_class, t);
-                if r.outcome == Outcome::InfraFault && !is_job_budget_fault && !w.is_static {
-                    w.ready = false;
-                    w.trusted_ready = false;
-                } else if terminal {
+                let lease_config_id = lease_config_id.as_deref();
+                w.record_check_outcome(r.outcome, r.failure_class, lease_config_id, t);
+                if terminal
+                    && w.matches_lease_config(lease_config_id)
+                    && (w.is_static || !is_worker_fault(r.outcome, r.failure_class))
+                {
                     w.jobs_since_canary = w.jobs_since_canary.saturating_add(1);
                 }
             }
@@ -2270,11 +2260,16 @@ async fn handle_synthetic_complete(
     compat_client_sets_memory: bool,
     t: u64,
 ) -> Result<Json<Value>, ApiError> {
+    let lease_config_id = synth.config_id.as_deref();
     match synth.kind {
         SyntheticKind::Probe { for_trusted } => {
             if receipt.outcome == Outcome::Passed {
                 let mut reg = cfg.registry.lock().unwrap();
-                if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+                if let Some(w) = reg
+                    .workers
+                    .get_mut(&identity.worker_id)
+                    .filter(|w| w.capacity_config_id == synth.config_id)
+                {
                     w.ready = true;
                     if for_trusted && identity.trusted {
                         w.trusted_ready = true;
@@ -2287,16 +2282,17 @@ async fn handle_synthetic_complete(
             }
             let mut reg = cfg.registry.lock().unwrap();
             if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
-                w.ready = false;
-                w.trusted_ready = false;
                 if receipt.outcome == Outcome::InfraFault
                     && was_compat
+                    && w.capacity_config_id == synth.config_id
                     && !w.send_memory_mb
                     && !compat_client_sets_memory
                 {
+                    w.ready = false;
+                    w.trusted_ready = false;
                     w.send_memory_mb = true;
                 } else {
-                    w.record_fault(t);
+                    w.record_fault(lease_config_id, t);
                 }
             }
             Err(ApiError::new(Code::UNPROCESSABLE_ENTITY, "probe_failed"))
@@ -2305,13 +2301,16 @@ async fn handle_synthetic_complete(
             Outcome::Failed => {
                 let mut reg = cfg.registry.lock().unwrap();
                 if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
-                    w.canary_verified = true;
                     w.canary_passed = w.canary_passed.saturating_add(1);
-                    w.jobs_since_canary = 0;
-                    w.canary_threshold = WorkerState::next_canary_threshold(cfg.canary_interval);
-                    w.synthetic_decline_count = 0;
-                    w.fault_streak = 0;
-                    w.cooldown_until = 0;
+                    if w.capacity_config_id == synth.config_id {
+                        w.canary_verified = true;
+                        w.jobs_since_canary = 0;
+                        w.canary_threshold =
+                            WorkerState::next_canary_threshold(cfg.canary_interval);
+                        w.synthetic_decline_count = 0;
+                        w.fault_streak = 0;
+                        w.cooldown_until = 0;
+                    }
                 }
                 eprintln!(
                     "{}",
@@ -2328,9 +2327,7 @@ async fn handle_synthetic_complete(
             Outcome::InfraFault | Outcome::NotRun => {
                 let mut reg = cfg.registry.lock().unwrap();
                 if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
-                    w.ready = false;
-                    w.trusted_ready = false;
-                    w.record_fault(t);
+                    w.record_fault(lease_config_id, t);
                 }
                 Ok(Json(json!({ "status": "requeued" })))
             }
