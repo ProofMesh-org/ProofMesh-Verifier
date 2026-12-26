@@ -50,8 +50,10 @@ use std::{
 };
 use tokio::sync::{Notify, OwnedMutexGuard, Semaphore};
 
+mod capacity;
 mod maintenance;
 mod trusted_completion;
+use capacity::capacity;
 pub use maintenance::{prune_settled_queue_entries, recover_stalled_jobs};
 
 pub const MAX_BODY_BYTES: usize = 65_536;
@@ -947,7 +949,9 @@ pub(crate) async fn claim_once_for_worker_locked(
                 return Ok(None);
             }
             existing.claimed = true;
-            (false, Some(existing.clone()), false)
+            let job = existing.clone();
+            w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
+            (false, Some(job), false)
         } else if resource_config
             .as_ref()
             .is_some_and(|(_, mathlib, _)| !mathlib)
@@ -969,6 +973,7 @@ pub(crate) async fn claim_once_for_worker_locked(
             // so an in-flight legacy probe cannot grant readiness across a switch.
             job.started = resource_config.is_none();
             job.config_id.clone_from(&w.capacity_config_id);
+            w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
             job.claimed = true;
             w.synthetic = Some(job.clone());
             (false, Some(job), false)
@@ -1116,11 +1121,15 @@ pub(crate) async fn claim_once_for_worker_locked(
                 // Advance canary counter at Trusted dispatch time so burst claims
                 // cannot lease multiple trusted jobs at `jobs_since_canary == 0`.
                 {
+                    let claimed_at = now();
                     let mut reg = cfg.registry.lock().unwrap();
                     reg.telemetry
                         .record_claim(&request.request_id, crate::telemetry::now_ms());
-                    if !fresh_id.is_static {
-                        if let Some(w) = reg.workers.get_mut(&fresh_id.worker_id) {
+                    if let Some(w) = reg.workers.get_mut(&fresh_id.worker_id) {
+                        if generation.is_none_or(|g| w.capacity_generation == g) {
+                            w.touch_active_capacity(claimed_at, RESOURCE_CAPACITY_TTL_SECS);
+                        }
+                        if !fresh_id.is_static {
                             w.jobs_since_canary = w.jobs_since_canary.saturating_add(1);
                         }
                     }
@@ -1150,32 +1159,39 @@ pub(crate) async fn claim_once_for_worker_locked(
 
     // 3. Draft L1 memory queue (for draft_verifier and idle trusted workers).
     if cfg.supports_draft_queue() {
-        let mut dq = cfg.draft_queue.lock().unwrap();
-        let t = now();
-        if generation.is_some_and(|g| {
-            !cfg.registry
-                .lock()
-                .unwrap()
-                .workers
-                .get(&identity.worker_id)
-                .is_some_and(|w| w.accepts_generation(g, t))
-        }) {
-            return Ok(None);
-        }
-        if let Some((request, lease, payload)) = dq.claim_with_resources_and_cap(
-            &identity.worker_id,
-            supports_allow_sorry,
-            resource_config.as_ref().map(|(id, _, _)| id.as_str()),
-            resource_config.as_ref().is_some_and(|(_, m, _)| *m),
-            t,
-            cfg.lease_ttl_secs,
-            admission_cap,
-        ) {
-            cfg.registry
-                .lock()
-                .unwrap()
-                .telemetry
+        let draft_claimed = {
+            let mut dq = cfg.draft_queue.lock().unwrap();
+            let t = now();
+            if generation.is_some_and(|g| {
+                !cfg.registry
+                    .lock()
+                    .unwrap()
+                    .workers
+                    .get(&identity.worker_id)
+                    .is_some_and(|w| w.accepts_generation(g, t))
+            }) {
+                return Ok(None);
+            }
+            dq.claim_with_resources_and_cap(
+                &identity.worker_id,
+                supports_allow_sorry,
+                resource_config.as_ref().map(|(id, _, _)| id.as_str()),
+                resource_config.as_ref().is_some_and(|(_, m, _)| *m),
+                t,
+                cfg.lease_ttl_secs,
+                admission_cap,
+            )
+            .map(|res| (res, t))
+        };
+        if let Some(((request, lease, payload), claimed_at)) = draft_claimed {
+            let mut reg = cfg.registry.lock().unwrap();
+            reg.telemetry
                 .record_claim(&request.request_id, crate::telemetry::now_ms());
+            if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+                if generation.is_none_or(|g| w.capacity_generation == g) {
+                    w.touch_active_capacity(claimed_at, RESOURCE_CAPACITY_TTL_SECS);
+                }
+            }
             return Ok(Some(ClaimedDispatch {
                 kind: ClaimedKind::Draft,
                 request,
@@ -1186,123 +1202,6 @@ pub(crate) async fn claim_once_for_worker_locked(
     }
 
     Ok(None)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CapacityReport {
-    protocol: u8,
-    available_slots: u8,
-    #[serde(default)]
-    max_slots: Option<u8>,
-    #[serde(default)]
-    max_concurrency: Option<u8>,
-    reason: String,
-    config_id: String,
-    mathlib: bool,
-}
-
-fn check_capacity_shape(report: &CapacityReport) -> Result<u8, ApiError> {
-    let max_slots = match (report.max_slots, report.max_concurrency) {
-        (Some(max), Some(concurrency)) if max != concurrency => {
-            return Err(ApiError::new(Code::BAD_REQUEST, "invalid_capacity"));
-        }
-        (Some(max), _) | (_, Some(max)) => max,
-        // Old Workers only report 0/1. Their implicit capacity remains one.
-        (None, None) => 1,
-    };
-    if report.protocol != 1
-        || report.available_slots > 64
-        || !(1..=64).contains(&max_slots)
-        || report.available_slots > max_slots
-        || report.reason.len() > 256
-        || report.config_id.len() < 8
-        || report.config_id.len() > 128
-        || !report
-            .config_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_capacity"));
-    }
-    Ok(max_slots)
-}
-
-async fn capacity(
-    State(cfg): State<App>,
-    headers: HeaderMap,
-    Json(report): Json<CapacityReport>,
-) -> Result<Json<Value>, ApiError> {
-    let identity = cfg
-        .auth
-        .authenticate_worker(&headers, false)
-        .await
-        .map_err(|status| ApiError::new(status, "unauthorized"))?;
-    let max_slots = check_capacity_shape(&report)?;
-    check_specialized_scope_headers(&cfg, &headers, &identity)?;
-    if cfg
-        .quarantine
-        .is_identity_quarantined(&identity.worker_id, identity.member_id.as_deref())
-    {
-        return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
-    }
-    let worker_version = parse_worker_version(&headers)?;
-    let t = now();
-    let mut reg = cfg.registry.lock().unwrap();
-    reg.reap(t);
-    let Some(w) = reg.touch(&identity, t) else {
-        return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_workers"));
-    };
-    let version_changed = worker_version
-        .as_deref()
-        .is_some_and(|v| w.worker_version.as_deref() != Some(v));
-    // Rate-limit distinct config_id rotations (burst 6 per 300s); same-config_id
-    // pause/resume (available_slots changes) is never penalized.
-    let config_changed = w.capacity_config_id.as_deref() != Some(report.config_id.as_str());
-    if config_changed && w.capacity_config_id.is_some() {
-        if w.capacity_config_changes_window_start == 0
-            || t.saturating_sub(w.capacity_config_changes_window_start)
-                >= CAPACITY_CONFIG_CHURN_WINDOW_SECS
-        {
-            w.capacity_config_changes_window_start = t;
-            w.capacity_config_changes = 1;
-        } else if w.capacity_config_changes >= MAX_CAPACITY_CONFIG_CHANGES_PER_WINDOW {
-            return Err(ApiError::new(
-                Code::TOO_MANY_REQUESTS,
-                "capacity_config_churn",
-            ));
-        } else {
-            w.capacity_config_changes = w.capacity_config_changes.saturating_add(1);
-        }
-    }
-    if let Some(version) = worker_version {
-        w.worker_version = Some(version);
-    }
-    if config_changed {
-        w.reset_config_health();
-    } else if version_changed && !w.is_chronically_degraded() {
-        w.recent_outcomes.clear();
-    }
-    let changed = config_changed
-        || w.capacity_mathlib != report.mathlib
-        || w.capacity_max_slots != max_slots
-        || w.capacity_available_slots != report.available_slots;
-    if changed {
-        w.capacity_generation = w.capacity_generation.wrapping_add(1);
-    }
-    w.capacity_claimed = false;
-    w.capacity_config_id = Some(report.config_id);
-    w.capacity_mathlib = report.mathlib;
-    w.capacity_available_slots = report.available_slots;
-    w.capacity_max_slots = max_slots;
-    w.capacity_reason = Some(report.reason);
-    w.capacity_expires_at = t.saturating_add(RESOURCE_CAPACITY_TTL_SECS);
-    let notify = Arc::clone(&w.capacity_notify);
-    drop(reg);
-    notify.notify_waiters();
-    Ok(Json(
-        json!({"protocol":1,"resource_decline":true,"ttl_secs":RESOURCE_CAPACITY_TTL_SECS}),
-    ))
 }
 
 struct WorkerLongPollGuard {
@@ -1613,26 +1512,42 @@ async fn start_execution(
                 w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
                 return Ok(Json(json!({"status":"started"})));
             }
-            w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
         }
     }
     if cfg.supports_draft_queue() {
-        let mut dq = cfg.draft_queue.lock().unwrap();
-        if dq.contains_active(&r.request_id) {
-            dq.start(&r.request_id, &r.lease_id, &identity.worker_id, t)?;
+        let started_draft = {
+            let mut dq = cfg.draft_queue.lock().unwrap();
+            if dq.contains_active(&r.request_id) {
+                dq.start(&r.request_id, &r.lease_id, &identity.worker_id, t)?;
+                true
+            } else {
+                false
+            }
+        };
+        if started_draft {
+            let mut reg = cfg.registry.lock().unwrap();
+            if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+                w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
+            }
             return Ok(Json(json!({"status":"started"})));
         }
     }
     let req = r.request_id;
     let lease = r.lease_id;
-    let worker = identity.worker_id;
-    run_blocking(cfg, move |c| {
+    let worker = identity.worker_id.clone();
+    run_blocking(cfg.clone(), move |c| {
         c.queue.transact_maybe(|q| {
             q.start_execution(&req, &lease, &worker, now())?;
             Ok(((), true))
         })
     })
     .await?;
+    {
+        let mut reg = cfg.registry.lock().unwrap();
+        if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+            w.touch_active_capacity(now(), RESOURCE_CAPACITY_TTL_SECS);
+        }
+    }
     Ok(Json(json!({"status":"started"})))
 }
 
@@ -1786,11 +1701,13 @@ async fn fetch_payload(
     {
         let mut reg = cfg.registry.lock().unwrap();
         if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
-            w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
+            w.last_seen = t;
             if let Some(synth) = &w.synthetic {
                 if synth.request.request_id == r.request_id {
                     if synth.lease.lease_id == r.lease_id && synth.lease.expires_at > t {
-                        return Ok(Json(synth.payload.for_worker()));
+                        let payload = synth.payload.for_worker();
+                        w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
+                        return Ok(Json(payload));
                     }
                     return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
                 }
@@ -1800,18 +1717,28 @@ async fn fetch_payload(
 
     // 2. Check active in-memory draft job.
     if cfg.supports_draft_queue() {
-        let dq = cfg.draft_queue.lock().unwrap();
-        if dq.contains_active(&r.request_id) {
-            return dq
-                .fetch_payload(&r.request_id, &r.lease_id, &identity.worker_id, t)
-                .map(Json)
-                .ok_or_else(|| ApiError::new(Code::CONFLICT, "stale_lease"));
+        let draft_payload = {
+            let dq = cfg.draft_queue.lock().unwrap();
+            if dq.contains_active(&r.request_id) {
+                Some(dq.fetch_payload(&r.request_id, &r.lease_id, &identity.worker_id, t))
+            } else {
+                None
+            }
+        };
+        if let Some(opt_payload) = draft_payload {
+            let payload =
+                opt_payload.ok_or_else(|| ApiError::new(Code::CONFLICT, "stale_lease"))?;
+            let mut reg = cfg.registry.lock().unwrap();
+            if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+                w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
+            }
+            return Ok(Json(payload));
         }
     }
 
     // 3. Durable trusted L1 / specialized lane payload.
     let wid = identity.worker_id.clone();
-    let payload = run_blocking(cfg, move |c| {
+    let payload = run_blocking(cfg.clone(), move |c| {
         c.queue.read(|q| {
             let view = q.status(&r.request_id)?;
             let valid_lease = view.state == JobState::Leased
@@ -1830,6 +1757,12 @@ async fn fetch_payload(
         })
     })
     .await?;
+    {
+        let mut reg = cfg.registry.lock().unwrap();
+        if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+            w.touch_active_capacity(now(), RESOURCE_CAPACITY_TTL_SECS);
+        }
+    }
     Ok(Json(payload))
 }
 
@@ -1856,11 +1789,11 @@ async fn fetch_runner_payload(
     {
         let mut reg = cfg.registry.lock().unwrap();
         if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
-            w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
+            w.last_seen = t;
         }
     }
     let wid = identity.worker_id.clone();
-    let payload = run_blocking(cfg, move |c| {
+    let payload = run_blocking(cfg.clone(), move |c| {
         c.queue.read(|q| {
             let view = q.status(&r.request_id)?;
             let valid_lease = view.state == JobState::Leased
@@ -1878,6 +1811,12 @@ async fn fetch_runner_payload(
         })
     })
     .await?;
+    {
+        let mut reg = cfg.registry.lock().unwrap();
+        if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+            w.touch_active_capacity(now(), RESOURCE_CAPACITY_TTL_SECS);
+        }
+    }
     Ok(Json(payload))
 }
 
@@ -1927,7 +1866,7 @@ async fn renew(
     {
         let mut reg = cfg.registry.lock().unwrap();
         if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
-            w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
+            w.last_seen = t;
             if let Some(synth) = w.synthetic.as_mut() {
                 if synth.request.request_id == r.request_id {
                     if synth.lease.lease_id != r.lease_id || synth.lease.expires_at <= t {
@@ -1938,6 +1877,7 @@ async fn renew(
                     if let Some(binding) = w.compat.as_mut() {
                         binding.lease = lease.clone();
                     }
+                    w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
                     if let Some(wire) = compat_wire_id {
                         lease.worker_id = wire;
                     }
@@ -1948,34 +1888,37 @@ async fn renew(
     }
 
     // 2. Draft queue renewal.
-    if cfg.supports_draft_queue()
-        && cfg
-            .draft_queue
-            .lock()
-            .unwrap()
-            .contains_active(&r.request_id)
-    {
-        let mut lease = cfg.draft_queue.lock().unwrap().renew(
-            &r.request_id,
-            &r.lease_id,
-            &identity.worker_id,
-            t,
-            cfg.lease_ttl_secs,
-        )?;
-        if let Some(binding) = cfg
-            .registry
-            .lock()
-            .unwrap()
-            .workers
-            .get_mut(&identity.worker_id)
-            .and_then(|w| w.compat.as_mut())
-        {
-            binding.lease = lease.clone();
+    if cfg.supports_draft_queue() {
+        let draft_renew = {
+            let mut dq = cfg.draft_queue.lock().unwrap();
+            if dq.contains_active(&r.request_id) {
+                Some(dq.renew(
+                    &r.request_id,
+                    &r.lease_id,
+                    &identity.worker_id,
+                    t,
+                    cfg.lease_ttl_secs,
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some(res) = draft_renew {
+            let mut lease = res?;
+            {
+                let mut reg = cfg.registry.lock().unwrap();
+                if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+                    w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
+                    if let Some(binding) = w.compat.as_mut() {
+                        binding.lease = lease.clone();
+                    }
+                }
+            }
+            if let Some(wire) = compat_wire_id {
+                lease.worker_id = wire;
+            }
+            return Ok(Json(serde_json::to_value(lease).unwrap()));
         }
-        if let Some(wire) = compat_wire_id {
-            lease.worker_id = wire;
-        }
-        return Ok(Json(serde_json::to_value(lease).unwrap()));
     }
 
     // 3. Trusted queue renewal: force fresh PAT role verification so live demotion
@@ -2012,15 +1955,14 @@ async fn renew(
             return Err(err);
         }
     };
-    if let Some(binding) = cfg
-        .registry
-        .lock()
-        .unwrap()
-        .workers
-        .get_mut(&fresh_id.worker_id)
-        .and_then(|w| w.compat.as_mut())
     {
-        binding.lease = lease.clone();
+        let mut reg = cfg.registry.lock().unwrap();
+        if let Some(w) = reg.workers.get_mut(&fresh_id.worker_id) {
+            w.touch_active_capacity(now(), RESOURCE_CAPACITY_TTL_SECS);
+            if let Some(binding) = w.compat.as_mut() {
+                binding.lease = lease.clone();
+            }
+        }
     }
     if let Some(wire) = compat_wire_id {
         lease.worker_id = wire;
@@ -2694,29 +2636,4 @@ pub fn build_worker_router(cfg: App) -> Router {
 /// (`AXIOMS`/`L2`/`BUILD_*`/`CERTIFICATE`/Runner and simple single-host L1).
 pub fn build_router(cfg: App) -> Router {
     build_internal_router(cfg.clone()).merge(build_worker_router(cfg))
-}
-
-#[cfg(test)]
-mod capacity_tests {
-    use super::*;
-
-    fn report(available_slots: u8, max_slots: Option<u8>) -> CapacityReport {
-        CapacityReport {
-            protocol: 1,
-            available_slots,
-            max_slots,
-            max_concurrency: None,
-            reason: "ready".into(),
-            config_id: "config-123".into(),
-            mathlib: true,
-        }
-    }
-
-    #[test]
-    fn capacity_shape_accepts_multi_slot_and_legacy_reports() {
-        assert_eq!(check_capacity_shape(&report(4, Some(4))).unwrap(), 4);
-        assert_eq!(check_capacity_shape(&report(1, None)).unwrap(), 1);
-        assert!(check_capacity_shape(&report(5, Some(4))).is_err());
-        assert!(check_capacity_shape(&report(65, Some(65))).is_err());
-    }
 }

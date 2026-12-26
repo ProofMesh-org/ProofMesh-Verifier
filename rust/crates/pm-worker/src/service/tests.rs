@@ -1,4 +1,3 @@
-use super::plan::{failure_class_for_non_diag, DEFAULT_LEAN_MEMORY_MB, DEFAULT_LEAN_TIMEOUT_SECS};
 use super::{
     announce_draining_best_effort, build_renew_client, capability_matches, compute_renew_interval,
     encode_display_name_header, handle_pre_start_drain, is_loopback_url, load_worker_token_from,
@@ -6,9 +5,10 @@ use super::{
     parse_runner_allowlist_env, parse_runner_max_mem_bytes, parse_sandbox_mode,
     parse_workspace_lock,
     plan::{
-        dispatch_plan, execute_runner, parse_runner_result, validate_lean_plan,
-        validate_runner_plan, LeanPlan, LocalLeanConfig, LocalRunnerConfig, Plan,
-        RemoteLeanPayload, RunnerPlan, MATHLIB_LEAN_MEMORY_MB,
+        dispatch_plan, execute_runner, failure_class_for_non_diag, parse_runner_result,
+        validate_lean_plan, validate_runner_plan, LeanPlan, LocalLeanConfig, LocalRunnerConfig,
+        Plan, RemoteLeanPayload, RunnerPlan, DEFAULT_LEAN_MEMORY_MB, DEFAULT_LEAN_TIMEOUT_SECS,
+        MATHLIB_LEAN_MEMORY_MB,
     },
     plan_need, resolve_sandbox_policy_with, resolve_worker_id, run_loop, service_config_id, tick,
     Options, SandboxMode, ServiceConfig, ServiceError, ShutdownControl, ShutdownPhase, TickOutcome,
@@ -132,7 +132,6 @@ fn test_cfg(
     fs::write(root.join("groups/cpu.max"), "max 100000").unwrap();
     fs::write(root.join("proc/self/status"), "Cpus_allowed_list:\t0-3\n").unwrap();
     set_available(&root, 24);
-    let heartbeat_file = plans.join("heartbeat");
     ServiceConfig {
         base: reqwest::Url::parse("http://127.0.0.1:8791/").unwrap(),
         token: "worker-token-0123456789abcdef01234567".into(),
@@ -145,7 +144,7 @@ fn test_cfg(
         local_runner: None,
         workspace_lock: None,
         sandbox: pm_executor::SandboxPolicy::default(),
-        verified_modules: std::sync::Mutex::new(BTreeSet::new()),
+        verified_modules: Default::default(),
         pending_modules: Default::default(),
         specialized: None,
         poll_interval: Duration::from_millis(50),
@@ -154,7 +153,7 @@ fn test_cfg(
         drain_timeout: Duration::from_secs(DEFAULT_DRAIN_TIMEOUT_SECS),
         runner_allowlist: allowlist,
         runner_max_mem_bytes: DEFAULT_RUNNER_MAX_MEM_BYTES,
-        heartbeat_file,
+        heartbeat_file: root.join("heartbeat"),
         max_concurrency: 1,
         ledger: pm_executor::capacity::ReservationLedger::new(
             pm_executor::capacity::ResourceBudget {
@@ -163,6 +162,7 @@ fn test_cfg(
                 slots: 1,
             },
         ),
+        capacity_tracker: Default::default(),
         proc_path: root.join("proc"),
         cgroups_path: root.join("groups"),
         pressure: Default::default(),
