@@ -952,14 +952,45 @@ async fn stale_out_of_order_capacity_keepalive_never_overwrites_downgrade_or_dra
     assert_eq!(bad_code, Code::BAD_REQUEST);
     assert_eq!(bad_body["error"], "invalid_capacity");
 
-    // 4. Worker restart with a fresh boot_id accepts seq=1 cleanly.
+    // 4. Worker restart with a fresh boot_id (boot_b:1, 0 slots) supersedes boot_a;
+    //    a delayed in-flight positive report from boot_a (even with higher seq) must NOT
+    //    reclaim boot ownership or overwrite boot_b's 0-slot state.
     let (code, _, restart_ack) =
-        post_cap(Some(format!("{boot_b}:1")), 2, "ready", "seq-cfg-2").await;
+        post_cap(Some(format!("{boot_b}:1")), 0, "pressure", "seq-cfg-3").await;
     assert_eq!((code, restart_ack.get("stale").is_none()), (Code::OK, true));
-    assert_snap(2, "ready", "seq-cfg-2", Some(boot_b), 1);
+    assert_snap(0, "pressure", "seq-cfg-3", Some(boot_b), 1);
+
+    let (b_gen, b_changes) = {
+        let reg = cfg.registry.lock().unwrap();
+        let w = &reg.workers[&wid];
+        (w.capacity_generation, w.capacity_config_changes)
+    };
+    let (late_code, _, late_reply) =
+        post_cap(Some(format!("{boot_a}:4")), 2, "ready", "seq-cfg-1").await;
+    assert_eq!(late_code, Code::OK);
+    assert_eq!(late_reply["stale"], true);
+    assert_snap(0, "pressure", "seq-cfg-3", Some(boot_b), 1);
+    {
+        let reg = cfg.registry.lock().unwrap();
+        let w = &reg.workers[&wid];
+        assert_eq!(
+            (w.capacity_generation, w.capacity_config_changes),
+            (b_gen, b_changes)
+        );
+    }
+
+    // Subsequent reports from boot_b and a further restart boot_c both work normally.
+    let (code, _, b2_ack) = post_cap(Some(format!("{boot_b}:2")), 2, "ready", "seq-cfg-3").await;
+    assert_eq!((code, b2_ack.get("stale").is_none()), (Code::OK, true));
+    assert_snap(2, "ready", "seq-cfg-3", Some(boot_b), 2);
+
+    let boot_c = "cccc3333dddd4444";
+    let (code, _, c1_ack) = post_cap(Some(format!("{boot_c}:1")), 2, "ready", "seq-cfg-3").await;
+    assert_eq!((code, c1_ack.get("stale").is_none()), (Code::OK, true));
+    assert_snap(2, "ready", "seq-cfg-3", Some(boot_c), 1);
 
     // 5. Legacy worker without x-pm-capacity-seq clears boot_id and preserves legacy flow.
-    let (code, _, legacy_ack) = post_cap(None, 1, "legacy", "seq-cfg-2").await;
+    let (code, _, legacy_ack) = post_cap(None, 1, "legacy", "seq-cfg-3").await;
     assert_eq!((code, legacy_ack.get("stale").is_none()), (Code::OK, true));
-    assert_snap(1, "legacy", "seq-cfg-2", None, 0);
+    assert_snap(1, "legacy", "seq-cfg-3", None, 0);
 }

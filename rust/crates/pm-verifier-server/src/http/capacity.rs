@@ -3,6 +3,7 @@ use super::{
     CAPACITY_CONFIG_CHURN_WINDOW_SECS, MAX_CAPACITY_CONFIG_CHANGES_PER_WINDOW,
     RESOURCE_CAPACITY_TTL_SECS,
 };
+use crate::registry::WorkerState;
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode as Code},
@@ -13,6 +14,16 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 pub(super) const CAPACITY_SEQ_HEADER: &str = "x-pm-capacity-seq";
+const MAX_SUPERSEDED_CAPACITY_BOOTS: usize = 32;
+
+fn record_superseded_boot(w: &mut WorkerState, old_boot: String) {
+    if !w.superseded_capacity_boots.iter().any(|b| b == &old_boot) {
+        if w.superseded_capacity_boots.len() >= MAX_SUPERSEDED_CAPACITY_BOOTS {
+            w.superseded_capacity_boots.pop_front();
+        }
+        w.superseded_capacity_boots.push_back(old_boot);
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -111,9 +122,10 @@ pub(super) async fn capacity(
         return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_workers"));
     };
     if let Some((boot_id, incoming_seq)) = &capacity_seq {
-        if w.capacity_report_boot_id.as_deref() == Some(boot_id.as_str())
-            && *incoming_seq < w.capacity_report_seq
-        {
+        let is_superseded = w.superseded_capacity_boots.iter().any(|old| old == boot_id);
+        let is_older_seq = w.capacity_report_boot_id.as_deref() == Some(boot_id.as_str())
+            && *incoming_seq < w.capacity_report_seq;
+        if is_superseded || is_older_seq {
             drop(reg);
             return Ok(Json(json!({
                 "protocol": 1,
@@ -169,11 +181,18 @@ pub(super) async fn capacity(
     w.capacity_expires_at = t.saturating_add(RESOURCE_CAPACITY_TTL_SECS);
     match capacity_seq {
         Some((boot_id, seq)) => {
+            if let Some(prev_boot) = w.capacity_report_boot_id.take() {
+                if prev_boot != boot_id {
+                    record_superseded_boot(w, prev_boot);
+                }
+            }
             w.capacity_report_boot_id = Some(boot_id);
             w.capacity_report_seq = seq;
         }
         None => {
-            w.capacity_report_boot_id = None;
+            if let Some(prev_boot) = w.capacity_report_boot_id.take() {
+                record_superseded_boot(w, prev_boot);
+            }
             w.capacity_report_seq = 0;
         }
     }

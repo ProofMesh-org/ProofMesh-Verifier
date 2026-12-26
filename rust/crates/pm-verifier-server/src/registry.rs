@@ -156,6 +156,9 @@ pub struct WorkerState {
     pub capacity_expires_at: u64,
     pub capacity_report_boot_id: Option<String>,
     pub capacity_report_seq: u64,
+    /// Recently superseded worker `boot_id`s so delayed in-flight reports from
+    /// an exited/detached worker process cannot reclaim active boot ownership.
+    pub superseded_capacity_boots: VecDeque<String>,
     pub capacity_config_changes_window_start: u64,
     pub capacity_config_changes: u32,
     pub long_poll_active: u8,
