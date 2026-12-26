@@ -10,7 +10,7 @@ fn settle_next(q: &mut DraftQueue, now: u64) {
     let receipt = Receipt::from_request_and_lease(&req, &lease, Outcome::Passed, None, true, None);
     assert_eq!(
         q.complete("worker", &receipt, now).unwrap(),
-        DraftCompleteOutcome::Completed { passed: true }
+        (DraftCompleteOutcome::Completed { passed: true }, None)
     );
 }
 

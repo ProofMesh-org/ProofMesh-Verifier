@@ -24,6 +24,14 @@ const WORKER_RETAIN_SECS: u64 = 86_400;
 const FIRST_FAULT_COOLDOWN_SECS: u64 = 15;
 const STREAK_FAULT_COOLDOWN_SECS: u64 = 300;
 
+pub fn is_worker_fault(outcome: Outcome, class: Option<FailureClass>) -> bool {
+    outcome == Outcome::InfraFault
+        && matches!(
+            class,
+            Some(FailureClass::Environment | FailureClass::ProofRejected) | None
+        )
+}
+
 fn random_u64() -> u64 {
     let mut b = [0u8; 8];
     getrandom::getrandom(&mut b).expect("OS randomness unavailable");
@@ -61,7 +69,7 @@ pub struct SyntheticJob {
     pub started: bool,
     /// A synthetic challenge occupies one slot and may only be handed out once.
     pub claimed: bool,
-    pub resource_config_id: Option<String>,
+    pub config_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +133,9 @@ pub struct WorkerState {
     pub jobs_failed: u64,
     pub verification_checks: u64,
     pub environment_faults: u64,
+    /// Health is scoped to the current capacity config, unlike lifetime stats.
+    pub config_environment_faults: u64,
+    pub config_has_passed: bool,
     pub send_memory_mb: bool,
     pub client_sets_memory_mb: bool,
     pub synthetic: Option<SyntheticJob>,
@@ -245,13 +256,29 @@ impl WorkerState {
         self.recent_outcomes.push_back(kind);
     }
 
+    pub fn reset_config_health(&mut self) {
+        // Readiness belongs to the probed config, even on a return to an earlier ID.
+        if !self.is_static {
+            self.ready = false;
+            self.trusted_ready = false;
+        }
+        if self.is_chronically_degraded() {
+            self.fault_streak = 0;
+            self.cooldown_until = 0;
+        }
+        self.config_environment_faults = 0;
+        self.config_has_passed = false;
+        self.recent_outcomes.clear();
+    }
+
     /// Detects workers with chronic environment faults (e.g. 0 passes with >=10
     /// env faults, or >=50% env faults across the recent attempt window).
     pub fn is_chronically_degraded(&self) -> bool {
         if self.is_static {
             return false;
         }
-        if self.environment_faults >= CHRONIC_ZERO_PASS_ENV_FAULTS && self.jobs_completed == 0 {
+        if !self.config_has_passed && self.config_environment_faults >= CHRONIC_ZERO_PASS_ENV_FAULTS
+        {
             return true;
         }
         let recent_total = self.recent_outcomes.len();
@@ -264,11 +291,22 @@ impl WorkerState {
         false
     }
 
-    pub fn record_fault(&mut self, now: u64) {
+    // Unversioned business leases retain legacy worker-level accounting.
+    pub fn matches_lease_config(&self, lease_config_id: Option<&str>) -> bool {
+        lease_config_id.is_none() || self.capacity_config_id.as_deref() == lease_config_id
+    }
+
+    pub fn record_fault(&mut self, lease_config_id: Option<&str>, now: u64) {
         self.environment_faults = self.environment_faults.saturating_add(1);
         self.jobs_failed = self.jobs_failed.saturating_add(1);
+        if !self.matches_lease_config(lease_config_id) {
+            return;
+        }
+        self.config_environment_faults = self.config_environment_faults.saturating_add(1);
         self.push_recent_outcome(2);
         if !self.is_static {
+            self.ready = false;
+            self.trusted_ready = false;
             self.fault_streak = self.fault_streak.saturating_add(1);
             let penalty = if self.fault_streak >= 2 {
                 STREAK_FAULT_COOLDOWN_SECS
@@ -283,41 +321,32 @@ impl WorkerState {
         &mut self,
         outcome: Outcome,
         failure_class: Option<FailureClass>,
+        lease_config_id: Option<&str>,
         now: u64,
     ) {
         match outcome {
             Outcome::Passed => {
                 self.jobs_completed = self.jobs_completed.saturating_add(1);
-                self.verification_checks = self.verification_checks.saturating_add(1);
-                self.push_recent_outcome(0);
-                self.fault_streak = 0;
-                self.cooldown_until = 0;
             }
             Outcome::Failed => {
                 self.jobs_failed = self.jobs_failed.saturating_add(1);
-                self.verification_checks = self.verification_checks.saturating_add(1);
-                self.push_recent_outcome(1);
-                self.fault_streak = 0;
-                self.cooldown_until = 0;
             }
-            Outcome::NotRun => {
-                // Dry-run / skipped execution is not a worker environment fault.
-            }
-            Outcome::InfraFault => match failure_class {
-                Some(
-                    FailureClass::ResourceLimit
-                    | FailureClass::Timeout
-                    | FailureClass::InvalidInput,
-                ) => {
-                    // Job exceeded resource/time limits or carried invalid input rather
-                    // than failing the worker environment; track failure without tripping
-                    // ENV_FAULT cooldown.
+            Outcome::NotRun => return,
+            Outcome::InfraFault => {
+                if is_worker_fault(outcome, failure_class) {
+                    self.record_fault(lease_config_id, now);
+                } else {
                     self.jobs_failed = self.jobs_failed.saturating_add(1);
                 }
-                Some(FailureClass::Environment | FailureClass::ProofRejected) | None => {
-                    self.record_fault(now);
-                }
-            },
+                return;
+            }
+        }
+        self.verification_checks = self.verification_checks.saturating_add(1);
+        if self.matches_lease_config(lease_config_id) {
+            self.config_has_passed |= outcome == Outcome::Passed;
+            self.push_recent_outcome(u8::from(outcome == Outcome::Failed));
+            self.fault_streak = 0;
+            self.cooldown_until = 0;
         }
     }
 }
@@ -341,15 +370,13 @@ impl WorkerRegistry {
                 .is_some_and(|s| s.lease.expires_at <= now)
             {
                 let expired = w.synthetic.take().unwrap();
-                if expired.resource_config_id.is_some() && !expired.started {
+                if !expired.started {
                     if matches!(expired.kind, SyntheticKind::Canary { .. }) {
                         w.next_canary_idx = w.next_canary_idx.saturating_sub(1);
                     }
                     w.synthetic_retry_until = now.saturating_add(30);
                 } else {
-                    w.ready = false;
-                    w.trusted_ready = false;
-                    w.record_fault(now);
+                    w.record_fault(expired.config_id.as_deref(), now);
                 }
             }
             if w.compat.as_ref().is_some_and(|c| c.lease.expires_at <= now) {
@@ -476,7 +503,7 @@ impl WorkerRegistry {
             allow_sorry: false,
             submitter_member_id: None,
         };
-        let job = SyntheticJob {
+        SyntheticJob {
             kind: SyntheticKind::Probe {
                 for_trusted: identity.trusted,
             },
@@ -485,12 +512,8 @@ impl WorkerRegistry {
             payload,
             started: false,
             claimed: false,
-            resource_config_id: None,
-        };
-        if let Some(w) = self.workers.get_mut(&identity.worker_id) {
-            w.synthetic = Some(job.clone());
+            config_id: None,
         }
-        job
     }
 
     pub fn start_canary(
@@ -519,19 +542,15 @@ impl WorkerRegistry {
             lease_ttl_secs,
             kind,
         );
-        let job = SyntheticJob {
+        SyntheticJob {
             kind: SyntheticKind::Canary { kind },
             request,
             lease,
             payload,
             started: false,
             claimed: false,
-            resource_config_id: None,
-        };
-        if let Some(w) = self.workers.get_mut(&identity.worker_id) {
-            w.synthetic = Some(job.clone());
+            config_id: None,
         }
-        job
     }
 
     pub fn record_submitter(&mut self, request_id: &str, member_id: Option<&str>) {
@@ -865,7 +884,7 @@ mod tests {
             ..Default::default()
         };
         for i in 0..10 {
-            w.record_fault(500 + i);
+            w.record_fault(None, 500 + i);
         }
         // Cooldown expired by t=1_000, yet chronic env faults with 0 passes must remain DEGRADED.
         assert!(!w.is_cooling(1_000));

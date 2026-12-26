@@ -1,6 +1,9 @@
 use super::*;
 use std::sync::mpsc;
 
+#[path = "completion_compat.rs"]
+mod completion_compat;
+
 /// Change the sampled host *after* receiving the HTTP long poll. The first
 /// lease must be returned without a receipt, then three spaced samples must
 /// precede the next claim. The listener also bounds a broken busy loop.
@@ -901,17 +904,8 @@ fn accept_test_request_until(
     deadline: Instant,
     phase: &str,
 ) -> (String, Vec<u8>, std::net::TcpStream) {
-    listener.set_nonblocking(true).unwrap();
-    loop {
-        assert!(Instant::now() < deadline, "timed out waiting for {phase}");
-        match listener.accept() {
-            Ok((stream, _)) => return read_http_req(stream),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => panic!("{e}"),
-        }
-    }
+    let (path, body, _, stream) = accept_test_request_headers_until(listener, deadline, phase);
+    (path, body, stream)
 }
 
 fn expect_http(listener: &TcpListener, path: &str) -> std::net::TcpStream {
