@@ -154,6 +154,8 @@ pub struct WorkerState {
     pub capacity_claimed: bool,
     pub capacity_reason: Option<String>,
     pub capacity_expires_at: u64,
+    pub capacity_report_boot_id: Option<String>,
+    pub capacity_report_seq: u64,
     pub capacity_config_changes_window_start: u64,
     pub capacity_config_changes: u32,
     pub long_poll_active: u8,

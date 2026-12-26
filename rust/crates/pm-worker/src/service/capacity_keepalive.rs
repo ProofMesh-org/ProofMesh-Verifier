@@ -2,56 +2,139 @@
 
 use super::{
     capacity_payload, capacity_url, check_status, run_until_force_stop, scoped_request,
-    CapacityReply, InterruptibleOp, ServiceConfig, ServiceError, ShutdownControl, ShutdownPhase,
+    CapacityReply, ExitSignal, InterruptibleOp, RenewControl, ServiceConfig, ServiceError,
+    ShutdownControl, ShutdownPhase, FORCE_STOP_JOIN_GRACE, SHUTDOWN_POLL_STEP,
 };
 use reqwest::blocking::Client;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub(super) const CAPACITY_SEQ_HEADER: &str = "x-pm-capacity-seq";
 const CAPACITY_KEEPALIVE_MAX_SECS: u64 = 30;
 const CAPACITY_KEEPALIVE_RETRY_SECS: u64 = 5;
 
-#[derive(Clone)]
-struct AnnouncedCapacity {
-    seq: u64,
-    body: serde_json::Value,
-    available_slots: u8,
-    last_sent: Instant,
+static BOOT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn generate_boot_id() -> String {
+    let counter = BOOT_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+    let mut entropy = [0u8; 8];
+    let _ = getrandom::getrandom(&mut entropy);
+    let mut hasher = Sha256::new();
+    hasher.update(pid.to_be_bytes());
+    hasher.update(nanos.to_be_bytes());
+    hasher.update(counter.to_be_bytes());
+    hasher.update(entropy);
+    let digest = hasher.finalize();
+    hex::encode(&digest[..8])
 }
 
-#[derive(Default)]
+#[derive(Clone)]
+pub(super) struct CapacityAnnouncement {
+    pub(super) seq: u64,
+    pub(super) header_value: String,
+}
+
+#[derive(Clone)]
+pub(super) struct AnnouncedCapacity {
+    pub(super) seq: u64,
+    pub(super) header_value: String,
+    pub(super) body: serde_json::Value,
+    pub(super) available_slots: u8,
+    pub(super) last_sent: Instant,
+}
+
 struct CapacityTrackerState {
+    boot_id: String,
     next_seq: u64,
     last: Option<AnnouncedCapacity>,
+}
+
+impl Default for CapacityTrackerState {
+    fn default() -> Self {
+        Self {
+            boot_id: generate_boot_id(),
+            next_seq: 0,
+            last: None,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
 pub(super) struct CapacityTracker(Arc<Mutex<CapacityTrackerState>>);
 
 impl CapacityTracker {
-    pub(super) fn record(&self, body: serde_json::Value, available_slots: u8, sent_at: Instant) {
+    /// Reserves the next strictly increasing sequence number for an explicit
+    /// capacity announcement (`announce_capacity`, pause, downgrade, or draining).
+    /// Immediately clears any cached positive snapshot on zero-slot, downgrade, or
+    /// payload changes so no keepalive thread can launch a request with superseded state.
+    pub(super) fn begin_announcement(
+        &self,
+        available_slots: u8,
+        body: Option<&serde_json::Value>,
+    ) -> CapacityAnnouncement {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let seq = guard.next_seq.wrapping_add(1);
+        let seq = guard
+            .next_seq
+            .checked_add(1)
+            .expect("capacity seq overflow");
         guard.next_seq = seq;
-        guard.last = Some(AnnouncedCapacity {
-            seq,
-            body,
-            available_slots,
-            last_sent: sent_at,
-        });
+        if available_slots == 0
+            || guard.last.as_ref().is_some_and(|last| {
+                available_slots < last.available_slots
+                    || body.is_some_and(|next| next != &last.body)
+            })
+        {
+            guard.last = None;
+        }
+        let header_value = format!("{}:{seq}", guard.boot_id);
+        CapacityAnnouncement { seq, header_value }
+    }
+
+    pub(super) fn record_announced(
+        &self,
+        announcement: &CapacityAnnouncement,
+        body: serde_json::Value,
+        available_slots: u8,
+        sent_at: Instant,
+    ) {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if announcement.seq != guard.next_seq {
+            // A newer announcement (pause, downgrade, draining, or another slot)
+            // already superseded this seq while it was in flight.
+            return;
+        }
+        if available_slots == 0 {
+            guard.last = None;
+        } else {
+            guard.last = Some(AnnouncedCapacity {
+                seq: announcement.seq,
+                header_value: announcement.header_value.clone(),
+                body,
+                available_slots,
+                last_sent: sent_at,
+            });
+        }
     }
 
     pub(super) fn clear_positive(&self) {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let seq = guard.next_seq.wrapping_add(1);
-        guard.next_seq = seq;
-        if let Some(last) = guard.last.as_mut() {
-            last.seq = seq;
-            last.available_slots = 0;
-        }
+        guard.next_seq = guard
+            .next_seq
+            .checked_add(1)
+            .expect("capacity seq overflow");
+        guard.last = None;
     }
 
     fn refresh_timestamp_if_seq(&self, seq: u64, sent_at: Instant) {
@@ -63,7 +146,7 @@ impl CapacityTracker {
         }
     }
 
-    fn positive_snapshot(&self) -> Option<AnnouncedCapacity> {
+    pub(super) fn positive_snapshot(&self) -> Option<AnnouncedCapacity> {
         let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .last
@@ -147,10 +230,11 @@ pub(super) fn announce_capacity(
 ) -> Result<Option<CapacityReply>, ServiceError> {
     let body = capacity_payload(cfg, available_slots, reason);
     let clamped_slots = body["available_slots"].as_u64().unwrap_or(0) as u8;
-    if clamped_slots == 0 {
-        cfg.capacity_tracker.clear_positive();
-    }
+    let announcement = cfg
+        .capacity_tracker
+        .begin_announcement(clamped_slots, Some(&body));
     let req = scoped_request(client.post(capacity_url(cfg)?), cfg)
+        .header(CAPACITY_SEQ_HEADER, &announcement.header_value)
         .bearer_auth(&cfg.token)
         .json(&body);
     let recorded_body = body.clone();
@@ -159,8 +243,12 @@ pub(super) fn announce_capacity(
         parse_capacity_response(response)
     }) {
         InterruptibleOp::Completed(Ok(reply)) => {
-            cfg.capacity_tracker
-                .record(recorded_body, clamped_slots, Instant::now());
+            cfg.capacity_tracker.record_announced(
+                &announcement,
+                recorded_body,
+                clamped_slots,
+                Instant::now(),
+            );
             Ok(Some(reply))
         }
         InterruptibleOp::Completed(Err(err)) => Err(err),
@@ -220,7 +308,8 @@ impl CapacityKeepaliveLoop {
     /// Best-effort capacity keepalive during active execution so long jobs (>90s)
     /// never hit `capacity_expired` even against servers without renew-side capacity
     /// touch or with high `--renew-secs`. NEVER sends positive slots while Draining
-    /// or ForceStop.
+    /// or ForceStop, and reuses the snapshot's original `x-pm-capacity-seq` so a
+    /// delayed keepalive can never overwrite a newer zero-slot/downgraded report.
     pub(super) fn maybe_refresh(
         &mut self,
         client: &Client,
@@ -243,6 +332,7 @@ impl CapacityKeepaliveLoop {
                     .ka
                     .scope
                     .apply(client.post(self.ka.url.clone()))
+                    .header(CAPACITY_SEQ_HEADER, &entry.header_value)
                     .bearer_auth(token)
                     .json(&entry.body);
                 match run_until_force_stop(shutdown, move || {
@@ -250,56 +340,141 @@ impl CapacityKeepaliveLoop {
                     parse_capacity_response(resp)
                 }) {
                     InterruptibleOp::ForceStopped => return KeepaliveStep::ForceStopped,
-                    InterruptibleOp::Completed(Ok(reply)) => {
+                    op => {
                         let now_inst = Instant::now();
-                        if matches!(shutdown.phase(), ShutdownPhase::Draining { .. }) {
-                            // Drain began while keepalive was in flight; re-assert
-                            // draining (0 slots) so positive slots never stick.
-                            self.ka.tracker.clear_positive();
-                            let mut drain_body = entry.body.clone();
-                            drain_body["available_slots"] = json!(0);
-                            drain_body["reason"] = json!("draining");
-                            let drain_req = self
-                                .ka
-                                .scope
-                                .apply(client.post(self.ka.url.clone()))
-                                .bearer_auth(token)
-                                .json(&drain_body);
-                            match run_until_force_stop(shutdown, move || {
-                                let resp = drain_req.send().map_err(|_| ServiceError::Transport)?;
-                                parse_capacity_response(resp)
-                            }) {
-                                InterruptibleOp::ForceStopped => {
-                                    return KeepaliveStep::ForceStopped
+                        match shutdown.phase() {
+                            ShutdownPhase::ForceStop => return KeepaliveStep::ForceStopped,
+                            ShutdownPhase::Draining { .. } => {
+                                // Drain began while keepalive was in flight. Regardless of
+                                // whether the response was Ok, Err, or Disconnected (the
+                                // server may have accepted the request before failing the
+                                // response), clear positive state and re-assert draining
+                                // (0 slots) with a strictly higher seq.
+                                let drain_announcement =
+                                    self.ka.tracker.begin_announcement(0, None);
+                                let mut drain_body = entry.body.clone();
+                                drain_body["available_slots"] = json!(0);
+                                drain_body["reason"] = json!("draining");
+                                let drain_req = self
+                                    .ka
+                                    .scope
+                                    .apply(client.post(self.ka.url.clone()))
+                                    .header(CAPACITY_SEQ_HEADER, &drain_announcement.header_value)
+                                    .bearer_auth(token)
+                                    .json(&drain_body);
+                                match run_until_force_stop(shutdown, move || {
+                                    let resp =
+                                        drain_req.send().map_err(|_| ServiceError::Transport)?;
+                                    parse_capacity_response(resp)
+                                }) {
+                                    InterruptibleOp::ForceStopped => {
+                                        return KeepaliveStep::ForceStopped;
+                                    }
+                                    InterruptibleOp::Completed(Ok(_)) => {
+                                        shutdown.mark_draining_delivered();
+                                    }
+                                    InterruptibleOp::Completed(Err(_))
+                                    | InterruptibleOp::Disconnected => {
+                                        eprintln!(
+                                            "verifier service warning: best-effort draining capacity re-assertion failed"
+                                        );
+                                    }
                                 }
-                                InterruptibleOp::Completed(Ok(_)) => {
-                                    shutdown.mark_draining_delivered();
+                                self.next_due = now_inst + self.interval;
+                            }
+                            ShutdownPhase::Running => match op {
+                                InterruptibleOp::Completed(Ok(reply)) => {
+                                    self.ka
+                                        .tracker
+                                        .refresh_timestamp_if_seq(entry.seq, now_inst);
+                                    let updated_iv =
+                                        compute_capacity_keepalive_interval(reply.ttl_secs);
+                                    self.interval = updated_iv;
+                                    self.next_due = now_inst + updated_iv;
                                 }
                                 InterruptibleOp::Completed(Err(_))
-                                | InterruptibleOp::Disconnected => {}
-                            }
-                            self.next_due = now_inst + self.interval;
-                        } else {
-                            self.ka
-                                .tracker
-                                .refresh_timestamp_if_seq(entry.seq, now_inst);
-                            let updated_iv = compute_capacity_keepalive_interval(reply.ttl_secs);
-                            self.interval = updated_iv;
-                            self.next_due = now_inst + updated_iv;
+                                | InterruptibleOp::Disconnected => {
+                                    eprintln!(
+                                        "verifier service warning: best-effort capacity keepalive failed"
+                                    );
+                                    self.next_due = now_inst
+                                        + self.interval.min(Duration::from_secs(
+                                            CAPACITY_KEEPALIVE_RETRY_SECS,
+                                        ));
+                                }
+                                InterruptibleOp::ForceStopped => unreachable!(),
+                            },
                         }
-                    }
-                    InterruptibleOp::Completed(Err(_)) | InterruptibleOp::Disconnected => {
-                        eprintln!(
-                            "verifier service warning: best-effort capacity keepalive failed"
-                        );
-                        self.next_due = Instant::now()
-                            + self
-                                .interval
-                                .min(Duration::from_secs(CAPACITY_KEEPALIVE_RETRY_SECS));
                     }
                 }
             }
         }
         KeepaliveStep::Continue
+    }
+}
+
+pub(super) struct CapacityKeepaliveHandle {
+    handle: thread::JoinHandle<()>,
+    exited: mpsc::Receiver<()>,
+}
+
+/// Runs optional capacity keepalive in its own lightweight background thread so
+/// a stalled or slow `/v1/capacity` request can never delay `/v1/renew`.
+pub(super) fn spawn_capacity_keepalive(
+    client: Client,
+    token: String,
+    ka: CapacityKeepalive,
+    control: &RenewControl,
+) -> CapacityKeepaliveHandle {
+    let done = control.done.clone();
+    let completing = control.completing.clone();
+    let shutdown = control.shutdown.clone();
+    let (exit_tx, exit_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let _exit_signal = ExitSignal(exit_tx);
+        let mut keepalive = CapacityKeepaliveLoop::new(ka);
+        while !done.load(Ordering::Acquire) {
+            if shutdown.phase() != ShutdownPhase::Running {
+                break;
+            }
+            if !completing.load(Ordering::Acquire)
+                && keepalive.maybe_refresh(&client, &token, &shutdown)
+                    == KeepaliveStep::ForceStopped
+            {
+                break;
+            }
+            thread::sleep(SHUTDOWN_POLL_STEP);
+        }
+    });
+    CapacityKeepaliveHandle {
+        handle,
+        exited: exit_rx,
+    }
+}
+
+pub(super) fn stop_capacity_keepalive(
+    control: &RenewControl,
+    keepalive: &mut Option<CapacityKeepaliveHandle>,
+) {
+    control.done.store(true, Ordering::Release);
+    let Some(CapacityKeepaliveHandle { handle, exited }) = keepalive.take() else {
+        return;
+    };
+    match exited.try_recv() {
+        Ok(()) | Err(mpsc::TryRecvError::Disconnected) => {
+            let _ = handle.join();
+            return;
+        }
+        Err(mpsc::TryRecvError::Empty) => {}
+    }
+    match exited.recv_timeout(FORCE_STOP_JOIN_GRACE) {
+        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = handle.join();
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!(
+                "verifier service warning: capacity keepalive HTTP request still in flight at job end; detaching for bounded teardown"
+            );
+        }
     }
 }
