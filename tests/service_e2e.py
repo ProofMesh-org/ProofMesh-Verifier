@@ -138,8 +138,15 @@ with tempfile.TemporaryDirectory() as td:
         post(addr, "status", {"request_id": "../bad"}, submit, 400)
         post(addr, "status", {"request_id": "missing-e2e-job"}, submit, 404)
 
-        for n, (proof, outcome) in enumerate([("by trivial", "passed"), ("by sorry", "failed")]):
-            source = f"theorem goal : True := {proof}\n"
+        # Exercise a full single-signature glue job beyond the old 16 KiB limit.
+        wide = "theorem goal (child : True)" + " " * 33_000 + ": True"
+        for n, (signature, proof, outcome) in enumerate([
+            ("theorem goal : True", "by trivial", "passed"),
+            ("theorem goal : True", "by sorry", "failed"),
+            (wide, "by exact child", "passed"),
+            (wide, "by exact False", "failed"),
+        ]):
+            source = f"{signature} := {proof}\n"
             rid = f"e2e-{n}"
             job = dict(
                 schema_version=1,
@@ -157,7 +164,7 @@ with tempfile.TemporaryDirectory() as td:
             plan = dict(
                 request=job,
                 source=source,
-                signatures=["theorem goal : True"],
+                signatures=[signature],
                 allowed_imports=[],
                 lean=str(wrapper),
                 threads=1,
