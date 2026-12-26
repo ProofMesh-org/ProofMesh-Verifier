@@ -47,6 +47,7 @@ use tokio::{
 };
 use tower::ServiceExt;
 
+mod probe_diagnostics;
 mod queue_capacity;
 mod queue_index;
 mod trusted_completion;

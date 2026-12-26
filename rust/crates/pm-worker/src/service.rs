@@ -3,11 +3,17 @@
 //! The operator pins executable paths and the local baseline. Specialized
 //! Lean lanes consume data-only payloads and ignore any same-host plans.
 //! Periodic `/v1/renew` keeps leases alive during long Lean or Runner jobs.
+mod http_errors;
 mod lanes;
 mod modules;
 mod plan;
 #[cfg(test)]
 mod tests;
+
+use self::http_errors::{
+    check_status, classify_complete_error, sleep_interruptible, sleep_probe_cooldown,
+    warn_high_lean_threads, CompleteLogSummary,
+};
 
 use self::plan::{
     dispatch_plan, is_safe_abs_path, load_plan, load_runner_job, DispatchOutcome, LocalLeanConfig,
@@ -195,6 +201,7 @@ pub enum ServiceError {
     Transport,
     Unauthorized,
     HttpStatus(u16),
+    ProbeFailed { cooldown_secs: Option<u64> },
     Decode(&'static str),
     LeaseBinding,
     LeaseLost,
@@ -212,6 +219,7 @@ impl fmt::Display for ServiceError {
             Self::Transport => write!(f, "verifier service error: transport failure"),
             Self::Unauthorized => write!(f, "verifier service error: authentication rejected"),
             Self::HttpStatus(code) => write!(f, "verifier service error: HTTP status {code}"),
+            Self::ProbeFailed { .. } => write!(f, "verifier service error: admission probe failed"),
             Self::Decode(msg) => write!(f, "verifier service error: invalid response ({msg})"),
             Self::LeaseBinding => write!(f, "verifier service error: lease binding mismatch"),
             Self::LeaseLost => write!(f, "verifier service error: lease lost during execution"),
@@ -535,6 +543,7 @@ impl ServiceConfig {
                 },
                 lean.timeout_secs
             );
+            warn_high_lean_threads(lean.threads, lean.threads_explicit);
         }
         eprintln!(
             "Worker budget: {} millicores, {} bytes, {} execution slots; shared RSS attribution unavailable",
@@ -1143,19 +1152,6 @@ struct Claim {
 
 pub(super) fn capability_matches(configured: &str, claimed: &str) -> bool {
     configured == claimed || (configured == "lean4:l1" && claimed == "lean4:l1-draft")
-}
-
-fn check_status(
-    resp: reqwest::blocking::Response,
-) -> Result<reqwest::blocking::Response, ServiceError> {
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(resp);
-    }
-    match status.as_u16() {
-        401 | 403 => Err(ServiceError::Unauthorized),
-        code => Err(ServiceError::HttpStatus(code)),
-    }
 }
 
 #[derive(Deserialize)]
@@ -2590,6 +2586,13 @@ fn tick(
         matches!(out.outcome, Outcome::Passed | Outcome::Failed),
         out.detail,
     );
+    let complete_summary = CompleteLogSummary {
+        request_id: receipt.request_id.clone(),
+        outcome: receipt.outcome,
+        failure_class: receipt.failure_class,
+        elapsed_ms: out.elapsed_ms,
+        detail: receipt.detail.clone(),
+    };
     // Keep the renewer alive during POST /v1/complete so short lease TTLs survive
     // slow completions; mark completing so a racing 404/409 renew cannot cancel us.
     control.completing.store(true, Ordering::Release);
@@ -2622,10 +2625,7 @@ fn tick(
         } else if resp.status().as_u16() == 409 {
             CompleteOutcome::LeaseLost
         } else {
-            match check_status(resp) {
-                Ok(_) => unreachable!("non-success response handled by check_status"),
-                Err(err) => CompleteOutcome::HttpError(err),
-            }
+            CompleteOutcome::HttpError(classify_complete_error(resp, &complete_summary))
         }
     });
     stop_lease_renewer(&control, &mut renewer);
@@ -2653,18 +2653,6 @@ fn tick(
                 Err(ServiceError::Transport)
             }
         }
-    }
-}
-
-fn sleep_interruptible(duration: Duration, shutdown: &ShutdownControl) {
-    let deadline = Instant::now() + duration;
-    while shutdown.phase() == ShutdownPhase::Running {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        let step = (deadline - now).min(Duration::from_millis(50));
-        thread::sleep(step);
     }
 }
 
@@ -2739,6 +2727,13 @@ fn run_loop(
                             if shutdown.phase() != ShutdownPhase::Running {
                                 break;
                             }
+                            backoff = cfg.poll_interval;
+                        }
+                        Err(ServiceError::ProbeFailed { cooldown_secs }) => {
+                            if shutdown.phase() != ShutdownPhase::Running {
+                                break;
+                            }
+                            sleep_probe_cooldown(cooldown_secs, &cfg.heartbeat_file, shutdown);
                             backoff = cfg.poll_interval;
                         }
                         Err(err) if err.is_transient() => {
