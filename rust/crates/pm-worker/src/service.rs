@@ -23,7 +23,7 @@ use pm_executor::capacity::{
 };
 use pm_verifier_contract::protocol::{
     is_valid_identifier, is_valid_sha256_hex, ExecutionLease, FailureClass, Outcome, Receipt,
-    Request,
+    Request, ELAPSED_MS_HEADER, PEAK_RSS_KB_HEADER,
 };
 use reqwest::blocking::Client;
 use serde::Deserialize;
@@ -2542,20 +2542,15 @@ fn tick(
     // Dispatch is synchronous through process-group termination and wait.
     // No task RSS is attributed from a shared cgroup sample.
     let declared = matches!(&plan, Some(Plan::Lean(p)) if !p.required_modules.is_empty());
-    let DispatchOutcome {
-        outcome,
-        failure,
-        detail,
-        withdraw_modules,
-    } = match plan {
+    let out = match plan {
         Some(plan) => dispatch_plan(plan, &request, cfg, &control.cancel),
         None => DispatchOutcome::env_fault(None),
     };
-    if !withdraw_modules.is_empty() {
+    if !out.withdraw_modules.is_empty() {
         cfg.verified_modules
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|name| !withdraw_modules.contains(name));
+            .retain(|name| !out.withdraw_modules.contains(name));
     }
     drop(reservation);
 
@@ -2590,24 +2585,28 @@ fn tick(
     let receipt = Receipt::from_request_and_lease(
         &request,
         &lease,
-        outcome,
-        failure,
-        matches!(outcome, Outcome::Passed | Outcome::Failed),
-        detail,
+        out.outcome,
+        out.failure,
+        matches!(out.outcome, Outcome::Passed | Outcome::Failed),
+        out.detail,
     );
     // Keep the renewer alive during POST /v1/complete so short lease TTLs survive
     // slow completions; mark completing so a racing 404/409 renew cannot cancel us.
     control.completing.store(true, Ordering::Release);
-    let complete_req = client
+    let mut complete_req = client
         .post(complete_url)
         .bearer_auth(&cfg.token)
         .json(&receipt);
-    let complete_req =
-        if declared && failure == Some(FailureClass::Environment) && withdraw_modules.is_empty() {
-            complete_req.header("x-pm-module-fault", "none")
-        } else {
-            complete_req
-        };
+    if let Some(ms) = out.elapsed_ms {
+        complete_req = complete_req.header(ELAPSED_MS_HEADER, ms);
+    }
+    if let Some(kb) = out.peak_rss_kb {
+        complete_req = complete_req.header(PEAK_RSS_KB_HEADER, kb);
+    }
+    if declared && out.failure == Some(FailureClass::Environment) && out.withdraw_modules.is_empty()
+    {
+        complete_req = complete_req.header("x-pm-module-fault", "none");
+    }
     enum CompleteOutcome {
         Processed,
         LeaseLost,

@@ -3,7 +3,7 @@
 //! cross the network; executable and workspace paths stay pinned on the worker.
 use pm_verifier_contract::{
     fs_util::atomic_write_bytes,
-    lean::{valid_module_name, LeanLane},
+    lean::{valid_module_name, valid_signature_sizes, LeanLane},
     protocol::{is_valid_sha256_hex, Request},
     queue::QueueError,
 };
@@ -21,8 +21,6 @@ pub const MAX_LEAN_PAYLOAD_BYTES: usize = 2_621_440;
 pub const MAX_RUNNER_PAYLOAD_BYTES: usize = 1_048_576;
 const MAX_RUNNER_PAYLOAD_STORAGE_BYTES: usize = MAX_RUNNER_PAYLOAD_BYTES + 65_536;
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_SIGNATURES: usize = 128;
-const MAX_SIGNATURE_BYTES: usize = 16_384;
 const MAX_ALLOWED_IMPORTS: usize = 256;
 
 fn is_false(v: &bool) -> bool {
@@ -85,13 +83,14 @@ impl LeanPayload {
         if !is_valid_sha256_hex(&digest) || digest != self.request.content_sha256 {
             return Err("source sha256 mismatch");
         }
+        let standalone_l1 =
+            matches!(lane, LeanLane::L1 | LeanLane::L1Glue) && self.target_module.is_none();
         if !lane.valid_target(self.target_module.as_deref(), &self.signatures)
-            || self.signatures.len() > MAX_SIGNATURES
-            || self.signatures.iter().any(|sig| {
-                sig.trim().is_empty()
-                    || sig.len() > MAX_SIGNATURE_BYTES
-                    || sig.as_bytes().contains(&0)
-            })
+            || !valid_signature_sizes(&self.signatures, standalone_l1)
+            || self
+                .signatures
+                .iter()
+                .any(|sig| sig.trim().is_empty() || sig.as_bytes().contains(&0))
         {
             return Err("invalid signatures");
         }
@@ -420,6 +419,33 @@ mod tests {
             allow_sorry: false,
             submitter_member_id: None,
         }
+    }
+
+    #[test]
+    fn large_standalone_l1_glue_round_trips_without_truncation() {
+        let td = tempfile::tempdir().unwrap();
+        let store = PayloadStore::new(td.path());
+        let signature = format!("theorem goal (child : True){}: True", " ".repeat(33_000));
+        let source = format!("{signature} := by exact child\n");
+        let mut payload = sample_payload("large-glue", &source);
+        payload.signatures = vec![signature];
+        payload.validate().unwrap();
+        store.store(&payload).unwrap();
+        assert_eq!(store.load(&payload.request).unwrap().unwrap(), payload);
+
+        payload.request.capability = "lean4:l1-glue".into();
+        payload.validate().unwrap();
+        payload.request.capability = "lean4:l1-draft".into();
+        assert_eq!(payload.validate(), Err("invalid signatures"));
+        payload.allow_sorry = true;
+        assert_eq!(payload.validate(), Err("invalid signatures"));
+        payload.allow_sorry = false;
+        payload.request.capability = "lean4:l1".into();
+        payload.target_module = Some("Demo".into());
+        assert_eq!(payload.validate(), Err("invalid signatures"));
+        payload.target_module = None;
+        payload.signatures.push("theorem other : True".into());
+        assert_eq!(payload.validate(), Err("invalid signatures"));
     }
 
     #[test]

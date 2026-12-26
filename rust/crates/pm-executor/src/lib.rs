@@ -182,6 +182,27 @@ pub struct Output {
     pub termination: Termination,
     pub diagnostic: Vec<u8>,
     pub elapsed: Duration,
+    pub peak_rss_kb: Option<u64>,
+}
+
+std::thread_local! {
+    static THREAD_PEAK_RSS_KB: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn reset_thread_peak_rss_kb() {
+    THREAD_PEAK_RSS_KB.with(|cell| cell.set(None));
+}
+
+pub(crate) fn take_thread_peak_rss_kb() -> Option<u64> {
+    THREAD_PEAK_RSS_KB.with(|cell| cell.get())
+}
+
+fn record_thread_peak_rss_kb(peak_rss_kb: Option<u64>) {
+    if let Some(kb) = peak_rss_kb {
+        THREAD_PEAK_RSS_KB.with(|cell| {
+            cell.set(Some(cell.get().map_or(kb, |prev| prev.max(kb))));
+        });
+    }
 }
 
 /// Run an absolute executable directly, with an empty inherited environment.
@@ -275,7 +296,9 @@ pub(crate) fn run_with_lean_env(
     }
     #[cfg(target_os = "linux")]
     {
-        linux::run(program, args, directory, input, options, cancelled, env)
+        let out = linux::run(program, args, directory, input, options, cancelled, env)?;
+        record_thread_peak_rss_kb(out.peak_rss_kb);
+        Ok(out)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -308,6 +331,7 @@ pub fn run_cache_build(
                 termination,
                 diagnostic: vec![],
                 elapsed: start.elapsed(),
+                peak_rss_kb: None,
             })
         }
     };
@@ -317,6 +341,7 @@ pub fn run_cache_build(
             termination: Termination::TimedOut,
             diagnostic: vec![],
             elapsed: start.elapsed(),
+            peak_rss_kb: None,
         });
     }
     let mut output = run(program, args, directory, input, limits, cancelled)?;

@@ -12,7 +12,6 @@ shrink_hint_margin = 50
 [ratchet]
 "rust/crates/pm-executor/src/probe.rs" = 1292
 "rust/crates/pm-executor/tests/verification.rs" = 1266
-"rust/crates/pm-verifier-server/src/draft_queue.rs" = 1020
 "rust/crates/pm-verifier-server/src/http.rs" = 2745
 "rust/crates/pm-verifier-server/src/tests.rs" = 5041
 "rust/crates/pm-worker/src/service.rs" = 2789

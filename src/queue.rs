@@ -15,12 +15,16 @@
 //!   `u64::checked_add(1)` for `epoch`/`lease_seq` prevent rollback, wrap, and
 //!   lease-collision bugs.
 
-use crate::fs_util::{atomic_write_bytes, create_private_dir_all};
+mod index;
+mod snapshot;
+
+use crate::fs_util::create_private_dir_all;
 use crate::protocol::{
     format_lease_id, is_valid_identifier, parse_lease_id_seq, ExecutionLease, FailureClass,
     Outcome, ProtocolError, Receipt, Request, DEFAULT_MAX_ATTEMPTS, MAX_ATTEMPTS_LIMIT,
     MAX_DETAIL_LEN, MAX_QUEUE_FILE_BYTES, MAX_QUEUE_JOBS, MAX_QUEUE_RECEIPTS, SCHEMA_VERSION,
 };
+use decline::Decline;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -30,6 +34,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod decline;
+mod recovery;
+use recovery::Dispatch;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -180,22 +188,6 @@ struct ResourceLease {
     started: bool,
 }
 
-const MAX_DECLINES_PER_WORKER_PER_JOB: u32 = 2;
-
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Decline {
-    lease_id: String,
-    retry_at: u64,
-    excluded_config: Option<String>,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    count: u32,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobRecord {
@@ -209,22 +201,30 @@ pub struct JobRecord {
     pub active_lease: Option<ExecutionLease>,
     #[serde(default)]
     pub attempt_history: Vec<AttemptRecord>,
+    /// Opaque lease ID -> SHA-256 of the exact UTF-8 diagnostic. Status and
+    /// replay hydrate these on demand. Empty for legacy inline records.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    diagnostics: BTreeMap<String, String>,
+    #[serde(skip)]
+    storage: snapshot::Storage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resource: Option<ResourceLease>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     declines: BTreeMap<String, Decline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatch: Option<Dispatch>,
 }
 
 impl JobRecord {
+    pub fn resource_config_id(&self) -> Option<&str> {
+        self.resource.as_ref().map(|lease| lease.config_id.as_str())
+    }
+
     /// An unversioned retry cannot establish that an incompatible configuration changed.
     pub fn resource_eligible(&self, worker: &str, config: Option<&str>, now: u64) -> bool {
-        self.declines.get(worker).is_none_or(|d| {
-            d.count < MAX_DECLINES_PER_WORKER_PER_JOB
-                && now >= d.retry_at
-                && d.excluded_config
-                    .as_deref()
-                    .is_none_or(|old| config.is_some_and(|current| old != current))
-        })
+        self.declines
+            .get(worker)
+            .is_none_or(|d| d.eligible(config, now))
     }
 
     fn active_resource(
@@ -254,6 +254,8 @@ pub struct QueueState {
     pub next_lease_seq: u64,
     pub next_epoch: u64,
     pub jobs: BTreeMap<String, JobRecord>,
+    /// Snapshot metadata. Use [`QueueState::status`] for complete diagnostics
+    /// when reading a durable queue with externalized attempt details.
     pub receipts: BTreeMap<String, Receipt>,
 }
 
@@ -304,6 +306,8 @@ pub struct JobStatusView {
     pub active_lease: Option<ExecutionLease>,
     pub attempt_history: Vec<AttemptRecord>,
     pub receipt: Option<Receipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatch_timeout_at: Option<u64>,
 }
 
 impl Default for QueueState {
@@ -363,6 +367,7 @@ impl QueueState {
 
         let mut seen_enqueue_seqs = BTreeSet::new();
         for (key, job) in &self.jobs {
+            job.validate_diagnostics(self.receipts.get(key))?;
             job.request
                 .validate()
                 .map_err(|e| QueueError::CorruptState(format!("job '{key}': {e}")))?;
@@ -389,6 +394,7 @@ impl QueueState {
                     job.enqueue_seq
                 )));
             }
+            job.validate_dispatch(self.last_clock)?;
             if job.attempts > self.max_attempts {
                 return Err(QueueError::CorruptState(format!(
                     "job '{key}' attempts {} exceeds max_attempts {}",
@@ -408,9 +414,7 @@ impl QueueState {
                         .active_lease
                         .as_ref()
                         .is_some_and(|lease| lease.lease_id == d.lease_id)
-                    || d.excluded_config
-                        .as_deref()
-                        .is_some_and(|id| !is_valid_identifier(id))
+                    || !d.valid()
             }) || job
                 .resource
                 .as_ref()
@@ -579,8 +583,11 @@ impl QueueState {
                 attempts: 0,
                 active_lease: None,
                 attempt_history: Vec::new(),
+                diagnostics: BTreeMap::new(),
+                storage: snapshot::Storage::default(),
                 resource: None,
                 declines: BTreeMap::new(),
+                dispatch: None,
             },
         );
         Ok(EnqueueResult::Enqueued {
@@ -589,54 +596,8 @@ impl QueueState {
         })
     }
 
-    /// Reap all expired leases at logical timestamp `now`. Jobs that have
-    /// reached `max_attempts` move to `Exhausted` to prevent head-of-line
-    /// poison-pill starvation.
-    pub fn reap_expired(&mut self, now: u64) -> Result<ReapSummary, QueueError> {
-        self.advance_clock(now)?;
-        let mut requeued = Vec::new();
-        let mut exhausted = Vec::new();
-        for job in self.jobs.values_mut() {
-            if job.state != JobState::Leased {
-                continue;
-            }
-            let expired = job
-                .active_lease
-                .as_ref()
-                .is_some_and(|lease| lease.expires_at <= now);
-            if !expired {
-                continue;
-            }
-            job.resource = None;
-            if let Some(lease) = job.active_lease.take() {
-                job.attempt_history.push(AttemptRecord {
-                    attempt: lease.attempt,
-                    epoch: lease.epoch,
-                    lease_id: lease.lease_id,
-                    worker_id: lease.worker_id,
-                    outcome: Outcome::InfraFault,
-                    failure_class: Some(FailureClass::Timeout),
-                    detail: Some("lease_expired".to_string()),
-                    retry_same_worker: false,
-                    recorded_at: now,
-                });
-            }
-            if job.attempts >= self.max_attempts {
-                job.state = JobState::Exhausted;
-                exhausted.push(job.request.request_id.clone());
-            } else {
-                job.state = JobState::Queued;
-                requeued.push(job.request.request_id.clone());
-            }
-        }
-        Ok(ReapSummary {
-            requeued,
-            exhausted,
-        })
-    }
-
     /// True when a claim at logical time `now` would change state: there is an
-    /// expired lease to reap or a queued job matching `capabilities` and `allow`.
+    /// expired lease or dispatch deadline to reap, or a queued job matching `capabilities` and `allow`.
     pub fn claim_has_work_filtered<F>(
         &self,
         capabilities: &[String],
@@ -646,13 +607,7 @@ impl QueueState {
     where
         F: FnMut(&JobRecord) -> bool,
     {
-        let has_expired = self.jobs.values().any(|job| {
-            job.state == JobState::Leased
-                && job
-                    .active_lease
-                    .as_ref()
-                    .is_some_and(|lease| lease.expires_at <= now)
-        });
+        let has_expired = self.jobs.values().any(|job| job.reap_due(now));
         let has_queued = self.jobs.values().any(|job| {
             job.state == JobState::Queued
                 && job.attempts < self.max_attempts
@@ -666,7 +621,7 @@ impl QueueState {
     }
 
     /// True when a claim at logical time `now` would change state: there is an
-    /// expired lease to reap or a queued job matching `capabilities`. Used by
+    /// expired lease or dispatch deadline to reap, or a queued job matching `capabilities`. Used by
     /// transports to skip a durable rewrite on an empty claim.
     pub fn claim_has_work(&self, capabilities: &[String], now: u64) -> bool {
         self.claim_has_work_filtered(capabilities, now, |job| job.required_modules.is_empty())
@@ -822,37 +777,19 @@ impl QueueState {
             .jobs
             .get_mut(request)
             .ok_or_else(|| QueueError::StaleLease(lease.into()))?;
-        if job
-            .declines
-            .get(worker)
-            .is_some_and(|d| d.lease_id == lease)
-        {
+        let previous = job.declines.get(worker).cloned();
+        if previous.as_ref().is_some_and(|d| d.lease_id == lease) {
             return Ok(());
         }
         let resource = job.active_resource(lease, worker, now)?;
         if resource.started {
             return Err(QueueError::StaleLease(lease.into()));
         }
-        let excluded_config = permanent.then(|| resource.config_id.clone());
-        let retry_at = if permanent {
-            now
-        } else {
-            now.saturating_add(30)
-        };
-        let count = job
-            .declines
-            .get(worker)
-            .map_or(0, |d| d.count.max(1))
-            .saturating_add(1);
-        job.declines.insert(
-            worker.into(),
-            Decline {
-                lease_id: lease.into(),
-                retry_at,
-                excluded_config,
-                count,
-            },
-        );
+        let incompatible = permanent.then_some(resource.config_id.as_str());
+        let decline = Decline::record(previous, lease, now, incompatible)?;
+        job.declines.insert(worker.into(), decline);
+        // Workers and excluded configurations can grow without spending attempts.
+        job.storage.recheck_capacity = true;
         job.resource = None;
         job.active_lease = None;
         job.attempts -= 1;
@@ -965,8 +902,9 @@ impl QueueState {
 
         // Idempotent replay of an already-recorded terminal receipt.
         if let Some(existing) = self.receipts.get(&receipt.request_id) {
-            if existing == &receipt {
-                let replayed = existing.clone();
+            let mut replayed = existing.clone();
+            job.restore_receipt_detail(&mut replayed)?;
+            if replayed == receipt {
                 self.last_clock = now;
                 return Ok(CompleteResult::Replayed { receipt: replayed });
             }
@@ -1045,13 +983,22 @@ impl QueueState {
             });
         }
 
+        job.dispatch = None;
         job.state = JobState::Completed;
         self.receipts
             .insert(receipt.request_id.clone(), receipt.clone());
         Ok(CompleteResult::Completed { receipt })
     }
 
+    /// Load the selected job's complete history and receipt, including any
+    /// external diagnostics. Other jobs' diagnostic files are never read.
     pub fn status(&self, request_id: &str) -> Result<JobStatusView, QueueError> {
+        let mut view = self.status_metadata(request_id)?;
+        self.jobs[request_id].restore_status_details(&mut view)?;
+        Ok(view)
+    }
+
+    fn status_metadata(&self, request_id: &str) -> Result<JobStatusView, QueueError> {
         if !is_valid_identifier(request_id) {
             return Err(QueueError::Protocol(format!(
                 "invalid request_id '{request_id}'"
@@ -1070,37 +1017,39 @@ impl QueueState {
             active_lease: job.active_lease.clone(),
             attempt_history: job.attempt_history.clone(),
             receipt: self.receipts.get(request_id).cloned(),
+            dispatch_timeout_at: job.dispatch_timeout_at(),
         })
     }
 
-    /// Prune settled (`Completed` / `Exhausted`) jobs older than `retention_secs`
-    /// or beyond `max_retained` total jobs (oldest `enqueue_seq` first). Never
-    /// removes active `Queued` or `Leased` entries. Returns pruned `request_id`s
-    /// so callers can clean up sidecar files after persistence commits.
+    /// Keep settled jobs for the full `retention_secs` after their last attempt.
+    /// The Host does not acknowledge consumption, so a full queue must refuse new
+    /// work before evicting unexpired results. With time expiry disabled (zero),
+    /// keep the latest `max_retained` settled jobs. Return IDs for sidecar cleanup.
     pub fn prune_completed(
         &mut self,
         now: u64,
         retention_secs: u64,
         max_retained: usize,
     ) -> Vec<String> {
-        let mut settled: Vec<(u64, u64, String)> = self
+        let mut candidates: Vec<_> = self
             .jobs
             .values()
             .filter(|job| matches!(job.state, JobState::Completed | JobState::Exhausted))
-            .map(|job| {
-                let finished_at = job.attempt_history.last().map_or(0, |a| a.recorded_at);
-                (job.enqueue_seq, finished_at, job.request.request_id.clone())
+            .filter_map(|job| {
+                let finished_at = job
+                    .dispatch_timeout_at()
+                    .unwrap_or_else(|| job.attempt_history.last().map_or(0, |a| a.recorded_at));
+                (now.saturating_sub(finished_at) >= retention_secs)
+                    .then(|| (finished_at, job.enqueue_seq, job.request.request_id.clone()))
             })
             .collect();
-        settled.sort_by_key(|(seq, _, _)| *seq);
+        candidates.sort_unstable();
+        if retention_secs == 0 {
+            candidates.truncate(candidates.len().saturating_sub(max_retained));
+        }
 
-        let mut pruned = Vec::new();
-        for (_, finished_at, request_id) in settled {
-            let expired = retention_secs > 0 && now.saturating_sub(finished_at) >= retention_secs;
-            let over_cap = self.jobs.len() > max_retained;
-            if !expired && !over_cap {
-                continue;
-            }
+        let mut pruned = Vec::with_capacity(candidates.len());
+        for (_, _, request_id) in candidates {
             self.jobs.remove(&request_id);
             self.receipts.remove(&request_id);
             pruned.push(request_id);
@@ -1228,6 +1177,8 @@ pub struct QueueStore {
     default_max_attempts: u32,
     explicit_max_attempts: Option<u32>,
     stale_lock_age: Duration,
+    sweep_diagnostics: std::sync::Arc<std::sync::Once>,
+    snapshots: index::Cache,
 }
 
 impl QueueStore {
@@ -1238,6 +1189,8 @@ impl QueueStore {
             default_max_attempts: DEFAULT_MAX_ATTEMPTS,
             explicit_max_attempts: None,
             stale_lock_age: DEFAULT_STALE_LOCK_AGE,
+            sweep_diagnostics: Default::default(),
+            snapshots: Default::default(),
         }
     }
 
@@ -1246,11 +1199,9 @@ impl QueueStore {
             return Err(QueueError::InvalidMaxAttempts(max_attempts));
         }
         Ok(Self {
-            queue_path: state_dir.join("queue.json"),
-            lock_path: state_dir.join("queue.json.lock"),
             default_max_attempts: max_attempts,
             explicit_max_attempts: Some(max_attempts),
-            stale_lock_age: DEFAULT_STALE_LOCK_AGE,
+            ..Self::in_state_dir(state_dir)
         })
     }
 
@@ -1267,11 +1218,14 @@ impl QueueStore {
         &self.lock_path
     }
 
-    fn load_unlocked(&self) -> Result<QueueState, QueueError> {
+    fn load_unlocked(&self) -> Result<std::sync::Arc<index::Snapshot>, QueueError> {
+        if let Some(hit) = self.current_snapshot() {
+            return Ok(hit);
+        }
         let meta = match fs::metadata(&self.queue_path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return QueueState::new(self.default_max_attempts);
+                return Ok(self.index_snapshot(QueueState::new(self.default_max_attempts)?, None));
             }
             Err(err) => {
                 return Err(QueueError::Io(format!(
@@ -1293,11 +1247,7 @@ impl QueueStore {
                 meta.len()
             )));
         }
-        let raw = fs::read(&self.queue_path)
-            .map_err(|e| QueueError::Io(format!("read {}: {e}", self.queue_path.display())))?;
-        let state: QueueState = serde_json::from_slice(&raw).map_err(|e| {
-            QueueError::CorruptState(format!("parse {}: {e}", self.queue_path.display()))
-        })?;
+        let (state, file) = self.read_snapshot(&meta)?;
         state.validate_invariants()?;
         if let Some(requested) = self.explicit_max_attempts {
             if state.max_attempts != requested {
@@ -1307,19 +1257,7 @@ impl QueueStore {
                 });
             }
         }
-        Ok(state)
-    }
-
-    fn save_unlocked(&self, state: &QueueState) -> Result<(), QueueError> {
-        state.validate_invariants()?;
-        let mut bytes = serde_json::to_vec_pretty(state)
-            .map_err(|e| QueueError::Io(format!("serialize queue state: {e}")))?;
-        bytes.push(b'\n');
-        if bytes.len() as u64 > MAX_QUEUE_FILE_BYTES {
-            return Err(QueueError::CapacityExceeded("queue_file_bytes"));
-        }
-        atomic_write_bytes(&self.queue_path, &bytes)
-            .map_err(|e| QueueError::Io(format!("write {}: {e}", self.queue_path.display())))
+        Ok(self.index_snapshot(state, Some(file)))
     }
 
     /// Execute a read-only query under the cross-process lock.
@@ -1328,8 +1266,8 @@ impl QueueStore {
         F: FnOnce(&QueueState) -> Result<T, QueueError>,
     {
         let _guard = FileLockGuard::acquire(self.lock_path.clone(), self.stale_lock_age)?;
-        let state = self.load_unlocked()?;
-        f(&state)
+        let snapshot = self.load_unlocked()?;
+        f(&snapshot.state)
     }
 
     /// Execute a mutating transaction under the cross-process lock. Persists
@@ -1377,10 +1315,13 @@ impl QueueStore {
         F: FnOnce(&mut QueueState) -> Result<(T, bool), QueueError>,
     {
         let _guard = FileLockGuard::acquire(self.lock_path.clone(), self.stale_lock_age)?;
-        let mut state = self.load_unlocked()?;
+        // A callback may mutate even on a no-op or error. Never expose its
+        // speculative state to readers of the last committed snapshot.
+        let mut state = self.load_unlocked()?.state.clone();
+        let previous = snapshot::Baseline::capture(&state);
         let (out, changed) = f(&mut state)?;
         if changed {
-            if let Err(err) = self.save_unlocked(&state) {
+            if let Err(err) = self.save_unlocked(state, previous) {
                 on_save_error(&out);
                 return Err(err);
             }
@@ -1489,7 +1430,7 @@ mod tests {
                 .complete(receipt, &TrustPolicy::offline_only(), n as u64)
                 .unwrap();
             if n % 50 == 0
-                && serde_json::to_vec_pretty(&state).unwrap().len() as u64 > MAX_QUEUE_FILE_BYTES
+                && serde_json::to_vec(&state).unwrap().len() as u64 > MAX_QUEUE_FILE_BYTES
             {
                 break;
             }
@@ -1497,7 +1438,11 @@ mod tests {
 
         assert!(serde_json::to_vec_pretty(&state).unwrap().len() as u64 > MAX_QUEUE_FILE_BYTES);
         fs::write(store.queue_path(), b"previous-valid-snapshot").unwrap();
-        let error = store.save_unlocked(&state).unwrap_err();
+        assert!(serde_json::to_vec(&state).unwrap().len() as u64 > MAX_QUEUE_FILE_BYTES);
+        // Treat this as an existing inline snapshot, not newly staged details.
+        store.attach_diagnostics(&mut state);
+        let previous = snapshot::Baseline::capture(&state);
+        let error = store.save_unlocked(state, previous).unwrap_err();
         assert_eq!(error, QueueError::CapacityExceeded("queue_file_bytes"));
         assert_eq!(
             fs::read(store.queue_path()).unwrap(),
@@ -1512,8 +1457,8 @@ mod tests {
             r#"{"lease_id":"lease-0000000000000001","retry_at":100,"excluded_config":"cfg-1"}"#,
         )
         .unwrap();
-        assert_eq!(legacy.count, 0);
-        // Zero count is omitted on serialize for backwards wire compatibility.
+        assert_eq!(legacy.count, None);
+        // Preserve the missing count when round-tripping legacy snapshots.
         let serialized = serde_json::to_string(&legacy).unwrap();
         assert!(!serialized.contains("\"count\""), "{serialized}");
 
@@ -1557,7 +1502,9 @@ mod tests {
             .unwrap();
         assert_eq!(q.jobs["decline-cap-job"].attempts, 0);
 
-        // 2nd decline permanently excludes w1 even after rotating to cfg-3.
+        // Repeated rotation is throttled even with another config.
+        let mut q: QueueState = serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
+        q.validate_invariants().unwrap();
         assert!(!q.jobs["decline-cap-job"].resource_eligible("w1", Some("cfg-3"), 104));
         assert!(q
             .claim_filtered("w1", &[], 104, 60, |j| {
@@ -1565,6 +1512,13 @@ mod tests {
             })
             .unwrap()
             .is_none());
+
+        let job = &q.jobs["decline-cap-job"];
+        assert!(!job.resource_eligible("w1", Some("cfg-3"), 132));
+        assert!(job.resource_eligible("w1", Some("cfg-3"), 133));
+        assert!(!job.resource_eligible("w1", Some("cfg-1"), 133));
+        assert!(!job.resource_eligible("w1", Some("cfg-2"), 133));
+        assert!(!job.resource_eligible("w1", None, 133));
 
         // Honest worker w2 still claims with attempt == 1.
         let l3 = q

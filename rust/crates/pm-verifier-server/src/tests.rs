@@ -47,6 +47,10 @@ use tokio::{
 };
 use tower::ServiceExt;
 
+mod queue_capacity;
+mod queue_index;
+mod trusted_completion;
+
 const HOST_TOKEN: &str = "host-token-0123456789abcdef0123456789";
 const WORKER_TOKEN: &str = "worker-token-0123456789abcdef01234567";
 const KEY_V1: &str = "receipt-key-v1-0123456789abcdef012345";
@@ -76,6 +80,7 @@ fn static_test_app(dir: &Path, key: &str, kid: Option<&str>) -> App {
         allow_self_verify: false,
         canary_interval: 0,
         retention_secs: DEFAULT_RETENTION_SECS,
+        max_queue_wait_secs: crate::DEFAULT_MAX_QUEUE_WAIT_SECS,
         max_retained_jobs: DEFAULT_MAX_RETAINED_JOBS,
         enable_draft_compat: false,
         host_callback_token: None,
@@ -186,6 +191,7 @@ fn unified_test_app(
         allow_self_verify,
         canary_interval,
         retention_secs: DEFAULT_RETENTION_SECS,
+        max_queue_wait_secs: crate::DEFAULT_MAX_QUEUE_WAIT_SECS,
         max_retained_jobs: DEFAULT_MAX_RETAINED_JOBS,
         enable_draft_compat: true,
         host_callback_token: Some(CALLBACK_TOKEN.into()),
@@ -410,30 +416,26 @@ async fn queue_error_http_status_mapping_and_receipt_key_rotation() {
     );
 
     let td = tempfile::tempdir().unwrap();
-    let router_v1 = build_router(static_test_app(td.path(), KEY_V1, Some("key-v1")));
-    let job1 = sample_job("rot-job-1", 'a');
-    let (code, _, _) = send_json(
-        &router_v1,
-        Method::POST,
-        "/v1/enqueue",
-        Some(HOST_TOKEN),
-        Some(job1.clone()),
-    )
-    .await;
-    assert_eq!(code, Code::OK);
+    let router = build_router(static_test_app(td.path(), KEY_V1, Some("key-v1")));
+    for id in ["rot-job-1", "waiting"] {
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/enqueue",
+            Some(HOST_TOKEN),
+            Some(sample_job(id, 'a')),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    }
 
-    let (code, _, claimed) = send_json(
-        &router_v1,
-        Method::POST,
-        "/v1/claim",
-        Some(WORKER_TOKEN),
-        None,
-    )
-    .await;
+    let (code, _, claimed) =
+        send_json(&router, Method::POST, "/v1/claim", Some(WORKER_TOKEN), None).await;
     assert_eq!(code, Code::OK);
+    assert_eq!(claimed["request"]["request_id"], "rot-job-1");
     let receipt1 = make_receipt(&claimed, "passed", None);
     let (code, _, _) = send_json(
-        &router_v1,
+        &router,
         Method::POST,
         "/v1/complete",
         Some(WORKER_TOKEN),
@@ -442,8 +444,11 @@ async fn queue_error_http_status_mapping_and_receipt_key_rotation() {
     .await;
     assert_eq!(code, Code::OK);
 
-    // Rotate key on restart; original signed receipt retains key-v1 signature.
-    let router_v2 = build_router(static_test_app(td.path(), KEY_V2, Some("key-v2")));
+    // Prune above the target after restart and key rotation, before Host's first read.
+    let mut cfg = static_test_app(td.path(), KEY_V2, Some("key-v2"));
+    Arc::get_mut(&mut cfg).unwrap().max_retained_jobs = 1;
+    prune_settled_queue_entries(&cfg).await;
+    let router_v2 = build_router(cfg);
     let (code, headers, status) = send_json(
         &router_v2,
         Method::POST,
@@ -1284,7 +1289,6 @@ async fn t7_t8_compat_draft_plan_and_queue_prune_completed() {
         .unwrap()
         .starts_with("draft-"));
 
-    // Verify QueueState::prune_completed removes old settled jobs while keeping active jobs.
     let mut q = pm_verifier_contract::queue::QueueState::default();
     let policy = pm_verifier_contract::queue::TrustPolicy::with_trusted_executor("w1").unwrap();
     for i in 1..=5 {
@@ -1318,7 +1322,8 @@ async fn t7_t8_compat_draft_plan_and_queue_prune_completed() {
             q.complete(rec, &policy, 100 + i).unwrap();
         }
     }
-    let pruned = q.prune_completed(200, 1000, 3);
+    assert!(q.prune_completed(200, 1000, 3).is_empty());
+    let pruned = q.prune_completed(200, 98, 3);
     assert_eq!(pruned, vec!["prune-1".to_owned(), "prune-2".to_owned()]);
     assert_eq!(q.jobs.len(), 3);
     assert_eq!(q.receipts.len(), 1);
@@ -1907,16 +1912,27 @@ fn resource_limit_and_timeout_do_not_trip_worker_env_fault_cooldown() {
     w.record_check_outcome(
         Outcome::InfraFault,
         Some(FailureClass::ResourceLimit),
+        None,
         1_001,
     );
-    w.record_check_outcome(Outcome::InfraFault, Some(FailureClass::Timeout), 1_002);
+    w.record_check_outcome(
+        Outcome::InfraFault,
+        Some(FailureClass::Timeout),
+        None,
+        1_002,
+    );
     assert_eq!(w.environment_faults, 0);
     assert_eq!(w.fault_streak, 0);
     assert_eq!(w.cooldown_until, 0);
     assert_eq!(w.jobs_failed, 2);
 
     // Genuine environment fault MUST still increment environment_faults and trip cooldown.
-    w.record_check_outcome(Outcome::InfraFault, Some(FailureClass::Environment), 1_003);
+    w.record_check_outcome(
+        Outcome::InfraFault,
+        Some(FailureClass::Environment),
+        None,
+        1_003,
+    );
     assert_eq!(w.environment_faults, 1);
     assert_eq!(w.fault_streak, 1);
     assert!(w.cooldown_until > 1_003);
@@ -2056,6 +2072,8 @@ async fn http_resource_limit_preserves_pat_worker_readiness_while_env_fault_cool
     assert!(!w2["cooldown_until"].is_null());
 }
 
+mod slot_capacity;
+
 #[tokio::test]
 async fn partial_capacity_limits_concurrent_trusted_and_draft_claims_and_stats() {
     let dir = tempfile::tempdir().unwrap();
@@ -2087,8 +2105,7 @@ async fn partial_capacity_limits_concurrent_trusted_and_draft_claims_and_stats()
     assert_eq!(post("/v1/capacity", Some(report(1))).await.0, Code::OK);
     let before = stats().await.2;
     assert_eq!(before["total_slots"], 2);
-    assert_eq!(before["workers"][0]["available_slots"], 1);
-    assert_eq!(before["available_slots"], 1);
+    slot_capacity::assert_available(&before, 1, 1);
 
     let claim = || post("/v1/resource-claim", None);
     let (first, second) = tokio::join!(claim(), claim());
@@ -2105,8 +2122,7 @@ async fn partial_capacity_limits_concurrent_trusted_and_draft_claims_and_stats()
     let busy = stats().await.2;
     assert_eq!(busy["leased_jobs"], 1);
     assert_eq!(busy["workers"][0]["active_jobs"], 1);
-    assert_eq!(busy["workers"][0]["available_slots"], 0);
-    assert_eq!(busy["available_slots"], 0);
+    slot_capacity::assert_available(&busy, 0, 0);
 
     assert_eq!(post("/v1/capacity", Some(report(2))).await.0, Code::OK);
     assert_eq!(claim().await.2["request"]["request_id"], "draft1");
@@ -4407,7 +4423,7 @@ async fn config_id_rotation_blocked_after_two_declines_and_capacity_churn_rate_l
         assert_eq!(code, Code::OK);
     }
 
-    // 3rd config_id rotation is excluded from reclaiming the same job (MAX_DECLINES_PER_WORKER_PER_JOB = 2).
+    // The 3rd configuration cannot bypass the cooldown on this job.
     let (code, _, _) = send_json(
         &router,
         Method::POST,
@@ -4692,62 +4708,7 @@ async fn long_poll_saturation_preserves_capacity_claimed_and_single_worker_cap()
     assert!(body_b.is_null());
 }
 
-#[tokio::test]
-async fn prune_settled_queue_entries_sweeps_orphan_sidecars() {
-    let td = tempfile::tempdir().unwrap();
-    let cfg = static_test_app(td.path(), KEY_V1, Some("k1"));
-    let router = build_router(cfg.clone());
-
-    let (code, _, _) = send_json(
-        &router,
-        Method::POST,
-        "/v1/enqueue-lean",
-        Some(HOST_TOKEN),
-        Some(sample_lean_payload(
-            "gc-live-job",
-            "lean4:l1",
-            "theorem goal : True := by trivial\n",
-            false,
-            None,
-        )),
-    )
-    .await;
-    assert_eq!(code, Code::OK);
-
-    let payload_dir = td.path().join("lean_payloads");
-    let receipt_dir = td.path().join("signed_receipts");
-    std::fs::create_dir_all(&receipt_dir).unwrap();
-    let orphan_payload = payload_dir.join(format!(
-        "{}.json",
-        hex::encode(Sha256::digest(b"orphan-payload-id"))
-    ));
-    let orphan_receipt = receipt_dir.join(format!(
-        "{}.json",
-        hex::encode(Sha256::digest(b"orphan-receipt-id"))
-    ));
-    let live_payload = payload_dir.join(format!(
-        "{}.json",
-        hex::encode(Sha256::digest(b"gc-live-job"))
-    ));
-    std::fs::write(&orphan_payload, b"{}").unwrap();
-    std::fs::write(&orphan_receipt, b"{}").unwrap();
-    assert!(live_payload.is_file());
-
-    prune_settled_queue_entries(&cfg).await;
-
-    assert!(
-        !orphan_payload.exists(),
-        "orphan payload sidecar must be swept"
-    );
-    assert!(
-        !orphan_receipt.exists(),
-        "orphan receipt sidecar must be swept"
-    );
-    assert!(
-        live_payload.is_file(),
-        "live job payload sidecar must be preserved"
-    );
-}
+mod queue_recovery;
 
 fn static_scoped_test_app(dir: &Path, cap: &str, env: &str) -> App {
     let mut cfg = static_test_app(dir, KEY_V1, Some("k1"));
@@ -4910,8 +4871,13 @@ async fn invalid_input_and_not_run_preserve_readiness_and_invalid_input_does_not
         last_seen: 1_000,
         ..Default::default()
     };
-    w.record_check_outcome(Outcome::InfraFault, Some(FailureClass::InvalidInput), 1_001);
-    w.record_check_outcome(Outcome::NotRun, None, 1_002);
+    w.record_check_outcome(
+        Outcome::InfraFault,
+        Some(FailureClass::InvalidInput),
+        None,
+        1_001,
+    );
+    w.record_check_outcome(Outcome::NotRun, None, None, 1_002);
     assert_eq!(w.environment_faults, 0);
     assert_eq!(w.fault_streak, 0);
     assert_eq!(w.cooldown_until, 0);

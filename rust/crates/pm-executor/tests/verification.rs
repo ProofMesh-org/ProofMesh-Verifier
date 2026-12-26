@@ -17,6 +17,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+const FIXTURE_REVISION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PIN: &str = "leanprover/lean4:v4.36.0";
 const GOOD: &str = "theorem one : True := by trivial\ntheorem two : True := one";
 const SIG: &[&str] = &["theorem one : True", "theorem two : True"];
@@ -29,7 +30,7 @@ fn verifier<'a>(directory: &'a Path, lean: &'a Path, lock: &'a Path, sha: &'a st
         baseline: TrustedBaseline {
             lean_toolchain: PIN,
             lake_manifest_sha256: sha,
-            project_revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            project_revision: FIXTURE_REVISION,
         },
         limits: Limits {
             timeout: Duration::from_secs(20),
@@ -48,11 +49,7 @@ fn audit_every_target_and_release_workspace_on_interrupt() {
     let lock = dir.join("workspace.lock");
     fs::write(dir.join("lean-toolchain"), PIN).unwrap();
     fs::write(dir.join("lake-manifest.json"), "{}").unwrap();
-    fs::write(
-        dir.join(".proofmesh-revision"),
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    )
-    .unwrap();
+    fs::write(dir.join(".proofmesh-revision"), FIXTURE_REVISION).unwrap();
     let sha = format!("{:x}", Sha256::digest(b"{}"));
     let tool = Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -169,11 +166,7 @@ fn audit_every_target_and_release_workspace_on_interrupt() {
     let missing_rev = v.verify(&m, &stop);
     assert_eq!(missing_rev.execution_class, Some(EnvFault));
     assert!(!missing_rev.ok && !missing_rev.compiler_checked);
-    fs::write(
-        dir.join(".proofmesh-revision"),
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    )
-    .unwrap();
+    fs::write(dir.join(".proofmesh-revision"), FIXTURE_REVISION).unwrap();
     v.lean = Path::new("/missing/lean");
     let result = v.verify(&m, &stop);
     assert_eq!(result.execution_class, Some(EnvFault));
@@ -190,11 +183,7 @@ fn real_compilers_and_concurrent_cold_build() {
     let dir = tmp.path();
     let lock = dir.join("workspace.lock");
     fs::write(dir.join("lean-toolchain"), PIN).unwrap();
-    fs::write(
-        dir.join(".proofmesh-revision"),
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    )
-    .unwrap();
+    fs::write(dir.join(".proofmesh-revision"), FIXTURE_REVISION).unwrap();
     fs::write(
         dir.join("lakefile.toml"),
         "name = 'fixture'\nversion = '0.0.1'\n[[lean_lib]]\nname = 'Fixture'\n",
@@ -432,7 +421,20 @@ else:
             result.execution_class.map_or("OK", |c| c.as_str()),
             result.lean_error_digest
         );
-        assert_eq!(summary.trim(), old(&source, &sig));
+        let reference = old(&source, &sig);
+        if proof == "exact (" {
+            // The unfinished expression consumes the first injected command.
+            // The Python verifier starts its audit with #print, Rust with section.
+            // Pin both tokens, the byte location and every other diagnostic byte.
+            const PREFIX: &str = "0 1 1 LEAN_DIAG <stdin>:1:33: error: unexpected token ";
+            let suffix = reference
+                .strip_prefix(PREFIX)
+                .and_then(|rest| rest.strip_prefix("'#print'"))
+                .unwrap_or_else(|| panic!("unexpected Python diagnostic: {reference}"));
+            assert_eq!(summary.trim(), format!("{PREFIX}'section'{suffix}"));
+        } else {
+            assert_eq!(summary.trim(), reference);
+        }
     }
     for proof in ["sorry", "exact missing", "trivial"] {
         let source = format!("theorem goal : True := by {proof}");
@@ -549,11 +551,7 @@ fn toolkit_failure_never_falls_back_to_plain_l1() {
     let lock = dir.join("workspace.lock");
     fs::write(dir.join("lean-toolchain"), PIN).unwrap();
     fs::write(dir.join("lake-manifest.json"), "{}").unwrap();
-    fs::write(
-        dir.join(".proofmesh-revision"),
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    )
-    .unwrap();
+    fs::write(dir.join(".proofmesh-revision"), FIXTURE_REVISION).unwrap();
     let sha = format!("{:x}", Sha256::digest(b"{}"));
     let mut v = verifier(dir, Path::new("/absent/lean"), &lock, &sha);
     v.lake = Some(Path::new("/absent/lake"));
@@ -718,11 +716,7 @@ fn memory_abort_verdict_requires_runtime_evidence() {
     let path = dir.path();
     fs::write(path.join("lean-toolchain"), PIN).unwrap();
     fs::write(path.join("lake-manifest.json"), "{}").unwrap();
-    fs::write(
-        path.join(".proofmesh-revision"),
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    )
-    .unwrap();
+    fs::write(path.join(".proofmesh-revision"), FIXTURE_REVISION).unwrap();
     let lean = env::var_os("PM_NATIVE_TEST_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests"))
@@ -793,11 +787,7 @@ fn wrapped_long_node_axiom_report_and_frozen_check_order() {
     let lock = dir.join("workspace.lock");
     fs::write(dir.join("lean-toolchain"), PIN).unwrap();
     fs::write(dir.join("lake-manifest.json"), "{}").unwrap();
-    fs::write(
-        dir.join(".proofmesh-revision"),
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    )
-    .unwrap();
+    fs::write(dir.join(".proofmesh-revision"), FIXTURE_REVISION).unwrap();
     let sha = format!("{:x}", Sha256::digest(b"{}"));
     let lean = dir.join("stub-lean");
     let ns =
@@ -854,11 +844,7 @@ fn lean_path_cache_skips_repeat_lake_env_and_invalidates_on_lakefile_change() {
     let lock = dir.join("workspace.lock");
     fs::write(dir.join("lean-toolchain"), PIN).unwrap();
     fs::write(dir.join("lake-manifest.json"), "{}").unwrap();
-    fs::write(
-        dir.join(".proofmesh-revision"),
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    )
-    .unwrap();
+    fs::write(dir.join(".proofmesh-revision"), FIXTURE_REVISION).unwrap();
     fs::write(dir.join("lakefile.toml"), "name = \"sample\"\n").unwrap();
     fs::write(dir.join("lake-mode"), "ok").unwrap();
     let sha = format!("{:x}", Sha256::digest(b"{}"));
@@ -979,11 +965,7 @@ fn lean_path_cache_fails_closed_on_invalid_lake_output_and_recovers_in_process()
     let lock = dir.join("workspace.lock");
     fs::write(dir.join("lean-toolchain"), PIN).unwrap();
     fs::write(dir.join("lake-manifest.json"), "{}").unwrap();
-    fs::write(
-        dir.join(".proofmesh-revision"),
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    )
-    .unwrap();
+    fs::write(dir.join(".proofmesh-revision"), FIXTURE_REVISION).unwrap();
     let sha = format!("{:x}", Sha256::digest(b"{}"));
 
     let lake_log = dir.join("lake.calls");
@@ -1098,11 +1080,7 @@ fn lean_path_cache_l2_preflight_preserves_lake_env_after_l1_warmup() {
     let lock = dir.join("workspace.lock");
     fs::write(dir.join("lean-toolchain"), PIN).unwrap();
     fs::write(dir.join("lake-manifest.json"), "{}").unwrap();
-    fs::write(
-        dir.join(".proofmesh-revision"),
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    )
-    .unwrap();
+    fs::write(dir.join(".proofmesh-revision"), FIXTURE_REVISION).unwrap();
     fs::write(dir.join("lakefile.toml"), "name = \"sample\"\n").unwrap();
     fs::write(dir.join("lake-mode"), "ok").unwrap();
     fs::write(dir.join("guard-mode"), "success").unwrap();
@@ -1222,11 +1200,7 @@ fn lean_path_cache_timeout_does_not_fall_back_and_double_spend_budget() {
     let lock = dir.join("workspace.lock");
     fs::write(dir.join("lean-toolchain"), PIN).unwrap();
     fs::write(dir.join("lake-manifest.json"), "{}").unwrap();
-    fs::write(
-        dir.join(".proofmesh-revision"),
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    )
-    .unwrap();
+    fs::write(dir.join(".proofmesh-revision"), FIXTURE_REVISION).unwrap();
     fs::write(dir.join("lake-mode"), "slow").unwrap();
     let sha = format!("{:x}", Sha256::digest(b"{}"));
 
