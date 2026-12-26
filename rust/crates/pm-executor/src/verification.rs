@@ -41,6 +41,7 @@ pub struct Verdict {
     pub diagnostic: String,
     pub lean_error_digest: String,
     pub elapsed: Duration,
+    pub peak_rss_kb: Option<u64>,
 }
 impl Verdict {
     pub fn counts_toward_job_outcome(&self) -> bool {
@@ -126,6 +127,8 @@ pub struct TemplateResult {
     pub execution_class: Option<ExecutionClass>,
     pub diagnostic: String,
     pub lean_error_digest: String,
+    pub elapsed: Duration,
+    pub peak_rss_kb: Option<u64>,
 }
 
 fn mask_placeholders(source: &str) -> String {
@@ -269,12 +272,15 @@ impl Verifier<'_> {
             execution_class: r.execution_class,
             diagnostic: r.diagnostic,
             lean_error_digest: r.lean_error_digest,
+            elapsed: r.elapsed,
+            peak_rss_kb: r.peak_rss_kb,
         }
     }
 
     fn check(&self, module: &Module<'_>, stop: &AtomicBool, mode: Check<'_>) -> Verdict {
         let template = matches!(mode, Check::Template);
         use ExecutionClass::*;
+        crate::reset_thread_peak_rss_kb();
         let start = Instant::now();
         let finish =
             |guard_ok, compiler_checked, class: Option<ExecutionClass>, message: &str| Verdict {
@@ -291,6 +297,7 @@ impl Verifier<'_> {
                     .take(300)
                     .collect(),
                 elapsed: start.elapsed(),
+                peak_rss_kb: crate::take_thread_peak_rss_kb(),
             };
         if stop.load(Ordering::Acquire) {
             return finish(true, false, Some(Transport), "verification cancelled");

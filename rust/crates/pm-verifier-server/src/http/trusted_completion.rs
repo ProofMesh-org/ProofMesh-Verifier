@@ -11,6 +11,7 @@ pub(super) fn settle(
     let request_id = receipt.request_id.clone();
     let (attempt, epoch) = (receipt.attempt, receipt.epoch);
     let (outcome, failure_class) = (receipt.outcome, receipt.failure_class);
+    let (elapsed_ms, peak_rss_kb) = (receipt.elapsed_ms, receipt.peak_rss_kb);
     let mut sample = None;
     let mut declared_job = false;
     let result = cfg.queue.transact_maybe_with_rollback(
@@ -70,6 +71,8 @@ pub(super) fn settle(
                 return;
             }
             if let Some(w) = reg.touch(worker, t) {
+                w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
+                w.record_peak_rss_kb(peak_rss_kb);
                 w.record_check_outcome(outcome, failure_class, t);
                 let is_job_budget_fault = matches!(
                     failure_class,
@@ -80,9 +83,21 @@ pub(super) fn settle(
                     )
                 );
                 if outcome == Outcome::InfraFault && !worker.is_static && !is_job_budget_fault {
+                    w.ready = false;
                     w.trusted_ready = false;
                 }
             }
+            reg.telemetry.record_completion(
+                &request_id,
+                &worker.worker_id,
+                worker.member_id.as_deref(),
+                outcome,
+                failure_class,
+                elapsed_ms,
+                peak_rss_kb,
+                terminal,
+                crate::telemetry::now_ms(),
+            );
         },
         |result| {
             // A repaired signature for a previously committed receipt remains valid.

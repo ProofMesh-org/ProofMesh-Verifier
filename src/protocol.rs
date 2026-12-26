@@ -274,6 +274,10 @@ pub struct Receipt {
     pub trusted: bool,
     #[serde(default)]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rss_kb: Option<u64>,
 }
 
 impl Receipt {
@@ -306,7 +310,15 @@ impl Receipt {
             failure_class,
             trusted,
             detail,
+            elapsed_ms: None,
+            peak_rss_kb: None,
         }
+    }
+
+    pub fn with_metrics(mut self, elapsed_ms: Option<u64>, peak_rss_kb: Option<u64>) -> Self {
+        self.elapsed_ms = elapsed_ms;
+        self.peak_rss_kb = peak_rss_kb;
+        self
     }
 
     pub fn validate(&self) -> Result<(), ProtocolError> {
