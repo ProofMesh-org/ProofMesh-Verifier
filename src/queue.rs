@@ -15,7 +15,6 @@
 //!   `u64::checked_add(1)` for `epoch`/`lease_seq` prevent rollback, wrap, and
 //!   lease-collision bugs.
 
-mod decline;
 mod snapshot;
 
 use crate::fs_util::create_private_dir_all;
@@ -35,6 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod decline;
 mod recovery;
 use recovery::Dispatch;
 
