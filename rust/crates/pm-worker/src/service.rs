@@ -3,6 +3,7 @@
 //! The operator pins executable paths and the local baseline. Specialized
 //! Lean lanes consume data-only payloads and ignore any same-host plans.
 //! Periodic `/v1/renew` keeps leases alive during long Lean or Runner jobs.
+mod capacity_keepalive;
 mod http_errors;
 mod lanes;
 mod modules;
@@ -10,6 +11,10 @@ mod plan;
 #[cfg(test)]
 mod tests;
 
+use self::capacity_keepalive::{
+    announce_capacity, parse_capacity_response, CapacityKeepalive, CapacityKeepaliveLoop,
+    CapacityScopeHeaders, CapacityTracker, KeepaliveStep,
+};
 use self::http_errors::{
     check_status, classify_complete_error, sleep_interruptible, sleep_probe_cooldown,
     warn_high_lean_threads, CompleteLogSummary,
@@ -321,6 +326,7 @@ struct ServiceConfig {
     pub(super) pressure: Arc<Mutex<MemoryPressure>>,
     max_concurrency: u16,
     pub(super) ledger: ReservationLedger,
+    capacity_tracker: CapacityTracker,
 }
 
 impl ServiceConfig {
@@ -581,6 +587,7 @@ impl ServiceConfig {
             cgroups_path: PathBuf::from("/sys/fs/cgroup"),
             pressure: Arc::new(Mutex::new(MemoryPressure::default())),
             ledger,
+            capacity_tracker: CapacityTracker::default(),
         })
     }
 }
@@ -1276,25 +1283,10 @@ fn plan_need(plan: &mut Plan, cfg: &ServiceConfig) -> Result<ResourceNeed, &'sta
 }
 
 fn scoped_request(
-    mut claim: reqwest::blocking::RequestBuilder,
+    claim: reqwest::blocking::RequestBuilder,
     cfg: &ServiceConfig,
 ) -> reqwest::blocking::RequestBuilder {
-    claim = claim.header("x-pm-worker-version", env!("CARGO_PKG_VERSION"));
-    if cfg.specialized.is_some() {
-        claim = claim
-            .header(
-                "x-pm-capability",
-                cfg.capability.as_deref().unwrap_or_default(),
-            )
-            .header(
-                "x-pm-environment",
-                cfg.environment.as_deref().unwrap_or_default(),
-            )
-            .header("x-pm-worker-id", &cfg.worker_id);
-    } else {
-        claim = claim.header("x-pm-capabilities", "allow-sorry,probe");
-    }
-    claim
+    CapacityScopeHeaders::from_cfg(cfg).apply(claim)
 }
 
 fn capacity_payload(cfg: &ServiceConfig, available_slots: u8, reason: &str) -> serde_json::Value {
@@ -1330,53 +1322,6 @@ fn capacity_payload(cfg: &ServiceConfig, available_slots: u8, reason: &str) -> s
 
 fn active_announced_slots(cfg: &ServiceConfig) -> u8 {
     cfg.ledger.used().2.min(cfg.ledger.budget().slots).min(64) as u8
-}
-
-/// Announces the current local service capacity. This request is also the
-/// protocol negotiation: an old server cannot safely receive a claim because
-/// it may dispatch a probe or honeypot whose timeout changes worker readiness.
-fn announce_capacity(
-    client: &Client,
-    cfg: &ServiceConfig,
-    available_slots: u8,
-    reason: &str,
-    shutdown: &ShutdownControl,
-) -> Result<Option<CapacityReply>, ServiceError> {
-    let body = capacity_payload(cfg, available_slots, reason);
-    let req = scoped_request(client.post(capacity_url(cfg)?), cfg)
-        .bearer_auth(&cfg.token)
-        .json(&body);
-    match run_until_force_stop(shutdown, move || {
-        let response = req.send().map_err(|_| ServiceError::Transport)?;
-        parse_capacity_response(response)
-    }) {
-        InterruptibleOp::Completed(Ok(reply)) => Ok(Some(reply)),
-        InterruptibleOp::Completed(Err(err)) => Err(err),
-        InterruptibleOp::ForceStopped => Ok(None),
-        InterruptibleOp::Disconnected => Err(ServiceError::Transport),
-    }
-}
-
-fn parse_capacity_response(
-    response: reqwest::blocking::Response,
-) -> Result<CapacityReply, ServiceError> {
-    if matches!(response.status().as_u16(), 404 | 405 | 501) {
-        return Err(ServiceError::Config(
-            "Server lacks Worker capacity protocol; upgrade Server before starting Worker",
-        ));
-    }
-    let response = check_status(response)?;
-    if response.status().as_u16() != 200 {
-        return Err(ServiceError::Config(
-            "unexpected capacity status; upgrade Server",
-        ));
-    }
-    let reply = response.json::<CapacityReply>().ok().filter(|reply| {
-        reply.protocol == 1 && reply.resource_decline && (1..=90).contains(&reply.ttl_secs)
-    });
-    reply.ok_or(ServiceError::Config(
-        "invalid capacity protocol response; upgrade Server before starting Worker",
-    ))
 }
 
 enum InterruptibleOp<T> {
@@ -1435,6 +1380,7 @@ fn announce_draining_best_effort(
     if !matches!(shutdown.phase(), ShutdownPhase::Draining { .. }) {
         return;
     }
+    cfg.capacity_tracker.clear_positive();
     if shutdown.is_draining_delivered() || !shutdown.mark_draining_sync_attempted() {
         return;
     }
@@ -1460,6 +1406,7 @@ fn spawn_draining_announcement(
     cfg: &ServiceConfig,
     shutdown: &ShutdownControl,
 ) {
+    cfg.capacity_tracker.clear_positive();
     if shutdown.is_draining_delivered() {
         return;
     }
@@ -1593,12 +1540,14 @@ impl Drop for ExitSignal {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_lease_renewer(
     client: Client,
     renew_url: reqwest::Url,
     token: String,
     lease: &ExecutionLease,
     interval: Duration,
+    capacity_keepalive: Option<CapacityKeepalive>,
     heartbeat_file: PathBuf,
     control: &RenewControl,
 ) -> LeaseRenewer {
@@ -1616,6 +1565,7 @@ fn spawn_lease_renewer(
     let handle = thread::spawn(move || {
         let _exit_signal = ExitSignal(exit_tx);
         let mut next_renew = Instant::now() + interval;
+        let mut keepalive = capacity_keepalive.map(CapacityKeepaliveLoop::new);
         while !done.load(Ordering::Acquire) {
             // During bounded drain (Draining { .. }), keep renewing the active lease.
             // Only ForceStop (2nd SIGTERM, SIGINT, or drain timeout) cancels execution.
@@ -1716,6 +1666,14 @@ fn spawn_lease_renewer(
                     }
                 }
                 next_renew = Instant::now() + retry_delay;
+            }
+            if !done.load(Ordering::Acquire) && !completing.load(Ordering::Acquire) {
+                if let Some(ka) = keepalive.as_mut() {
+                    if ka.maybe_refresh(&client, &token, &shutdown) == KeepaliveStep::ForceStopped {
+                        cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                }
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -2337,6 +2295,7 @@ fn tick(
         return Ok(outcome);
     }
 
+    let capacity_keepalive = CapacityKeepalive::from_cfg(cfg, capacity_reply.ttl_secs)?;
     let control = RenewControl::new(shutdown.clone());
     let mut renewer = Some(spawn_lease_renewer(
         renew_client.clone(),
@@ -2344,6 +2303,7 @@ fn tick(
         cfg.token.clone(),
         &lease,
         compute_renew_interval(&lease, cfg.renew_interval),
+        Some(capacity_keepalive),
         cfg.heartbeat_file.clone(),
         &control,
     ));

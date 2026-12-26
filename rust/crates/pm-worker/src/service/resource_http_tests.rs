@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::mpsc;
 
+#[path = "capacity_keepalive_tests.rs"]
+mod capacity_keepalive_tests;
 #[path = "completion_compat.rs"]
 mod completion_compat;
 #[path = "probe_422_tests.rs"]
