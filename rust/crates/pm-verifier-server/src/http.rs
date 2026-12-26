@@ -2032,7 +2032,7 @@ async fn complete(
     State(cfg): State<App>,
     headers: HeaderMap,
     Json(mut r): Json<Receipt>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let identity = cfg
         .auth
         .authenticate_worker(&headers, false)
@@ -2197,7 +2197,8 @@ async fn complete(
                 DraftCompleteOutcome::Requeued => "requeued",
             },
             "trusted": false,
-        })));
+        }))
+        .into_response());
     }
 
     // 3. Trusted L1 / specialized lane completion.
@@ -2243,11 +2244,43 @@ async fn complete(
         trusted_completion::settle(c, &fresh_id, r, retry_same_worker, t)
     })
     .await
+    .map(IntoResponse::into_response)
     .inspect_err(|err| {
         if matches!(err.status, Code::CONFLICT | Code::FORBIDDEN) {
             clear_compat_binding(&cfg, &worker_id, &request_id);
         }
     })
+}
+
+fn sanitize_log_detail(detail: Option<&str>) -> String {
+    let Some(raw) = detail else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut prev_space = true;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        let normalized = if ch.is_control() { ' ' } else { ch };
+        if normalized.is_whitespace() {
+            if !prev_space && count < 240 {
+                out.push(' ');
+                count += 1;
+                prev_space = true;
+            }
+        } else {
+            if count >= 240 {
+                out.push_str("...");
+                break;
+            }
+            out.push(normalized);
+            count += 1;
+            prev_space = false;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2259,7 +2292,7 @@ async fn handle_synthetic_complete(
     was_compat: bool,
     compat_client_sets_memory: bool,
     t: u64,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let lease_config_id = synth.config_id.as_deref();
     match synth.kind {
         SyntheticKind::Probe { for_trusted } => {
@@ -2278,24 +2311,55 @@ async fn handle_synthetic_complete(
                     w.fault_streak = 0;
                     w.cooldown_until = 0;
                 }
-                return Ok(Json(json!({ "status": "completed", "probe": true })));
+                return Ok(Json(json!({ "status": "completed", "probe": true })).into_response());
             }
-            let mut reg = cfg.registry.lock().unwrap();
-            if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
-                if receipt.outcome == Outcome::InfraFault
-                    && was_compat
-                    && w.capacity_config_id == synth.config_id
-                    && !w.send_memory_mb
-                    && !compat_client_sets_memory
-                {
-                    w.ready = false;
-                    w.trusted_ready = false;
-                    w.send_memory_mb = true;
+            let (cooldown_secs, fault_streak) = {
+                let mut reg = cfg.registry.lock().unwrap();
+                if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+                    if receipt.outcome == Outcome::InfraFault
+                        && was_compat
+                        && w.capacity_config_id == synth.config_id
+                        && !w.send_memory_mb
+                        && !compat_client_sets_memory
+                    {
+                        w.ready = false;
+                        w.trusted_ready = false;
+                        w.send_memory_mb = true;
+                    } else {
+                        w.record_fault(lease_config_id, t);
+                    }
+                    (w.cooldown_until.saturating_sub(t), w.fault_streak)
                 } else {
-                    w.record_fault(lease_config_id, t);
+                    (0, 0)
                 }
-            }
-            Err(ApiError::new(Code::UNPROCESSABLE_ENTITY, "probe_failed"))
+            };
+            eprintln!(
+                "{}",
+                json!({
+                    "event": "probe_failed",
+                    "worker_id": identity.worker_id,
+                    "member_id": identity.member_id,
+                    "request_id": receipt.request_id,
+                    "outcome": receipt.outcome,
+                    "failure_class": receipt.failure_class,
+                    "elapsed_ms": receipt.elapsed_ms,
+                    "peak_rss_kb": receipt.peak_rss_kb,
+                    "cooldown_secs": cooldown_secs,
+                    "fault_streak": fault_streak,
+                    "detail": sanitize_log_detail(receipt.detail.as_deref()),
+                })
+            );
+            Ok((
+                Code::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "error": "probe_failed",
+                    "cooldown_secs": cooldown_secs,
+                    "fault_streak": fault_streak,
+                    "outcome": receipt.outcome,
+                    "failure_class": receipt.failure_class,
+                })),
+            )
+                .into_response())
         }
         SyntheticKind::Canary { kind } => match receipt.outcome {
             Outcome::Failed => {
@@ -2322,14 +2386,14 @@ async fn handle_synthetic_complete(
                         "request_id": receipt.request_id,
                     })
                 );
-                Ok(Json(json!({ "status": "completed" })))
+                Ok(Json(json!({ "status": "completed" })).into_response())
             }
             Outcome::InfraFault | Outcome::NotRun => {
                 let mut reg = cfg.registry.lock().unwrap();
                 if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
                     w.record_fault(lease_config_id, t);
                 }
-                Ok(Json(json!({ "status": "requeued" })))
+                Ok(Json(json!({ "status": "requeued" })).into_response())
             }
             Outcome::Passed => {
                 // Ironclad proof of fabrication or disabled guard: 0ms member-wide quarantine + durable outbox.
