@@ -5,7 +5,7 @@
 本仓包含三层运行面，按场景区分：
 
 - **离线协议工具（根 crate `pm-verifier-contract`）**：`stdin` 校验与本地队列子命令（`preview` / `enqueue` / `claim` / `renew` / `reap` / `complete` / `status`）。默认 `offline_only`，永不签发 `passed`（已退役旧 `serve` 子命令）。
-- **草稿验证池（`lean4:l1-draft`）**：由统一 L1 池的 `pm-verifier-server` 纯内存队列承载（上限 2048、30 分钟 TTL、最多 3 次尝试、失败后 30 秒退避并广播唤醒健康节点），不落盘到 `queue.json`、不调用签名密钥、始终返回 `trusted: false` 与 `signed: null`。个人/参与方节点（PAT）默认承接草稿，获授 `trusted_verifier` 角色后才参与正式 L1。部署与边界见 [deploy/README.md](deploy/README.md)，队列语义见 [docs/TRUSTED_LEAN_LANES.md](docs/TRUSTED_LEAN_LANES.md#租约重排与终态)。
+- **草稿验证池（`lean4:l1-draft`）**：由统一 L1 池的 `pm-verifier-server` 纯内存队列承载。排队与在途合计上限 2048，另存最近 2048 份结算结果，排队与历史的 TTL 均为 30 分钟。每份草稿最多尝试 3 次，失败后退避 30 秒并广播唤醒健康节点。草稿不落盘到 `queue.json`、不调用签名密钥、始终返回 `trusted: false` 与 `signed: null`。个人/参与方节点（PAT）默认承接草稿，获授 `trusted_verifier` 角色后才参与正式 L1。部署与边界见 [deploy/README.md](deploy/README.md)，队列语义见 [docs/TRUSTED_LEAN_LANES.md](docs/TRUSTED_LEAN_LANES.md#租约重排与终态)。
 - **受信验证服务（`pm-verifier-server` + `pm-worker --service`）**：承载正式 L1（`lean4:l1` / `lean4:l1-glue`）、五个专用重档位（`AXIOMS` / `L2` / `BUILD_L1` / `BUILD_L2` / `CERTIFICATE`）及独立 725 Runner，执行结果落盘并附 HMAC-SHA256 签名回执。部署拓扑、资源协议与有界排空见 [deploy/README.md](deploy/README.md)，档位验收、租约重排上限、终态边界及与 Host 的责任划分见 [docs/TRUSTED_LEAN_LANES.md](docs/TRUSTED_LEAN_LANES.md)，`#35` / `#36` 之后的 Worker 资源准入与内存/线程上限见 [docs/RESOURCE_BUDGET.md](docs/RESOURCE_BUDGET.md)。
 
 ## 离线协议工具
