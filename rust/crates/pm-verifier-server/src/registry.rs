@@ -178,6 +178,28 @@ impl WorkerState {
         min + (random_u64() % span)
     }
 
+    fn canary_due(&self, interval: u64) -> bool {
+        let threshold = if self.canary_threshold == 0 {
+            interval
+        } else {
+            self.canary_threshold.min(interval)
+        };
+        interval > 0 && (!self.canary_verified || self.jobs_since_canary >= threshold)
+    }
+
+    // A pending challenge or legacy binding blocks new business leases even
+    // if the resource report still admits more work.
+    fn dispatch_blocked(&self, now: u64, canary_interval: u64) -> bool {
+        self.compat.is_some()
+            || self.synthetic.is_some()
+            || self.synthetic_retry_until > now
+            || self
+                .synthetic_excluded_config
+                .as_ref()
+                .is_some_and(|old| self.capacity_config_id.as_ref().is_none_or(|id| id == old))
+            || (!self.is_static && self.canary_due(canary_interval))
+    }
+
     pub fn accepts_generation(&self, generation: u64, now: u64) -> bool {
         self.capacity_generation == generation
             && self.capacity_expires_at > now
@@ -353,12 +375,7 @@ impl WorkerRegistry {
         if !w.ready {
             return false;
         }
-        let threshold = if w.canary_threshold == 0 {
-            canary_interval
-        } else {
-            w.canary_threshold.min(canary_interval).max(1)
-        };
-        !w.canary_verified || w.jobs_since_canary >= threshold
+        w.canary_due(canary_interval)
     }
 
     pub fn start_probe(
@@ -498,6 +515,8 @@ impl WorkerRegistry {
         let mut quarantined_workers = 0u64;
         let mut busy_slots = 0u64;
         let mut available_slots = 0u64;
+        let mut available_trusted_slots = 0u64;
+        let mut available_draft_slots = 0u64;
         let mut total_slots = 0u64;
         let mut max_concurrency = 0u64;
         let mut seen_ids = BTreeSet::new();
@@ -522,16 +541,24 @@ impl WorkerRegistry {
             let ready = !quarantined && !cooling && !probing && resource_slots > 0;
             let trusted_dispatch = online && ready && w.trusted;
 
-            let active_jobs = trusted_active_by_worker.get(wid).copied().unwrap_or(0)
+            let trusted_active = trusted_active_by_worker.get(wid).copied().unwrap_or(0);
+            let active_jobs = trusted_active
                 + draft_active_by_worker.get(wid).copied().unwrap_or(0)
                 + u64::from(w.synthetic.is_some());
 
-            let available = if ready && online {
+            let spare = if ready && online && !w.dispatch_blocked(now, canary_interval) {
                 u64::from(resource_slots).saturating_sub(active_jobs)
             } else {
                 0
             };
+            // The durable queue permits one live trusted lease per worker.
+            // L1 drafts share the same slots, so count the union per worker.
+            let trusted_free = u64::from(trusted_dispatch && trusted_active == 0 && spare > 0);
+            let draft_free = if is_l1_pool { spare } else { 0 };
+            let available = trusted_free.max(draft_free);
             available_slots += available;
+            available_trusted_slots += trusted_free;
+            available_draft_slots += draft_free;
 
             if quarantined {
                 quarantined_workers += 1;
@@ -610,6 +637,8 @@ impl WorkerRegistry {
                 "total_slots": max_slots,
                 "busy_slots": active_jobs.min(u64::from(max_slots)),
                 "available_slots": available,
+                "available_trusted_slots": trusted_free,
+                "available_draft_slots": draft_free,
                 "capacity_reason": if capacity_reported && w.capacity_expires_at > now { w.capacity_reason.as_deref() } else if capacity_reported { Some("capacity_expired") } else { None },
                 "capacity_expires_at": capacity_reported.then_some(w.capacity_expires_at),
                 "config_id": w.capacity_config_id,
@@ -660,6 +689,9 @@ impl WorkerRegistry {
                 "max_concurrency": 1,
                 "total_slots": 1,
                 "busy_slots": 0,
+                "available_slots": 0,
+                "available_trusted_slots": 0,
+                "available_draft_slots": 0,
                 "jobs_completed": 0,
                 "jobs_failed": 0,
                 "verification_checks": 0,
@@ -684,6 +716,8 @@ impl WorkerRegistry {
             "quarantined_workers": quarantined_workers,
             "busy_slots": busy_slots,
             "available_slots": available_slots,
+            "available_trusted_slots": available_trusted_slots,
+            "available_draft_slots": available_draft_slots,
             "total_slots": total_slots,
             "max_concurrency": max_concurrency,
             "queued_jobs": trusted_queued.saturating_add(draft_queued),
@@ -742,5 +776,69 @@ mod tests {
         assert_eq!(row["total_slots"], 4);
         assert_eq!(row["busy_slots"], 2);
         assert_eq!(row["available_slots"], 2);
+        assert_eq!(row["available_trusted_slots"], 0);
+        assert_eq!(row["available_draft_slots"], 2);
+    }
+
+    #[test]
+    fn capacity_tracks_roles_and_challenges_without_summing_shared_slots() {
+        let temp = tempfile::tempdir().unwrap();
+        let quarantine = QuarantineStore::load(temp.path()).unwrap();
+        let mut registry = WorkerRegistry::default();
+        for (id, trusted) in [("draft", false), ("trusted", true)] {
+            registry.workers.insert(
+                id.into(),
+                WorkerState {
+                    last_seen: 1_000,
+                    ready: true,
+                    trusted,
+                    trusted_ready: trusted,
+                    canary_verified: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let stats = |reg: &mut WorkerRegistry| {
+            reg.build_stats_json(
+                1_000,
+                "lean4:l1",
+                "env",
+                Some("L1"),
+                true,
+                5,
+                0,
+                0,
+                &HashMap::new(),
+                0,
+                0,
+                &HashMap::new(),
+                &quarantine,
+            )
+        };
+        // Legacy workers have one slot each. Both accept drafts and only
+        // the second can take trusted work.
+        let ready = stats(&mut registry);
+        assert_eq!(ready["available_slots"], 2);
+        assert_eq!(ready["available_draft_slots"], 2);
+        assert_eq!(ready["available_trusted_slots"], 1);
+        assert_eq!(ready["workers"][0]["available_trusted_slots"], 0);
+        assert_eq!(ready["workers"][1]["available_trusted_slots"], 1);
+
+        registry
+            .workers
+            .get_mut("trusted")
+            .unwrap()
+            .jobs_since_canary = 5;
+        let blocked = stats(&mut registry);
+        assert_eq!(blocked["available_slots"], 1);
+        assert_eq!(blocked["available_draft_slots"], 1);
+        assert_eq!(blocked["available_trusted_slots"], 0);
+
+        registry
+            .workers
+            .get_mut("draft")
+            .unwrap()
+            .synthetic_retry_until = 1_010;
+        assert_eq!(stats(&mut registry)["available_slots"], 0);
     }
 }
