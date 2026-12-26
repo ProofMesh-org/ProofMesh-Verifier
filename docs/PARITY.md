@@ -25,10 +25,20 @@
 | `failed` | 必须 `proof_rejected` | 必须 `true` 且命中当次进程 `TrustPolicy` | 进入终态 `completed`（不换 Worker 重试） | `LEAN_DIAG` |
 | `infra_fault` | `resource_limit` / `timeout` / `environment` | `true` 时须命中 `TrustPolicy` | `attempts < max_attempts` 时清租约重排回 `queued`；达上限后入终态 `completed` | `RESOURCE_LIMIT` / `TRANSPORT` / `ENV_FAULT` |
 
+正式队列的 `POST /v1/complete` 在每次尝试成功落盘后更新一次 Worker 统计。首次结算和故障重排均记录 `trusted_completed`，通过日志字段 `status` 区分 `completed` 与 `requeued`。相同终态回执再次提交时返回 `replayed`，单独记录 `trusted_replayed`，必要时恢复缺失的签名文件。重放不会增加检查次数、改变故障冷却或采集新的金丝雀样本。统计保存在进程内，重启后重放旧回执不会补记历史计数。
+
 ## 边界说明
 
 - 独立执行租约（不透明 22B `lease-<16 hex>`、独立单调 `epoch: u64`）与 PM 用户工作租约完全解耦。
 - 验证服务在本地状态目录维护 `queue.json` 与 `queue-diagnostics/`。写入使用跨进程锁、唯一临时文件、`fsync` 和原子替换，不回写 PM 工单、交付或复核状态。
+
+## 队列查询与复测
+
+Unix 服务在内存中保留一份校验通过的快照，索引正式请求 ID、各 Worker 的租约到期时间及排队状态。每次查询都核对文件身份、大小和时间戳。其他进程原子替换快照后，下一次读取会在锁内重新加载和校验。重启时从原有队列重建索引。其他平台对已有文件沿用锁内读取。
+
+同 ID 的正式请求优先。确认正式队列里没有该 ID 时，状态查询直接转到草稿队列。正式结果的诊断和签名仍在锁内读取。没有排队任务和到期租约时，空领取可以跳过写事务。实际派发仍在事务内校验。
+
+在 Linux 上运行 `python3 tests/queue_polling.py target/release/pm-verifier-server --check`，可复测不同历史规模下的草稿查询与空领取。脚本使用临时目录及本机回环地址，报告逻辑读取字节、HTTP 往返延迟 p95 和占锁 200 毫秒期间的返回情况。比较旧版时去掉 `--check`。
 
 ## 正式队列容量与备份
 

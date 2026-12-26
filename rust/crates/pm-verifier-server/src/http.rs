@@ -35,7 +35,7 @@ use pm_verifier_contract::{
     protocol::{
         is_valid_identifier, is_valid_lease_id, FailureClass, Outcome, Receipt, Request as Job,
     },
-    queue::{CompleteResult, JobState, QueueError, QueueState, QueueStore, TrustPolicy},
+    queue::{JobState, QueueError, QueueState, QueueStore},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -50,6 +50,7 @@ use std::{
 use tokio::sync::{Notify, OwnedMutexGuard, Semaphore};
 
 mod maintenance;
+mod trusted_completion;
 pub use maintenance::{prune_settled_queue_entries, recover_stalled_jobs};
 
 pub const MAX_BODY_BYTES: usize = 65_536;
@@ -626,8 +627,7 @@ async fn status(
     }
     let req_id = id.request_id.clone();
     let trusted_res = run_blocking(cfg.clone(), move |c| {
-        c.queue.read(|q| {
-            let view = q.status(&req_id)?;
+        c.queue.read_status(&req_id, |view| {
             let signed = match view.receipt.as_ref() {
                 Some(receipt) => match c.signer.load(&req_id, receipt)? {
                     Some(existing) => Some(existing),
@@ -707,17 +707,7 @@ pub struct ClaimedDispatch {
 async fn active_jobs_for_worker(cfg: &App, worker_id: &str) -> Result<u64, ApiError> {
     let worker = worker_id.to_owned();
     let trusted = run_blocking(cfg.clone(), move |c| {
-        c.queue.read(|q| {
-            let now = now();
-            Ok(q.jobs
-                .values()
-                .filter(|job| {
-                    job.active_lease
-                        .as_ref()
-                        .is_some_and(|lease| lease.worker_id == worker && lease.expires_at > now)
-                })
-                .count() as u64)
-        })
+        c.queue.active_count_for_worker(&worker, now)
     })
     .await?;
     let draft = if cfg.supports_draft_queue() {
@@ -1012,6 +1002,9 @@ pub(crate) async fn claim_once_for_worker_locked(
             let is_static = fresh_id.is_static;
             let trusted_resource_config = resource_config.clone();
             let claimed = run_blocking(cfg.clone(), move |c| {
+                if !c.queue.claim_may_change(now()) {
+                    return Ok(None);
+                }
                 c.queue.transact_maybe(|q: &mut QueueState| {
                     let t = now();
                     if q.jobs.values().any(|job| {
@@ -2200,146 +2193,17 @@ async fn complete(
     let retry_same_worker = headers
         .get("x-pm-module-fault")
         .is_some_and(|v| v == "none");
-    let worker_id_for_sign = fresh_id.worker_id.clone();
-    let req_id_for_cleanup = r.request_id.clone();
-    let outcome_for_stats = r.outcome;
-    let failure_class_for_stats = r.failure_class;
-    let attempt_for_log = r.attempt;
-    let epoch_for_log = r.epoch;
-    let is_static = fresh_id.is_static;
-
-    let (result_json, sample_payload, declared_job) = match run_blocking(cfg.clone(), move |c| {
-        let mut stored_sample: Option<LeanPayload> = None;
-        let mut declared_job = false;
-        let (result, _) = c.queue.transact_maybe_with_rollback(
-            |q| {
-                declared_job = q
-                    .jobs
-                    .get(&r.request_id)
-                    .is_some_and(|job| !job.required_modules.is_empty());
-                // A completed replay may have already removed its sidecar.
-                if declared_job {
-                    if let Some(job) = q
-                        .jobs
-                        .get(&r.request_id)
-                        .filter(|job| job.state == JobState::Leased)
-                    {
-                        c.payloads.load_for_job(job)?;
-                    }
-                }
-                let policy = TrustPolicy::with_trusted_executor(&worker_id_for_sign)?;
-                if outcome_for_stats == Outcome::Passed && c.is_l1_pool() && !declared_job {
-                    if let Ok(view) = q.status(&r.request_id) {
-                        stored_sample = c
-                            .payloads
-                            .load_for_job(&q.jobs[&view.request.request_id])
-                            .ok()
-                            .flatten();
-                    }
-                }
-                let result = q.complete_with_retry_hint(r, &policy, now(), retry_same_worker)?;
-                let mut wrote_new_receipt = false;
-                match &result {
-                    CompleteResult::Completed { receipt } => {
-                        let signed = c.signer.sign(receipt)?;
-                        c.signer.store_overwrite(&receipt.request_id, &signed)?;
-                        wrote_new_receipt = true;
-                    }
-                    CompleteResult::Replayed { receipt } => {
-                        if c.signer.load(&receipt.request_id, receipt)?.is_none() {
-                            let signed = c.signer.sign(receipt)?;
-                            c.signer.store_overwrite(&receipt.request_id, &signed)?;
-                        }
-                    }
-                    CompleteResult::Requeued { .. } => {}
-                }
-                Ok(((result, wrote_new_receipt), true))
-            },
-            |(result, _)| {
-                if let CompleteResult::Completed { receipt }
-                | CompleteResult::Replayed { receipt } = result
-                {
-                    c.payloads.remove(&receipt.request_id);
-                    c.runner_payloads.remove(&receipt.request_id);
-                    c.registry
-                        .lock()
-                        .unwrap()
-                        .remove_submitter(&receipt.request_id);
-                }
-            },
-            |(result, wrote_new_receipt)| {
-                if *wrote_new_receipt {
-                    if let CompleteResult::Completed { receipt } = result {
-                        c.signer.remove(&receipt.request_id);
-                    }
-                }
-            },
-        )?;
-        if matches!(result, CompleteResult::Requeued { .. }) {
-            stored_sample = None;
-        }
-        let val = serde_json::to_value(&result)
-            .map_err(|e| QueueError::Io(format!("serialize complete result: {e}")))?;
-        Ok((val, stored_sample, declared_job))
+    let worker_id = fresh_id.worker_id.clone();
+    let request_id = r.request_id.clone();
+    run_blocking(cfg.clone(), move |c| {
+        trusted_completion::settle(c, &fresh_id, r, retry_same_worker, t)
     })
     .await
-    {
-        Ok(res) => res,
-        Err(err) => {
-            if matches!(err.status, Code::CONFLICT | Code::FORBIDDEN) {
-                clear_compat_binding(&cfg, &fresh_id.worker_id, &req_id_for_cleanup);
-            }
-            return Err(err);
+    .inspect_err(|err| {
+        if matches!(err.status, Code::CONFLICT | Code::FORBIDDEN) {
+            clear_compat_binding(&cfg, &worker_id, &request_id);
         }
-    };
-
-    {
-        let mut reg = cfg.registry.lock().unwrap();
-        if let Some(sample) = sample_payload {
-            reg.canary.record_verified_sample(&sample);
-        }
-        if let Some(w) = reg.touch(&fresh_id, t) {
-            if w.compat
-                .as_ref()
-                .is_some_and(|b| b.request.request_id == req_id_for_cleanup)
-            {
-                w.compat = None;
-            }
-            let is_job_budget_fault = matches!(
-                failure_class_for_stats,
-                Some(
-                    FailureClass::ResourceLimit
-                        | FailureClass::Timeout
-                        | FailureClass::InvalidInput
-                )
-            );
-            w.record_check_outcome(outcome_for_stats, failure_class_for_stats, t);
-            if outcome_for_stats == Outcome::InfraFault && !is_static && !is_job_budget_fault {
-                w.trusted_ready = false;
-            }
-        }
-    }
-    if result_json["status"] == "requeued" {
-        if declared_job {
-            cfg.notify_trusted.notify_waiters();
-        } else {
-            cfg.notify_trusted.notify_one();
-        }
-    }
-    eprintln!(
-        "{}",
-        json!({
-            "event": "trusted_completed",
-            "worker_id": fresh_id.worker_id,
-            "member_id": fresh_id.member_id,
-            "request_id": req_id_for_cleanup,
-            "attempt": attempt_for_log,
-            "epoch": epoch_for_log,
-            "outcome": outcome_for_stats,
-            "failure_class": failure_class_for_stats,
-        })
-    );
-    Ok(Json(result_json))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

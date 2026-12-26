@@ -205,6 +205,7 @@ impl QueueStore {
     pub(super) fn attach_diagnostics(&self, state: &mut QueueState) {
         let directory: Arc<Path> = self.diagnostics_dir().into();
         for job in state.jobs.values_mut() {
+            job.storage.recheck_capacity = false;
             job.storage.loaded_attempts = job.attempt_history.len();
             if !job.diagnostics.is_empty() {
                 job.storage.directory = Some(directory.clone());
@@ -267,6 +268,14 @@ impl QueueStore {
         }
         self.sweep_diagnostics
             .call_once(|| sweep_orphans(&directory, &live));
+        // The rename is already committed. If pinning fails, leave the old
+        // inode in the cache. Its identity will force a reload on next use.
+        #[cfg(unix)]
+        if let Ok(file) = fs::File::open(&self.queue_path) {
+            if let Ok(meta) = file.metadata() {
+                self.index_snapshot(state, Some((file, meta)));
+            }
+        }
         Ok(())
     }
 }

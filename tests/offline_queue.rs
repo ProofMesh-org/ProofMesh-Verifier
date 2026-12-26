@@ -8,6 +8,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "offline_queue/index.rs"]
+mod index;
 #[path = "offline_queue/snapshot.rs"]
 mod snapshot;
 
