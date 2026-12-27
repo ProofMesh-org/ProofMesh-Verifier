@@ -15,7 +15,6 @@ shrink_hint_margin = 50
 "rust/crates/pm-verifier-server/src/http.rs" = 2745
 "rust/crates/pm-verifier-server/src/tests.rs" = 5041
 "rust/crates/pm-worker/src/service.rs" = 2789
-"rust/crates/pm-worker/src/service/plan.rs" = 1120
 "rust/crates/pm-worker/src/service/resource_http_tests.rs" = 2397
 "rust/crates/pm-worker/src/service/tests.rs" = 3111
 "src/queue.rs" = 1685
