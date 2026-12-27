@@ -27,7 +27,10 @@ preparation. The existing final probe audits the frozen consumer and reachable
 axioms. No separate certificate is issued for intermediate declarations.
 The HMAC receipt carries the ordered artifact digest in detail. A cache hit
 alone cannot produce a pass. Corruption fails closed. Quarantine and replace
-the private cache while the worker is stopped, then requeue through the Host.
+the private cache while the worker is stopped. A generated consumer diagnostic
+returns an infrastructure failure, never a contributor rejection. After three
+retained failed Host request IDs, recovery requires a new frozen generation.
+A passing closure receipt still requires an independent whole-file preflight.
 
 ## Reproduction
 

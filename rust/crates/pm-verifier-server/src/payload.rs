@@ -503,6 +503,12 @@ mod tests {
         payload.validate().unwrap();
         payload.source = r#"{"policy":"closure-v1","modules":[{"source":"import Mathlib.Data.Nat.Basic\ntheorem x : True := by trivial"}],"consumer":"import PmClosureA"}"#.into();
         assert!(payload.requires_mathlib());
+        payload.source = payload
+            .source
+            .replace("import Mathlib", "/- note -/ import Mathlib");
+        assert!(payload.requires_mathlib());
+        payload.source = payload.source.replace("Mathlib.Data.Nat.Basic", "Init");
+        assert!(!payload.requires_mathlib());
         payload.source = source.into();
         payload.allowed_imports = None;
         assert!(payload.validate().is_err());

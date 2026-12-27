@@ -46,15 +46,7 @@ pub fn needs_mathlib_in_source<'a>(
 /// Conservatively inspect module and consumer Lean source inside closure JSON.
 pub fn closure_needs_mathlib(source: &str) -> bool {
     fn has_mathlib(src: &str) -> bool {
-        src.lines().any(|line| {
-            line.trim_start()
-                .strip_prefix("import")
-                .and_then(|rest| rest.strip_prefix([' ', '\t']))
-                .is_some_and(|rest| {
-                    rest.split_whitespace()
-                        .any(|name| name == "Mathlib" || name.starts_with("Mathlib."))
-                })
-        })
+        needs_mathlib_in_source(src, std::iter::empty(), true)
     }
     serde_json::from_str::<serde_json::Value>(source).is_ok_and(|value| {
         let Some(doc) = value.as_object() else {

@@ -179,6 +179,16 @@ def run_lanes(lean, worker, free_addr, start, stop, post):
                     once(env)
                     once(env)
                     check("negative", "infra_fault", 3)
+                if lane == "CLOSURE_V1":
+                    # A malformed generated consumer must finish the queue's retry
+                    # cycle with a valid infra receipt, never a proof rejection.
+                    broken = doc["consumer"].split(" := by", 1)[0] + " := by exact missingClosureProof\n"
+                    post(addr, "enqueue-lean", payload_for("diagnostic", json.dumps(dict(doc, consumer=broken))), submit)
+                    for _ in range(3):
+                        once(env)
+                    fault = check("diagnostic", "infra_fault", 3)
+                    assert fault["failure_class"] == "environment", fault
+                    assert objects() == before
                 if lane.startswith("BUILD_"):
                     assert (root / "Example.lean").read_text() == source
                 print(lane, "bound pass, replay, isolation and negative case OK", flush=True)

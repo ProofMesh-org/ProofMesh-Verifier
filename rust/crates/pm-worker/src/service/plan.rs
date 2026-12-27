@@ -409,14 +409,9 @@ pub(super) fn failure_class_for_closure(
     class: Option<ExecutionClass>,
     diagnostic: &str,
 ) -> FailureClass {
-    match class {
-        Some(ExecutionClass::ResourceLimit) => {
-            failure_class_for_non_diag(Some(ExecutionClass::ResourceLimit), diagnostic)
-        }
-        Some(ExecutionClass::Transport) => FailureClass::Timeout,
-        Some(ExecutionClass::LeanDiag | ExecutionClass::EnvFault) | None => {
-            FailureClass::Environment
-        }
+    match failure_class_for_non_diag(class, diagnostic) {
+        FailureClass::ProofRejected => FailureClass::Environment,
+        failure => failure,
     }
 }
 
