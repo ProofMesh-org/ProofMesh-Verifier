@@ -3,10 +3,11 @@ use super::{
     plan::{LocalLeanConfig, MATHLIB_LEAN_MEMORY_MB},
     ServiceError,
 };
-use pm_executor::{verification::Verifier, Limits, TrustedBaseline};
+use pm_executor::{verification::Verifier, Limits, SandboxPolicy, TrustedBaseline};
 use pm_verifier_contract::lean::valid_module_name;
 use std::{
     collections::BTreeSet,
+    path::Path,
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
@@ -47,24 +48,42 @@ pub(super) fn header(modules: &BTreeSet<String>) -> String {
         .join(",")
 }
 
+#[derive(Default)]
+pub(super) struct Measurement {
+    pub(super) verified: BTreeSet<String>,
+    pub(super) retry: Vec<String>,
+}
+
+#[cfg(test)]
 pub(super) fn measure(
     local: &LocalLeanConfig,
-    configured: &BTreeSet<String>,
+    configured: &[String],
     stop: &AtomicBool,
-) -> BTreeSet<String> {
+) -> Measurement {
+    measure_with_options(local, configured, None, &SandboxPolicy::default(), stop)
+}
+
+pub(super) fn measure_with_options(
+    local: &LocalLeanConfig,
+    configured: &[String],
+    workspace_lock: Option<&Path>,
+    sandbox: &SandboxPolicy,
+    stop: &AtomicBool,
+) -> Measurement {
     let baseline = TrustedBaseline {
         lean_toolchain: &local.toolchain,
         lake_manifest_sha256: &local.manifest_sha256,
         project_revision: &local.revision,
     };
     if baseline.validate_deployed(&local.directory).is_err() {
-        return BTreeSet::new();
+        return Measurement::default();
     }
     let start = Instant::now();
 
-    let lock = local.directory.join(".workspace.lock");
-    let mut verified = BTreeSet::new();
-    for name in configured {
+    let default_lock = local.directory.join(".workspace.lock");
+    let lock = workspace_lock.unwrap_or(&default_lock);
+    let mut result = Measurement::default();
+    for (index, name) in configured.iter().enumerate() {
         if stop.load(std::sync::atomic::Ordering::Acquire) {
             break;
         }
@@ -74,13 +93,18 @@ pub(super) fn measure(
         }
         let timeout = PROBE_TIME.min(TOTAL_PROBE_TIME.saturating_sub(start.elapsed()));
         if timeout.is_zero() {
+            // Untested names go first next tick, even if earlier imports
+            // repeatedly consume their entire individual deadline.
+            result
+                .retry
+                .splice(..0, configured[index..].iter().cloned());
             break;
         }
         let verifier = Verifier {
             lean: &local.lean,
             lake: local.lake.as_deref(),
             directory: &local.directory,
-            workspace_lock: &lock,
+            workspace_lock: lock,
             baseline,
             memory_mb: if needs_mathlib(name) {
                 local.memory_mb.max(MATHLIB_LEAN_MEMORY_MB)
@@ -93,23 +117,36 @@ pub(super) fn measure(
                 output_bytes: 65_536,
                 address_space_bytes: pm_executor::UNLIMITED_ADDRESS_SPACE,
             },
+            sandbox: sandbox.clone(),
         };
-        if verifier.check_environment(&[name.as_str()], stop).is_ok() {
-            verified.insert(name.clone());
+        match verifier.check_environment(&[name.as_str()], stop) {
+            Ok(_) => {
+                result.verified.insert(name.clone());
+            }
+            Err(
+                pm_verifier_domain::ExecutionClass::ResourceLimit
+                | pm_verifier_domain::ExecutionClass::Transport,
+            ) => {
+                result.retry.push(name.clone());
+            }
+            Err(_) => (),
         }
     }
-    verified
+    result
 }
 
 pub(super) fn measure_until_shutdown(
     local: &LocalLeanConfig,
-    configured: &BTreeSet<String>,
+    configured: &[String],
+    workspace_lock: Option<&Path>,
+    sandbox: &SandboxPolicy,
     shutdown: &super::ShutdownControl,
     heartbeat: &std::path::Path,
-) -> BTreeSet<String> {
+) -> Measurement {
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let task = scope.spawn(|| measure(local, configured, &stop));
+        let task =
+            scope.spawn(|| measure_with_options(local, configured, workspace_lock, sandbox, &stop));
         let mut last_heartbeat = Instant::now();
         while !task.is_finished() {
             if last_heartbeat.elapsed() >= Duration::from_secs(15) {

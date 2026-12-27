@@ -7,8 +7,6 @@ use std::{
     time::{Duration, SystemTime},
 };
 #[cfg(target_os = "linux")]
-mod node_cli;
-#[cfg(target_os = "linux")]
 mod service;
 
 const DEFAULT_HEARTBEAT_FILE: &str = "/tmp/proofmesh-heartbeat";
@@ -19,13 +17,50 @@ const USAGE: &str = concat!(
     "       pm-worker --healthcheck [--max-age SECS]\n",
     "       pm-worker (--service | --service-once) [--url URL] [--plans DIR] [--worker-id ID] [--display-name NAME] ",
     "[--capability CAP] [--environment ENV] [--poll-ms MS] [--renew-secs SECS] [--drain-timeout-secs SECS] (Linux only)\n",
-    "       pm-worker (--personal | --shared-drafts) [--once] [--url URL] [--worker-id ID] ",
-    "[--token-file PATH] [--backend lean] [--tier basic] (Linux only)\n",
     "       pm-worker --bundle-info\n",
-    "       pm-worker --probe-host --url URL --worker-id ID\n",
-    "PAT workers may set --display-name or PM_VERIFY_DISPLAY_NAME; --worker-id does not change PAT identity.\n",
-    "Probe requires a literal loopback Host and PROOFMESH_TOKEN; a returned job is left to expire."
+    "PAT workers derive their worker_id (draft-<12hex>) from the token; leave --worker-id / PM_VERIFY_WORKER_ID unset (if set, it must match the derived ID) and use --display-name / PM_VERIFY_DISPLAY_NAME for labels."
 );
+
+#[cfg(target_os = "linux")]
+fn bundle_info() -> std::io::Result<serde_json::Value> {
+    use sha2::{Digest, Sha256};
+    let mut file = fs::File::open("/proc/self/exe")?;
+    let mut digest = Sha256::new();
+    let size = std::io::copy(&mut file, &mut digest)?;
+    Ok(serde_json::json!({
+        "schema": 2,
+        "worker_version": env!("CARGO_PKG_VERSION"),
+        "protocol": {"min": 1, "max": 1},
+        "artifact": "pm-worker",
+        "platform": env::consts::OS,
+        "architecture": env::consts::ARCH,
+        "runtime": {
+            "backend": "lean",
+            "tier": "basic",
+            "only_own": true,
+            "kinds": ["L1"],
+            "classes": ["SHORT"],
+        },
+        "argv": [
+            "{artifact}",
+            "--personal",
+            "--url",
+            "{host}",
+            "--token-file",
+            "{token_file}",
+            "--backend",
+            "lean",
+            "--tier",
+            "basic",
+        ],
+        "files": {
+            "pm-worker": {
+                "sha256": format!("{:x}", digest.finalize()),
+                "size": size,
+            }
+        }
+    }))
+}
 
 pub(crate) fn resolve_heartbeat_path() -> PathBuf {
     resolve_heartbeat_path_from(
@@ -121,7 +156,12 @@ fn main() -> ExitCode {
     ) {
         let mut service_args = env::args().skip(1);
         let continuous = service_args.next().as_deref() == Some("--service");
-        let options = match service::Options::parse(service_args) {
+        let rest: Vec<String> = service_args.collect();
+        if rest.len() == 1 && matches!(rest[0].as_str(), "-h" | "--help") {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        let options = match service::Options::parse(rest.into_iter()) {
             Ok(opts) => opts,
             Err(err) => {
                 eprintln!("{err}");
@@ -143,77 +183,24 @@ fn main() -> ExitCode {
         };
     }
     let mut args = env::args().skip(1);
-    #[cfg(target_os = "linux")]
-    if matches!(
-        env::args().nth(1).as_deref(),
-        Some("--personal" | "--shared-drafts")
-    ) {
-        let shared = args.next().as_deref() == Some("--shared-drafts");
-        let Some(options) = node_cli::Options::parse(args) else {
-            return usage();
-        };
-        return match node_cli::run(options, shared) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    let mut probe = false;
-    let mut url = None;
-    let mut worker = None;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            #[cfg(target_os = "linux")]
-            "--bundle-info"
-                if !probe && url.is_none() && worker.is_none() && args.next().is_none() =>
-            {
-                return match node_cli::bundle() {
-                    Ok(doc) => {
-                        println!("{doc}");
-                        ExitCode::SUCCESS
-                    }
-                    Err(_) => ExitCode::FAILURE,
-                };
-            }
-            "--version" => {
-                println!("{}", env!("CARGO_PKG_VERSION"));
-                return ExitCode::SUCCESS;
-            }
-            "-h" | "--help" => {
-                println!("{USAGE}");
-                return ExitCode::SUCCESS;
-            }
-            "--probe-host" => probe = true,
-            "--url" | "--worker-id" => {
-                let Some(v) = args.next().filter(|s| !s.starts_with('-')) else {
-                    return usage();
-                };
-                if arg == "--url" {
-                    url = Some(v);
-                } else {
-                    worker = Some(v);
-                }
-            }
-            _ => return usage(),
-        }
-    }
-    let (true, Some(url), Some(worker), Ok(token)) =
-        (probe, url, worker, env::var("PROOFMESH_TOKEN"))
-    else {
-        return usage();
-    };
-    match pm_worker::transport::probe_loopback(&url, &worker, &token) {
-        Ok(report) => {
-            println!("{}", serde_json::to_string_pretty(&report).unwrap());
-            if report["ok"] == true {
+    match args.next().as_deref() {
+        #[cfg(target_os = "linux")]
+        Some("--bundle-info") if args.next().is_none() => match bundle_info() {
+            Ok(doc) => {
+                println!("{doc}");
                 ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
             }
+            Err(_) => ExitCode::FAILURE,
+        },
+        Some("--version") if args.next().is_none() => {
+            println!("{}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
         }
-        Err(_) => usage(),
+        Some("-h" | "--help") if args.next().is_none() => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        _ => usage(),
     }
 }
 fn usage() -> ExitCode {

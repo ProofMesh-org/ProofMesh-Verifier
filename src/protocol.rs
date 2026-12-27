@@ -15,13 +15,40 @@ pub fn needs_mathlib<'a>(imports: impl IntoIterator<Item = &'a String>) -> bool 
         .any(|name| name == "Mathlib" || name.starts_with("Mathlib."))
 }
 
-/// Conservatively detect Mathlib imports in the source strings of a closure
-/// document. Ordinary Lean payload semantics remain based on their own source.
+/// Conservative Mathlib detection over both declared imports and comment-masked
+/// Lean source. Callers with missing metadata or unbalanced comments assume Mathlib.
+pub fn needs_mathlib_in_source<'a>(
+    source: &str,
+    imports: impl IntoIterator<Item = &'a String>,
+    metadata_known: bool,
+) -> bool {
+    if !metadata_known {
+        return true;
+    }
+    if needs_mathlib(imports) {
+        return true;
+    }
+    let Some(visible) = crate::lean::mask_comments(source) else {
+        // An invalid source must never be admitted with an understated heap.
+        return true;
+    };
+    visible.lines().any(|line| {
+        let line = line.trim_start();
+        line.strip_prefix("import")
+            .and_then(|rest| rest.strip_prefix([' ', '\t']))
+            .is_some_and(|rest| {
+                rest.split_whitespace()
+                    .any(|name| name == "Mathlib" || name.starts_with("Mathlib."))
+            })
+    })
+}
+
+/// Conservatively inspect module and consumer Lean source inside closure JSON.
 pub fn closure_needs_mathlib(source: &str) -> bool {
-    fn imports_mathlib(source: &str) -> bool {
-        source.lines().any(|line| {
-            let line = line.trim_start();
-            line.strip_prefix("import")
+    fn has_mathlib(src: &str) -> bool {
+        src.lines().any(|line| {
+            line.trim_start()
+                .strip_prefix("import")
                 .and_then(|rest| rest.strip_prefix([' ', '\t']))
                 .is_some_and(|rest| {
                     rest.split_whitespace()
@@ -30,32 +57,32 @@ pub fn closure_needs_mathlib(source: &str) -> bool {
         })
     }
     serde_json::from_str::<serde_json::Value>(source).is_ok_and(|value| {
-        let Some(document) = value.as_object() else {
+        let Some(doc) = value.as_object() else {
             return false;
         };
-        if document.get("policy").and_then(serde_json::Value::as_str) != Some("closure-v1") {
-            return false;
-        }
-        let modules_have_mathlib = document
-            .get("modules")
-            .and_then(serde_json::Value::as_array)
-            .is_none_or(|modules| {
-                modules.iter().any(|module| {
-                    module
-                        .get("source")
-                        .and_then(serde_json::Value::as_str)
-                        .is_none_or(imports_mathlib)
+        doc.get("policy").and_then(serde_json::Value::as_str) == Some("closure-v1")
+            && (doc
+                .get("modules")
+                .and_then(serde_json::Value::as_array)
+                .is_none_or(|modules| {
+                    modules.iter().any(|module| {
+                        module
+                            .get("source")
+                            .and_then(serde_json::Value::as_str)
+                            .is_none_or(has_mathlib)
+                    })
                 })
-            });
-        modules_have_mathlib
-            || document
-                .get("consumer")
-                .and_then(serde_json::Value::as_str)
-                .is_none_or(imports_mathlib)
+                || doc
+                    .get("consumer")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(has_mathlib))
     })
 }
 
 pub const SCHEMA_VERSION: u8 = 1;
+/// Optional completion headers keep v1 receipt JSON readable by strict older servers.
+pub const ELAPSED_MS_HEADER: &str = "x-pm-elapsed-ms";
+pub const PEAK_RSS_KB_HEADER: &str = "x-pm-peak-rss-kb";
 pub const MAX_IDENTIFIER_LEN: usize = 128;
 pub const MAX_PREVIEW_BYTES: usize = 16_384;
 pub const MAX_DETAIL_LEN: usize = 4_096;
@@ -69,9 +96,10 @@ pub const LEASE_ID_LEN: usize = 22;
 
 /// Canonical capability matrix aligned with `ProofMesh-Bench-Lean4` and
 /// `ProofMesh-Bench-725`.
-pub const PARITY_CAPABILITIES: [&str; 7] = [
+pub const PARITY_CAPABILITIES: [&str; 8] = [
     "lean4:l1",
     "lean4:l1-glue",
+    "lean4:l1-draft",
     "lean4:axioms",
     "lean4:module-build",
     "lean4:l2",
@@ -100,12 +128,21 @@ impl fmt::Display for ProtocolError {
 
 impl std::error::Error for ProtocolError {}
 
+/// Canonical protocol identifier: `1..=128` ASCII bytes, starting with
+/// `[A-Za-z0-9]`, containing only `[A-Za-z0-9_.:-]`, and forbidding `".."`.
+pub fn is_valid_protocol_identifier(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (1..=MAX_IDENTIFIER_LEN).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && !value.contains("..")
+        && bytes
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_:.".contains(c))
+}
+
 /// Validate protocol identifier strings (`1..=128` ASCII bytes).
 pub fn is_valid_identifier(value: &str) -> bool {
-    (1..=MAX_IDENTIFIER_LEN).contains(&value.len())
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_:.".contains(&c))
+    is_valid_protocol_identifier(value)
 }
 
 /// Validate a 64-character lowercase hexadecimal SHA-256 digest.
@@ -248,6 +285,7 @@ pub enum FailureClass {
     ResourceLimit,
     Timeout,
     Environment,
+    InvalidInput,
 }
 
 /// Verification receipt bound to all request fields plus execution lease metadata.
@@ -275,6 +313,10 @@ pub struct Receipt {
     pub trusted: bool,
     #[serde(default)]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rss_kb: Option<u64>,
 }
 
 impl Receipt {
@@ -307,7 +349,15 @@ impl Receipt {
             failure_class,
             trusted,
             detail,
+            elapsed_ms: None,
+            peak_rss_kb: None,
         }
+    }
+
+    pub fn with_metrics(mut self, elapsed_ms: Option<u64>, peak_rss_kb: Option<u64>) -> Self {
+        self.elapsed_ms = elapsed_ms;
+        self.peak_rss_kb = peak_rss_kb;
+        self
     }
 
     pub fn validate(&self) -> Result<(), ProtocolError> {
@@ -396,10 +446,11 @@ impl Receipt {
                         FailureClass::ResourceLimit
                             | FailureClass::Timeout
                             | FailureClass::Environment
+                            | FailureClass::InvalidInput
                     )
                 ) {
                     return Err(ProtocolError::new(
-                        "infra_fault receipt requires resource_limit, timeout, or environment",
+                        "infra_fault receipt requires resource_limit, timeout, environment, or invalid_input",
                     ));
                 }
             }
@@ -419,5 +470,143 @@ impl Receipt {
             && self.capability == req.capability
             && self.environment_id == req.environment_id
             && self.content_sha256 == req.content_sha256
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        format_lease_id, is_valid_identifier, is_valid_protocol_identifier,
+        needs_mathlib_in_source, ExecutionLease, FailureClass, Outcome, Receipt, Request,
+        MAX_IDENTIFIER_LEN, PARITY_CAPABILITIES, SCHEMA_VERSION,
+    };
+
+    #[test]
+    fn canonical_protocol_identifier_matches_shared_test_vector() {
+        for ok in [
+            "alpha",
+            "lab725:holdout-check",
+            "lean4:l1-glue",
+            "v0.1.0",
+            "proj:2026",
+            "0",
+            &"a".repeat(MAX_IDENTIFIER_LEN),
+        ] {
+            assert!(is_valid_protocol_identifier(ok), "expected valid: {ok:?}");
+            assert!(is_valid_identifier(ok), "expected valid: {ok:?}");
+        }
+        let too_long = "a".repeat(MAX_IDENTIFIER_LEN + 1);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a..b",
+            ".dot",
+            "-dash",
+            "_under",
+            ":colon",
+            "abc\n",
+            "a/b",
+            "a b",
+            too_long.as_str(),
+        ] {
+            assert!(
+                !is_valid_protocol_identifier(bad),
+                "expected invalid: {bad:?}"
+            );
+            assert!(!is_valid_identifier(bad), "expected invalid: {bad:?}");
+        }
+        assert_eq!(PARITY_CAPABILITIES.len(), 8);
+        assert!(PARITY_CAPABILITIES.contains(&"lean4:l1-draft"));
+    }
+
+    #[test]
+    fn receipt_accepts_invalid_input_under_infra_fault_and_rejects_elsewhere() {
+        let req = Request {
+            schema_version: SCHEMA_VERSION,
+            request_id: "req-1".into(),
+            project_id: "proj-1".into(),
+            bench_id: "parity-725".into(),
+            manifest_version: "0.1.0".into(),
+            work_id: "work-1".into(),
+            work_version: 1,
+            delivery_id: "del-1".into(),
+            capability: "lab725:holdout-check".into(),
+            environment_id: "runner-v1".into(),
+            content_sha256: "a".repeat(64),
+        };
+        let lease = ExecutionLease {
+            lease_id: format_lease_id(1),
+            request_id: "req-1".into(),
+            worker_id: "worker-1".into(),
+            epoch: 1,
+            attempt: 1,
+            acquired_at: 10,
+            expires_at: 60,
+        };
+        let valid = Receipt::from_request_and_lease(
+            &req,
+            &lease,
+            Outcome::InfraFault,
+            Some(FailureClass::InvalidInput),
+            false,
+            Some("bad params".into()),
+        );
+        assert!(valid.validate().is_ok());
+        assert_eq!(
+            serde_json::to_string(&FailureClass::InvalidInput).unwrap(),
+            "\"invalid_input\""
+        );
+
+        let bad_failed = Receipt::from_request_and_lease(
+            &req,
+            &lease,
+            Outcome::Failed,
+            Some(FailureClass::InvalidInput),
+            true,
+            None,
+        );
+        assert!(bad_failed.validate().is_err());
+
+        let bad_passed = Receipt::from_request_and_lease(
+            &req,
+            &lease,
+            Outcome::Passed,
+            Some(FailureClass::InvalidInput),
+            true,
+            None,
+        );
+        assert!(bad_passed.validate().is_err());
+    }
+
+    #[test]
+    fn needs_mathlib_in_source_uses_canonical_comment_masker() {
+        let empty: [&String; 0] = [];
+        assert!(needs_mathlib_in_source(
+            "theorem x : True := trivial",
+            empty,
+            false
+        ));
+        assert!(needs_mathlib_in_source(
+            "/-/- -/\nimport Mathlib\n-- -/\ntheorem x : True := trivial",
+            empty,
+            true
+        ));
+        assert!(!needs_mathlib_in_source(
+            "/- import Mathlib -/\nimport Init\ntheorem x : True := trivial",
+            empty,
+            true
+        ));
+        assert!(needs_mathlib_in_source(
+            "/- unbalanced import Init",
+            empty,
+            true
+        ));
+        let mathlib = "Mathlib.Data.Nat.Basic".to_owned();
+        assert!(needs_mathlib_in_source(
+            "theorem x : True := trivial",
+            [&mathlib],
+            true
+        ));
     }
 }

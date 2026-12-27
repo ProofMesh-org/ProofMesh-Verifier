@@ -35,6 +35,11 @@ pub fn effective_cpu_millis(
     (budget > 0).then_some(budget)
 }
 
+/// Default upper bound when Lean threads are auto-derived from the CPU budget.
+/// Higher per-slot thread counts increase lock contention and risk hitting
+/// container `pids_limit` (EAGAIN) during Mathlib imports.
+pub const RECOMMENDED_AUTO_MAX_LEAN_THREADS: u16 = 8;
+
 /// Resolve the integer Lean thread count against the same CPU share used by
 /// admission. Fractional CPU shares still permit one thread (cgroup throttles it).
 pub fn resolve_lean_threads(
@@ -42,8 +47,11 @@ pub fn resolve_lean_threads(
     affinity_cores: u16,
     effective_cpu_millis: u64,
 ) -> Result<u16, ThreadConfigError> {
-    let requested =
-        explicit.unwrap_or_else(|| effective_cpu_millis.div_ceil(1000).clamp(1, 16) as u16);
+    let requested = explicit.unwrap_or_else(|| {
+        effective_cpu_millis
+            .div_ceil(1000)
+            .clamp(1, u64::from(RECOMMENDED_AUTO_MAX_LEAN_THREADS)) as u16
+    });
     if !(1..=64).contains(&requested) || affinity_cores == 0 || effective_cpu_millis == 0 {
         return Err(ThreadConfigError::Invalid);
     }
@@ -59,23 +67,7 @@ pub fn resolve_lean_threads(
 
 /// Conservative import detection shared by local, remote, and Personal paths.
 pub fn needs_mathlib(source: &str, imports: &[String], metadata_known: bool) -> bool {
-    if !metadata_known {
-        return true;
-    }
-    let Some(visible) = crate::guard::mask_comments(source) else {
-        // An invalid source must never be admitted with an understated heap.
-        return true;
-    };
-    pm_verifier_contract::protocol::needs_mathlib(imports)
-        || visible.lines().any(|line| {
-            let line = line.trim_start();
-            line.strip_prefix("import")
-                .and_then(|rest| rest.strip_prefix([' ', '\t']))
-                .is_some_and(|rest| {
-                    rest.split_whitespace()
-                        .any(|name| name == "Mathlib" || name.starts_with("Mathlib."))
-                })
-        })
+    pm_verifier_contract::protocol::needs_mathlib_in_source(source, imports, metadata_known)
         || pm_verifier_contract::protocol::closure_needs_mathlib(source)
 }
 
@@ -284,6 +276,8 @@ mod tests {
             Some(4000)
         );
         assert_eq!(resolve_lean_threads(None, 24, 500), Ok(1));
+        assert_eq!(resolve_lean_threads(None, 44, 44_000), Ok(8));
+        assert_eq!(resolve_lean_threads(Some(44), 44, 44_000), Ok(44));
         assert_eq!(resolve_lean_threads(Some(1), 24, 500), Ok(1));
         assert_eq!(
             resolve_lean_threads(Some(2), 24, 500),

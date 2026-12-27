@@ -19,6 +19,7 @@ def digest(data):
 def run_lanes(lean, worker, free_addr, start, stop, post):
     fixtures = Path(__file__).resolve().parents[1] / "rust/crates/pm-executor/tests/fixtures"
     lake = Path(lean).with_name("lake")
+    expected_version = subprocess.check_output([worker, "--version"], text=True, timeout=10).strip()
     for lane, cap in [
         ("CLOSURE_V1", "closure-v1"),
         ("AXIOMS", "axioms"), ("L2", "l2"), ("BUILD_L1", "module-build"),
@@ -45,7 +46,8 @@ def run_lanes(lean, worker, free_addr, start, stop, post):
             env = dict(scope, PM_VERIFY_URL=base, PM_VERIFY_LEAN_BIN=lean, PM_VERIFY_LAKE_BIN=str(lake),
                        PM_VERIFY_PROJECT_REVISION="a" * 40, PM_VERIFY_LEAN_TOOLCHAIN=pin,
                        PM_VERIFY_LEAN_DIR=str(root), PM_VERIFY_LAKE_MANIFEST_SHA256=manifest,
-                       PM_VERIFY_HEARTBEAT_FILE=str(root / "hb"))
+                       PM_VERIFY_HEARTBEAT_FILE=str(root / "hb"),
+                       PM_VERIFY_SANDBOX=os.environ.get("PM_VERIFY_SANDBOX", "unsafe-none"))
             target = "Conjectures.Demo.Test"
             signatures = ["theorem " + target + " : True"]
             imports = []
@@ -158,6 +160,7 @@ def run_lanes(lean, worker, free_addr, start, stop, post):
                 with urlopen(Request(base + "/v1/stats", headers={"Authorization": "Bearer " + submit}), timeout=5) as r:
                     row = json.load(r)["workers"][0]
                     assert row["effective_kinds"] == [lane] and row["status"] == "ONLINE"
+                    assert row["worker_version"] == expected_version and row["backend"] == "lean", row
 
                 # Negative cases cannot be promoted by a successful L1 compile.
                 if lane == "L2":

@@ -1,10 +1,10 @@
 #![cfg(target_os = "linux")]
-use pm_domain::ExecutionClass::{EnvFault, Transport};
 use pm_executor::{
     overlay::{prepare, Inventory},
     verification::{Module, Verifier},
     Limits, TrustedBaseline,
 };
+use pm_verifier_domain::ExecutionClass::{EnvFault, Transport};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -32,6 +32,11 @@ fn fixture(bin: &Path, real: bool) {
     fs::create_dir(&cache).unwrap();
     fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(dir.join("lean-toolchain"), PIN).unwrap();
+    fs::write(
+        dir.join(".proofmesh-revision"),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    )
+    .unwrap();
     fs::write(
         dir.join("lakefile.toml"),
         "name = 'fixture'\nversion = '0.0.1'\n",
@@ -70,6 +75,7 @@ fn fixture(bin: &Path, real: bool) {
             timeout: Duration::from_secs(30),
             address_space_bytes: 16 << 30,
         },
+        sandbox: Default::default(),
     };
     let empty = BTreeSet::new();
     let inventory = Inventory {

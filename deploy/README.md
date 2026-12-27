@@ -18,25 +18,40 @@ PM_VERIFY_SUBMIT_TOKEN=<32+ random ASCII>
 PM_VERIFY_RECEIPT_KEY=<32+ random ASCII>
 PM_VERIFY_RECEIPT_KEY_ID=key-2026-12
 PM_VERIFY_HOST_URL=http://127.0.0.1:8788
-PM_VERIFY_HOST_CALLBACK_TOKEN=<32+ random ASCII>
+PM_VERIFY_QUARANTINE_TOKEN=<32+ random ASCII>
+# Deprecated alias (still accepted with a startup warning if PM_VERIFY_QUARANTINE_TOKEN is unset;
+# setting both to different values or omitting both while PM_VERIFY_HOST_URL is set fails startup):
+# PM_VERIFY_HOST_CALLBACK_TOKEN=<32+ random ASCII>
 PM_VERIFY_ALLOW_SELF_VERIFY=0
 PM_VERIFY_CANARY_INTERVAL=10
 PM_VERIFY_ENABLE_DRAFT_COMPAT=1
-# Optional static core operator worker:
+# Optional tuning:
+# PM_VERIFY_LEASE_TTL_SECS=120         # range [5, 3600]
+# PM_VERIFY_MAX_QUEUE_WAIT_SECS=86400  # time from enqueue to last allowed dispatch, 1s to 365d
+# PM_VERIFY_RETENTION_SECS=86400       # minimum settled-job retention (max 365d, 0 keeps latest 3072 settled jobs)
+# PM_VERIFY_ALLOW_NON_LOOPBACK=0       # set 1 only behind TLS proxy
+# Optional worker connection cap (128..=8192, default 2560; clamped to RLIMIT_NOFILE - 512):
+# PM_VERIFY_MAX_CONNECTIONS=2560
+# Optional static core operator worker (required only when PM_VERIFY_HOST_URL is unset):
 # PM_VERIFY_WORKER_TOKEN=<32+ random ASCII>
 # PM_VERIFY_WORKER_ID=trusted-core-1
 ```
 
+All configured static secrets (`PM_VERIFY_SUBMIT_TOKEN`, `PM_VERIFY_RECEIPT_KEY`, `PM_VERIFY_WORKER_TOKEN`, `PM_VERIFY_HOST_CALLBACK_TOKEN`) must be at least 32 printable ASCII characters, mutually distinct, and must not start with `pmt_` (reserved for participant PATs). `PM_VERIFY_HOST_URL` must be a loopback HTTP origin (`http://127.0.0.1:<port>` or `http://[::1]:<port>`). On the Worker side, `PM_VERIFY_WORKER_TOKEN_FILE` (absolute regular file, `O_NOFOLLOW`, max 4096 bytes) may be used instead of `PM_VERIFY_WORKER_TOKEN`.
+
 ## Reverse proxy boundary
 
-Expose **only** the Worker listener (`127.0.0.1:8792`) behind TLS on `POST /v1/capacity`, `POST /v1/resource-claim`, `POST /v1/start`, `POST /v1/decline`, `POST /v1/claim`, `POST /v1/payload`, `POST /v1/renew`, `POST /v1/complete` (plus transitional `POST /v1/draft/enroll` and `POST /v1/draft/plan` while older containers upgrade). Never proxy `127.0.0.1:8791` or `/internal/*`.
+Expose **only** the Worker listener (`127.0.0.1:8792`) behind TLS on `POST /v1/enroll`, `POST /v1/capacity`, `POST /v1/resource-claim`, `POST /v1/start`, `POST /v1/decline`, `POST /v1/claim`, `POST /v1/payload`, `POST /v1/runner-payload`, `POST /v1/renew`, `POST /v1/complete` (plus transitional `POST /v1/draft/enroll` and `POST /v1/draft/plan` while older containers upgrade — 12 worker POST routes total). Never proxy `127.0.0.1:8791` or `/internal/*`.
+
+Configure the reverse proxy with a `64 KiB` request body limit on the Worker surface and an upstream read timeout of `>= 60s` (exceeding the `25s` long-poll window and `40s` server connection timeout). Ensure `LimitNOFILE=16384` (configured in `deploy/pm-verifier-server.service`) so `PM_VERIFY_MAX_CONNECTIONS` is not clamped by the default `1024` FD limit.
 
 ## Security invariants
 
-- Internal routes (`/v1/enqueue`, `/v1/enqueue-lean`, `/v1/status`, `/v1/stats`, `/v1/workers/unquarantine`) exist only on `PM_VERIFY_BIND` (`:8791`).
-- `lean4:l1-draft` jobs live strictly in memory (30 min TTL) and are never written to `queue.json` or signed.
-- Trusted L1 dispatch, lease renewal, and HMAC signing always re-verify the caller's PAT synchronously against `GET /api/health` and enforce `QuarantineStore` (`state_dir/quarantined.json`).
-- Any worker reporting `passed` on a provably-failing negative canary is quarantined immediately in memory and on disk (`0ms` local block) and reported to `pm-host` (`POST /internal/verifiers/quarantine`).
+- Internal routes (`GET /healthz` unauthenticated; authenticated `POST /v1/enqueue`, `POST /v1/enqueue-lean`, `POST /v1/enqueue-runner`, `POST /v1/status`, `GET /v1/stats`, `POST /v1/workers/unquarantine`) exist only on `PM_VERIFY_BIND` (`:8791`). Staging (the required organization Actions variable `PROOFMESH_STAGING_ORIGIN`) and production (the required organization Actions variable `PROOFMESH_PRODUCTION_ORIGIN`, a bare HTTPS origin without a trailing slash) deploy checks verify anonymous `POST /v1/claim` returns `401` and public `GET /v1/stats` returns `404`.
+- `lean4:l1-draft` jobs live strictly in memory. Pending and leased jobs share `2048` slots. Pending jobs expire after `30 min`. A separate history retains up to `2048` results for up to `30 min` from completion, evicting the oldest first. Drafts allow at most `3` attempts with a `30s` failure-time backoff per failing worker and a healthy-waiter broadcast via `notify_waiters`. They are never written to `queue.json` or signed and settle as `completed` with `draft_result` (`trusted: false`, `signed: null`).
+- PAT verification against `GET /api/health` reuses a `10s` cache for idle polls, requires a fresh check (`<= 2s` cache age) immediately before trusted L1 dispatch, and forces a zero-cache synchronous re-verification (`fresh = true`) on trusted lease renewal and HMAC receipt signing while enforcing `QuarantineStore` (`state_dir/quarantined.json`).
+- Any worker reporting `passed` on a provably-failing negative canary is quarantined immediately in memory and on disk (`0ms` local block across all PATs belonging to that member) and reported durably to `pm-host` (`POST /internal/verifiers/quarantine` with persisted outbox retry across `503` / restarts).
+- `GET /v1/stats` reports per-worker `worker_version` (from `X-PM-Worker-Version`), `backend` (`lean` or capability prefix), `effective_kinds`, online/ready state, and capacity metadata.
 
 ## Resource protocol v1
 
@@ -83,7 +98,7 @@ Do not schedule a legacy trial claim to test compatibility.
 
 `pm-worker` accepts `--drain-timeout-secs SECS` or `PM_VERIFY_DRAIN_TIMEOUT_SECS` (default `750`, valid range `[0, 3600]`), aligned with `stop_grace_period: 780s` and Watchtower `WATCHTOWER_TIMEOUT=780s`:
 
-- **1st `SIGTERM`**: enters bounded drain, stops claiming new work, keeps renewing any active in-flight lease, and submits its genuine receipt on completion.
-- **Long-poll wakeup**: when drain begins during `POST /v1/resource-claim`, the Worker posts `POST /v1/capacity {available_slots: 0, reason: "draining"}`; the Server bumps `capacity_generation`, notifies `notify_capacity`, and wakes the blocked long-poll immediately with `200 null` (or returns any lease already assigned milliseconds earlier, which the Worker returns via `POST /v1/decline {reason: "temporary"}` before `v1/start`).
+- **1st `SIGTERM`**: enters bounded drain (`0` escalates immediately to `ForceStop`), stops claiming new work, keeps renewing any active in-flight lease, and submits its genuine receipt on completion. During `POST /v1/complete`, the renew loop stays active with a dedicated `10s` HTTP timeout (`RENEW_HTTP_TIMEOUT_SECS = 10`) to protect short-TTL leases, and a `2xx` completion wins over any concurrent or late `renew 409`.
+- **Long-poll wakeup**: when drain begins during `POST /v1/resource-claim`, the Worker posts `POST /v1/capacity {available_slots: 0, reason: "draining"}`; the Server bumps `capacity_generation`, notifies `capacity_notify`, and wakes the blocked long-poll immediately with `200 null` (or returns any lease already assigned milliseconds earlier, which the Worker returns via `POST /v1/decline {reason: "temporary"}` before `v1/start`).
 - **2nd `SIGTERM`, `SIGINT`, or drain timeout**: escalates immediately to `ForceStop`, cancels and reaps the active child process group, releases local reservations, and never submits a false `InfraFault` receipt.
 - **Ambiguity safety**: transport errors on `POST /v1/start` never trigger `v1/decline`; transport errors on `POST /v1/complete` during drain log clearly and exit `0` without retry backoff so the lease protocol reconciles safely.

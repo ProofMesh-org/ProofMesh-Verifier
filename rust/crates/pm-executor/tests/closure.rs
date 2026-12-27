@@ -25,6 +25,7 @@ fn real_closure() {
     fs::create_dir(&cache).unwrap();
     fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(dir.join("lean-toolchain"), PIN).unwrap();
+    fs::write(dir.join(".proofmesh-revision"), "a".repeat(40)).unwrap();
     fs::write(
         dir.join("lakefile.toml"),
         "name = 'fixture'\nversion = '0.0.1'\n",
@@ -54,12 +55,13 @@ fn real_closure() {
             lake_manifest_sha256: &sha,
             project_revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         },
+        sandbox: Default::default(),
         memory_mb: 512,
         threads: 1,
         limits: Limits {
             output_bytes: 65536,
             timeout: Duration::from_secs(30),
-            address_space_bytes: 16 << 30,
+            address_space_bytes: pm_executor::UNLIMITED_ADDRESS_SPACE,
         },
     };
 

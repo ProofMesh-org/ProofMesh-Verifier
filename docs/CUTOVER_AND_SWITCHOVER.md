@@ -1,6 +1,6 @@
-# 停服切换与 Worker 换端指南
+# 停服切换与 Worker 换端指南（历史切流基线与同机计划模式）
 
-本指南适用于将 `ProofMesh` 主仓内置的 `pm-worker` / `pm-executor` 切换至独立仓库 `ProofMesh-org/ProofMesh-Verifier`（关联 `ProofMesh#985` / `ProofMesh#1018` 与本仓 `#9`）。
+> **当前行为与历史迁移区分**：本指南记录将 `ProofMesh` 主仓内置 `pm-worker` / `pm-executor` 切换至独立仓库 `ProofMesh-org/ProofMesh-Verifier`（关联 `ProofMesh#985` / `ProofMesh#1018` 与本仓 `#9`）的停服切流与同机预置计划（`PM_VERIFY_PLANS`）流程。现行统一双监听 L1/草稿池部署请以 [deploy/README.md](../deploy/README.md) 为准，远程源码载荷（`/v1/enqueue-lean`）及五个专用重档位请以 [受信 Lean 验证服务](TRUSTED_LEAN_LANES.md) 为准。
 
 新增 AXIOMS、L2、BUILD_L1、BUILD_L2、CERTIFICATE 时，按 [受信 Lean 验证服务](TRUSTED_LEAN_LANES.md) 单独配置和验收。专用档位使用 `/v1/enqueue-lean` 接受数据，独立于下文的同机计划模式。
 
@@ -8,8 +8,8 @@
 - 本仓 CI 全绿：`cargo fmt --all --check`、`cargo clippy --workspace --locked --all-targets -- -D warnings`、`cargo test --workspace --locked` 以及 `tests/service_e2e.py`（涵盖 Lean `4.36.0` L1 编译与 `sorry` 拒收、角色鉴权隔离、服务重启回读、外部实验 Runner `Lab Runner Contract v1` 绑定校验与拒收 `lean4:*` 冒充）。
 - 主仓 `tests/cross_repo/workbenches-v1.json` 中 `verifier.commit` 已固定为本仓验收通过的 40 位 SHA。
 - 已为每个独立 `(capability, environment_id)` 实例准备 **3 个互不相同、≥32 字节纯 ASCII 可见字符的密钥**：
-  - `PM_VERIFY_SUBMIT_TOKEN`（仅供主仓 Host / `verifier-shadow` 调用 `/v1/enqueue` 与 `/v1/status`）；
-  - `PM_VERIFY_WORKER_TOKEN`（仅供 `pm-worker` 调用 `/v1/claim`、`/v1/renew` 与 `/v1/complete`）；
+  - `PM_VERIFY_SUBMIT_TOKEN`（仅供主仓 Host / `verifier-shadow` 调用 `/v1/enqueue`、`/v1/enqueue-lean`、`/v1/status`、`/v1/stats` 与 `/v1/workers/unquarantine`）；
+  - `PM_VERIFY_WORKER_TOKEN`（仅供静态 `pm-worker` 调用 `/v1/capacity`、`/v1/resource-claim`、`/v1/start`、`/v1/decline`、`/v1/claim`、`/v1/payload`、`/v1/renew` 与 `/v1/complete`；所有静态密钥不得以 `pmt_` 开头）；
   - `PM_VERIFY_RECEIPT_KEY`（用于服务端 HMAC-SHA256 签发回执与主仓端验签）。
 
 ## 2. 停服窗口操作步骤

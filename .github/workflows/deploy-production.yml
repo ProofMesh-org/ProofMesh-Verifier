@@ -1,6 +1,10 @@
 name: Deploy Production Unified Verifier Server
+run-name: >-
+  Deploy Production Unified Verifier Server${{ inputs.correlation_id && format(' [{0}]', inputs.correlation_id) || '' }}
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [dev, main]
     paths:
@@ -8,26 +12,71 @@ on:
       - 'deploy/proofmesh-verifier-deploy.sh'
   workflow_dispatch:
     inputs:
-      skip_tests:
-        description: 'Skip unit tests when commit already passed CI (fast production deploy)'
-        type: boolean
-        default: false
+      target_sha:
+        description: Optional 40-char main-ancestor commit SHA to build and force-deploy (default HEAD)
+        required: false
+        type: string
+        default: ''
+      engine_sha:
+        description: Optional 40-char ProofMesh engine commit SHA for release audit logging
+        required: false
+        type: string
+        default: ''
+      correlation_id:
+        description: Optional correlation ID from ProofMesh Production workflow
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: deploy-production-verifier-${{ github.event.pull_request.number || github.ref }}
+  group: deploy-production-verifier-${{ github.event.pull_request.number || inputs.correlation_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      target_sha: ${{ steps.resolve.outputs.target_sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Resolve and validate target commit SHA
+        id: resolve
+        env:
+          INPUT_TARGET_SHA: ${{ inputs.target_sha }}
+          INPUT_ENGINE_SHA: ${{ inputs.engine_sha }}
+          INPUT_CORRELATION_ID: ${{ inputs.correlation_id }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_ENGINE_SHA" && ! "$INPUT_ENGINE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: engine_sha must be a 40-char lowercase hex SHA, got '$INPUT_ENGINE_SHA'" >&2
+            exit 1
+          fi
+          if [[ -n "$INPUT_CORRELATION_ID" && ! "$INPUT_CORRELATION_ID" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+            echo "ERROR: invalid correlation_id '$INPUT_CORRELATION_ID'" >&2
+            exit 1
+          fi
+          head_sha="$(git rev-parse HEAD)"
+          if [[ -n "$INPUT_TARGET_SHA" ]]; then
+            if [[ ! "$INPUT_TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "ERROR: target_sha must be a 40-char lowercase hex SHA, got '$INPUT_TARGET_SHA'" >&2
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "$INPUT_TARGET_SHA" HEAD; then
+              echo "ERROR: target_sha ($INPUT_TARGET_SHA) is not an ancestor of $GITHUB_REF ($head_sha)" >&2
+              exit 1
+            fi
+            git checkout --detach "$INPUT_TARGET_SHA"
+            head_sha="$(git rev-parse HEAD)"
+            [[ "$head_sha" == "$INPUT_TARGET_SHA" ]]
+          fi
+          echo "target_sha=$head_sha" >> "$GITHUB_OUTPUT"
       - name: Install musl toolchain for static Linux x86_64 binary
         run: |
           sudo apt-get update -qq
@@ -44,7 +93,6 @@ jobs:
       - name: Validate receiver script syntax
         run: bash -n deploy/proofmesh-verifier-deploy.sh
       - name: Run unit tests for pm-verifier-server
-        if: "!(github.event_name == 'workflow_dispatch' && inputs.skip_tests)"
         run: cargo test --locked -p pm-verifier-server
       - name: Build static pm-verifier-server release binary
         env:
@@ -70,7 +118,7 @@ jobs:
           strip --strip-all "$stage/bin/pm-verifier-server"
           file "$stage/bin/pm-verifier-server"
           if ldd "$stage/bin/pm-verifier-server" 2>&1 | grep -q 'libc\.so'; then
-            echo "ERROR: stripped pm-verifier-server unexpectedly linked against glibc" >&2
+            echo "ERROR: stripped pm-verifier-server unexpectedly linked dynamically against glibc" >&2
             exit 1
           fi
           (cd "$stage" && sha256sum bin/pm-verifier-server > bin/pm-verifier-server.sha256)
@@ -85,21 +133,47 @@ jobs:
   deploy:
     needs: [build]
     if: >-
-      github.event_name == 'workflow_dispatch' &&
-      (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'ProofMesh-org/ProofMesh-Verifier'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: prod-deploy
+    env:
+      PROOFMESH_PRODUCTION_ORIGIN: ${{ vars.PROOFMESH_PRODUCTION_ORIGIN }}
     concurrency:
       group: deploy-production-verifier-ssh
       cancel-in-progress: false
     steps:
+      - name: Require production origin
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from urllib.parse import urlsplit
+
+          origin = os.environ.get("PROOFMESH_PRODUCTION_ORIGIN", "")
+          # The public deployment endpoint must be an HTTPS DNS origin.
+          label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+          pattern = rf"https://(?:{label}\.)+{label}(?::[0-9]{{1,5}})?"
+          if not re.fullmatch(pattern, origin):
+              raise SystemExit("Configure the organization Actions variable PROOFMESH_PRODUCTION_ORIGIN with a bare HTTPS origin (no trailing slash, path, query, fragment or credentials)")
+          try:
+              port = urlsplit(origin).port
+              if port == 0:
+                  raise ValueError("port zero")
+          except ValueError:
+              raise SystemExit("PROOFMESH_PRODUCTION_ORIGIN has an invalid port")
+          PY
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: pm-verifier-production-release
           path: ${{ runner.temp }}
-      - name: Deploy production pm-verifier-server archive over SSH
+      - name: Force-deploy production pm-verifier-server archive over SSH
         env:
+          TARGET_SHA: ${{ needs.build.outputs.target_sha }}
+          ENGINE_SHA: ${{ inputs.engine_sha }}
+          CORRELATION_ID: ${{ inputs.correlation_id }}
           PRODUCTION_HOST: ${{ secrets.PRODUCTION_HOST }}
           PRODUCTION_PORT: ${{ secrets.PRODUCTION_PORT }}
           PRODUCTION_USER: ${{ secrets.PRODUCTION_USER }}
@@ -107,6 +181,7 @@ jobs:
           PRODUCTION_SSH_KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
           host="$(printf '%s' "$PRODUCTION_HOST" | tr -d '\r\n')"
           port="$(printf '%s' "${PRODUCTION_PORT:-22}" | tr -d '\r\n')"
           user="$(printf '%s' "$PRODUCTION_USER" | tr -d '\r\n')"
@@ -119,20 +194,28 @@ jobs:
           chmod 644 "$HOME/.ssh/known_hosts"
           trap 'rm -f "$HOME/.ssh/deploy_key"' EXIT
 
+          ssh_opts=(
+            -i "$HOME/.ssh/deploy_key"
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=yes
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts"
+            -o ConnectTimeout=15
+            -o ServerAliveInterval=15
+            -o ServerAliveCountMax=4
+            -o TCPKeepAlive=yes
+            -o Compression=no
+            -p "$port"
+          )
+
+          # Best-effort audit query only; never skips deployment (mandatory force-upgrade).
+          previous_sha="$(ssh "${ssh_opts[@]}" "${user}@${host}" status 2>/dev/null | tr -d '\r\n' || true)"
+          if [[ ! "$previous_sha" =~ ^([0-9a-f]{40}|none)$ ]]; then
+            previous_sha="unknown"
+          fi
+          echo "Force-upgrading pm-verifier-server: ${previous_sha} -> ${TARGET_SHA}"
+
           for attempt in 1 2; do
-            if ssh \
-              -i "$HOME/.ssh/deploy_key" \
-              -o BatchMode=yes \
-              -o StrictHostKeyChecking=yes \
-              -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
-              -o ConnectTimeout=15 \
-              -o ServerAliveInterval=15 \
-              -o ServerAliveCountMax=4 \
-              -o TCPKeepAlive=yes \
-              -o Compression=no \
-              -p "$port" \
-              "${user}@${host}" \
-              "${GITHUB_SHA}" < "$archive"; then
+            if ssh "${ssh_opts[@]}" "${user}@${host}" "${TARGET_SHA}" < "$archive"; then
               break
             fi
             if [ "$attempt" -lt 2 ]; then
@@ -142,12 +225,24 @@ jobs:
               exit 1
             fi
           done
+          {
+            echo "### Production Verifier Force-Upgrade"
+            echo ""
+            echo "- **Trigger**: \`${GITHUB_EVENT_NAME}\`"
+            echo "- **Mode**: \`force-upgrade\` (always deploy and restart)"
+            echo "- **Previous SHA**: \`${previous_sha}\`"
+            echo "- **Deployed SHA**: \`${TARGET_SHA}\`"
+            if [[ -n "$ENGINE_SHA" ]]; then
+              echo "- **ProofMesh Engine SHA**: \`${ENGINE_SHA}\`"
+            fi
+            if [[ -n "$CORRELATION_ID" ]]; then
+              echo "- **Correlation ID**: \`${CORRELATION_ID}\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: External production worker endpoint smoke check
-        env:
-          PRODUCTION_HEALTH_BASE: ${{ vars.PRODUCTION_HEALTH_BASE || 'https://proofmesh.goldbach.tech' }}
         run: |
           set -euo pipefail
-          base="${PRODUCTION_HEALTH_BASE%/}"
+          base="${PROOFMESH_PRODUCTION_ORIGIN}"
           claim_code="$(curl -sS --compressed -o /dev/null -w '%{http_code}' --max-time 15 -X POST "${base}/v1/claim")"
           if [ "$claim_code" != "401" ]; then
             echo "Expected 401 from anonymous POST /v1/claim, got ${claim_code}" >&2

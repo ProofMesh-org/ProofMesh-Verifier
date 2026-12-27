@@ -54,10 +54,23 @@ admissions freeze while active tasks finish safely.
 
 The executor does not set a virtual-address ceiling from physical memory. Lean
 inherits the existing `RLIMIT_AS`. Its `-M` heap setting and the container's
-cgroup memory limit govern physical resource use. Service remains serial and
-uses one slot. Separate Worker processes sharing an unpartitioned cgroup cannot
-share this in-process ledger safely. Assign separate cgroup quotas or split the
-budget explicitly between processes.
+cgroup memory limit govern physical resource use. Separate Worker processes
+sharing an unpartitioned cgroup cannot share this in-process ledger safely.
+Assign separate cgroup quotas or split the budget explicitly between processes.
+
+Service workers can report multiple slots. The legacy claim protocol admits
+one active lease. For resource claims, the server subtracts live leases from
+the current sampled limit. A worker may hold one trusted lease at a time.
+Only the shared `lean4:l1` pool can fill additional slots with drafts.
+
+`GET /v1/stats` reports both worker and pool availability. The configured
+`total_slots` and `max_concurrency` describe ceilings. Use
+`available_trusted_slots` for formal work and `available_draft_slots` for
+drafts. These counts overlap. The combined `available_slots` sums the larger
+of the two counts on each worker. For example, with two admitted slots and one
+trusted lease, an L1 worker has zero trusted and one draft slot free. A
+`lean4:l1-glue` worker has zero of each. Job-specific requirements such as
+imports and submitter identity still apply at claim time.
 
 Personal uses the existing Host claim and completion protocol. If resources
 shrink after a Personal claim but before execution, it leaves the lease

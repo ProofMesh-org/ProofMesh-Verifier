@@ -1,7 +1,7 @@
 //! Local checks in an already isolated, immutable Lean workspace.
 //! This adapter does not provision isolation, grant admission or emit L2 receipts.
-use crate::{guard, probe, LeanProbe, Limits, ProbeOutcome, TrustedBaseline};
-use pm_domain::{lean_guard::strict_lean_tokens, ExecutionClass};
+use crate::{guard, probe, LeanProbe, Limits, ProbeOutcome, SandboxPolicy, TrustedBaseline};
+use pm_verifier_domain::{lean_guard::strict_lean_tokens, ExecutionClass};
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -20,6 +20,8 @@ pub struct Verifier<'a> {
     pub limits: Limits,
     /// Stable path shared by all readers and builders of this Lake workspace.
     pub workspace_lock: &'a Path,
+    /// Subprocess OS isolation policy for compiler and Lake invocations.
+    pub sandbox: SandboxPolicy,
 }
 
 /// Each signature comes from the evaluator and excludes the assignment.
@@ -39,6 +41,7 @@ pub struct Verdict {
     pub diagnostic: String,
     pub lean_error_digest: String,
     pub elapsed: Duration,
+    pub peak_rss_kb: Option<u64>,
 }
 impl Verdict {
     pub fn counts_toward_job_outcome(&self) -> bool {
@@ -124,6 +127,8 @@ pub struct TemplateResult {
     pub execution_class: Option<ExecutionClass>,
     pub diagnostic: String,
     pub lean_error_digest: String,
+    pub elapsed: Duration,
+    pub peak_rss_kb: Option<u64>,
 }
 
 fn mask_placeholders(source: &str) -> String {
@@ -267,12 +272,15 @@ impl Verifier<'_> {
             execution_class: r.execution_class,
             diagnostic: r.diagnostic,
             lean_error_digest: r.lean_error_digest,
+            elapsed: r.elapsed,
+            peak_rss_kb: r.peak_rss_kb,
         }
     }
 
     fn check(&self, module: &Module<'_>, stop: &AtomicBool, mode: Check<'_>) -> Verdict {
         let template = matches!(mode, Check::Template);
         use ExecutionClass::*;
+        crate::reset_thread_peak_rss_kb();
         let start = Instant::now();
         let finish =
             |guard_ok, compiler_checked, class: Option<ExecutionClass>, message: &str| Verdict {
@@ -289,13 +297,14 @@ impl Verifier<'_> {
                     .take(300)
                     .collect(),
                 elapsed: start.elapsed(),
+                peak_rss_kb: crate::take_thread_peak_rss_kb(),
             };
         if stop.load(Ordering::Acquire) {
             return finish(true, false, Some(Transport), "verification cancelled");
         }
+        let standalone_l1 = matches!(mode, Check::Strict) && module.target_module.is_none();
         if (module.signatures.is_empty() && !matches!(mode, Check::Axioms(_)))
-            || module.signatures.len() > 128
-            || module.signatures.iter().any(|s| s.len() > 16384)
+            || !pm_verifier_contract::lean::valid_signature_sizes(module.signatures, standalone_l1)
         {
             return finish(
                 false,
@@ -318,8 +327,8 @@ impl Verifier<'_> {
             return finish(
                 false,
                 false,
-                Some(EnvFault),
-                "global simp normalization requires the legacy executor",
+                Some(LeanDiag),
+                "global @[simp] attribute is not allowed (use @[local simp])",
             );
         }
         let issues = if matches!(mode, Check::Environment) {
@@ -391,7 +400,7 @@ impl Verifier<'_> {
             return finish(
                 false,
                 false,
-                Some(EnvFault),
+                Some(LeanDiag),
                 "unsupported or ambiguous declaration scope",
             );
         };
@@ -426,17 +435,17 @@ impl Verifier<'_> {
             }
             Err(_) => return finish(true, false, Some(EnvFault), "workspace lock unavailable"),
         };
-        let version = match self.baseline.checked_version(self.directory) {
+        let version = match self.baseline.checked_deployed_version(self.directory) {
             Ok(v) => v,
             Err(e) => return finish(true, false, Some(EnvFault), e),
         };
-        let lean_path = match mode {
+        let (lean_path, overlay_root): (Option<&std::ffi::OsStr>, Option<&Path>) = match mode {
             #[cfg(target_os = "linux")]
             Check::Overlay(plan) => match plan.path_for(self) {
-                Some(path) => Some(path),
+                Some(path) => (Some(path), Some(plan.root())),
                 None => return finish(true, false, Some(EnvFault), "overlay evidence mismatch"),
             },
-            _ => None,
+            _ => (None, None),
         };
         let mut limits = self.limits;
         #[cfg(target_os = "linux")]
@@ -453,7 +462,7 @@ impl Verifier<'_> {
                 );
             }
             limits.timeout = limits.timeout.saturating_sub(start.elapsed());
-            match toolkit.check(module, target, limits, stop) {
+            match toolkit.check(module, target, limits, &self.sandbox, stop) {
                 Ok(bytes) => limits.output_bytes = limits.output_bytes.saturating_sub(bytes),
                 Err(class) => {
                     return finish(
@@ -474,7 +483,7 @@ impl Verifier<'_> {
                 );
             }
         }
-        limits.timeout = limits.timeout.saturating_sub(start.elapsed());
+        limits.timeout = self.limits.timeout.saturating_sub(start.elapsed());
         if limits.timeout.is_zero() {
             return finish(
                 true,
@@ -483,6 +492,46 @@ impl Verifier<'_> {
                 "verification deadline exceeded",
             );
         }
+        #[cfg(target_os = "linux")]
+        let use_lean_path_cache = !matches!(mode, Check::Overlay(_) | Check::Preflight(_));
+        #[cfg(not(target_os = "linux"))]
+        let use_lean_path_cache = true;
+        let cached_lean_path = if use_lean_path_cache && lean_path.is_none() {
+            if let Some(lake) = self.lake {
+                match crate::lean_path::resolve(self, lake, limits, stop) {
+                    crate::lean_path::Resolution::Cached(path) => Some(path),
+                    crate::lean_path::Resolution::Unsupported => None,
+                    crate::lean_path::Resolution::EnvFault(msg) => {
+                        return finish(true, false, Some(EnvFault), &msg)
+                    }
+                    crate::lean_path::Resolution::Cancelled => {
+                        return finish(true, false, Some(Transport), "verification cancelled")
+                    }
+                    crate::lean_path::Resolution::ResourceLimit(msg) => {
+                        return finish(true, false, Some(ResourceLimit), msg)
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        limits.timeout = self.limits.timeout.saturating_sub(start.elapsed());
+        if limits.timeout.is_zero() {
+            return finish(
+                true,
+                false,
+                Some(ResourceLimit),
+                "verification deadline exceeded",
+            );
+        }
+        let effective_lean_path = lean_path.or(cached_lean_path.as_deref());
+        let effective_lake = if effective_lean_path.is_some() {
+            None
+        } else {
+            self.lake
+        };
         let request = LeanProbe {
             lean: self.lean,
             directory: self.directory,
@@ -496,6 +545,10 @@ impl Verifier<'_> {
         } else {
             probe::Audit::Strict(&targets)
         };
+        let mut ro_binds = Vec::new();
+        if let Some(root) = overlay_root {
+            ro_binds.push(root);
+        }
         let result = probe::execute_targets(
             &request,
             limits,
@@ -503,8 +556,10 @@ impl Verifier<'_> {
             Some(version),
             audit,
             &frozen_checks,
-            if lean_path.is_some() { None } else { self.lake },
-            lean_path,
+            effective_lake,
+            effective_lean_path,
+            &self.sandbox,
+            &ro_binds,
         );
         if stop.load(Ordering::Acquire) {
             return finish(true, false, Some(Transport), "verification cancelled");
@@ -544,7 +599,7 @@ impl Verifier<'_> {
         stop: &AtomicBool,
     ) -> ProbeOutcome {
         use crate::Termination;
-        use pm_domain::ExecutionClass::*;
+        use pm_verifier_domain::ExecutionClass::*;
         use std::ffi::OsStr;
         let start = Instant::now();
         let fail = |class, message: &str| ProbeOutcome::Failed {
@@ -567,7 +622,7 @@ impl Verifier<'_> {
             Ok(Err(_)) => return fail(ResourceLimit, "workspace lock deadline exceeded"),
             Err(_) => return fail(EnvFault, "workspace lock unavailable"),
         };
-        let version = match self.baseline.checked_version(self.directory) {
+        let version = match self.baseline.checked_deployed_version(self.directory) {
             Ok(v) => v,
             Err(e) => return fail(EnvFault, e),
         };
@@ -612,7 +667,25 @@ impl Verifier<'_> {
                 return fail(ResourceLimit, "module build budget exceeded");
             }
             let argv: Vec<_> = args.iter().map(OsStr::new).collect();
-            let Ok(out) = crate::run(lake, &argv, self.directory, b"", remaining, stop) else {
+            let writable: &[&Path] = if args[0] == "build" {
+                &[self.directory]
+            } else {
+                &[]
+            };
+            let Ok(out) = crate::run_with_options(
+                lake,
+                &argv,
+                self.directory,
+                b"",
+                &crate::RunOptions {
+                    limits: remaining,
+                    sandbox: &self.sandbox,
+                    readonly_stdin: false,
+                    writable_binds: writable,
+                    ro_binds: &[],
+                },
+                stop,
+            ) else {
                 return fail(EnvFault, "Lake unavailable");
             };
             remaining.output_bytes -= out.diagnostic.len();
@@ -634,6 +707,7 @@ impl Verifier<'_> {
                 return fail(EnvFault, "Lake toolchain mismatch");
             }
         }
+        crate::lean_path::invalidate_directory(self.directory);
         let object = self
             .directory
             .join(".lake/build/lib/lean")
@@ -645,7 +719,7 @@ impl Verifier<'_> {
         if !object
             .symlink_metadata()
             .is_ok_and(|m| m.is_file() && m.len() > 0)
-            || self.baseline.checked_version(self.directory) != Ok(version)
+            || self.baseline.checked_deployed_version(self.directory) != Ok(version)
             || !matches_source()
         {
             return fail(EnvFault, "missing module object or changed baseline");

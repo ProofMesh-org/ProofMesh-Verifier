@@ -2,14 +2,85 @@
 //! address-space limit from these physical memory estimates.
 use crate::capacity::{sample_memory, MemorySample, ResourceBudget, ResourceNeed};
 use crate::settings::effective_cpu_millis;
-use std::{fs, io, path::Path};
+use std::{env, fs, io, path::Path};
+
+pub const DEFAULT_MAX_CONCURRENCY: u16 = 4;
+pub const MAX_CONCURRENCY_LIMIT: u16 = 64;
+const MATHLIB_MEMORY_MB: u32 = 8_192;
+
+/// Parse the operator concurrency limit once per budget sample. Invalid values
+/// are rejected by the Worker configuration loader and conservatively collapse
+/// direct callers to one slot through `sample_budget`.
+pub fn max_concurrency_limit() -> Result<u16, &'static str> {
+    let Some(raw) = env::var_os("PM_VERIFY_MAX_CONCURRENCY") else {
+        return Ok(DEFAULT_MAX_CONCURRENCY);
+    };
+    let raw = raw
+        .into_string()
+        .map_err(|_| "PM_VERIFY_MAX_CONCURRENCY must be valid UTF-8")?;
+    let value = raw
+        .parse::<u16>()
+        .map_err(|_| "invalid PM_VERIFY_MAX_CONCURRENCY")?;
+    if !(1..=MAX_CONCURRENCY_LIMIT).contains(&value) {
+        return Err("PM_VERIFY_MAX_CONCURRENCY out of allowed range [1, 64]");
+    }
+    Ok(value)
+}
+
+/// Calculate conservative slots from the Mathlib cold-start estimate. The
+/// 15% host headroom is shared with `slot_heap_mib`, so a 16 GiB node running
+/// an 8 GiB Mathlib job remains a one-slot worker.
+pub fn calculate_slots(
+    total_memory_bytes: Option<u64>,
+    cpu_millis: u64,
+    lean_threads: u16,
+    max_concurrency: u16,
+) -> u16 {
+    let lean = lean_need(lean_threads.max(1), MATHLIB_MEMORY_MB, cpu_millis.max(1));
+    let memory_slots = total_memory_bytes
+        .map(|total| total.saturating_mul(85) / 100 / lean.memory_bytes)
+        .unwrap_or(1);
+    let cpu_slots = cpu_millis / lean.cpu_millis.max(1);
+    memory_slots
+        .min(cpu_slots)
+        .clamp(1, u64::from(max_concurrency)) as u16
+}
 
 pub fn sample_budget(proc: &Path, cgroups: &Path) -> (ResourceBudget, MemorySample) {
+    sample_budget_with_threads(proc, cgroups, 1)
+}
+
+pub fn sample_budget_with_threads(
+    proc: &Path,
+    cgroups: &Path,
+    lean_threads: u16,
+) -> (ResourceBudget, MemorySample) {
+    sample_budget_with_limit(
+        proc,
+        cgroups,
+        lean_threads,
+        max_concurrency_limit().unwrap_or(1),
+    )
+}
+
+/// Sample dynamic resources against the operator limit captured at startup.
+pub fn sample_budget_with_limit(
+    proc: &Path,
+    cgroups: &Path,
+    lean_threads: u16,
+    max_concurrency: u16,
+) -> (ResourceBudget, MemorySample) {
     let memory = sample_memory(proc, cgroups);
+    let cpu_millis = cpu_budget(proc, cgroups).unwrap_or(0);
     let budget = ResourceBudget {
-        cpu_millis: cpu_budget(proc, cgroups).unwrap_or(0),
+        cpu_millis,
         memory_bytes: memory.total_bytes.unwrap_or(0),
-        slots: 1,
+        slots: calculate_slots(
+            memory.available_bytes.or(memory.total_bytes),
+            cpu_millis,
+            lean_threads,
+            max_concurrency,
+        ),
     };
     (budget, memory)
 }
@@ -149,5 +220,20 @@ mod tests {
         fs::write(groups.join("cpu/cpu.cfs_period_us"), "100000").unwrap();
         fs::write(proc.join("self/cgroup"), "2:cpu,cpuacct:/host/container\n").unwrap();
         assert_eq!(sample_budget(&proc, &groups).0.cpu_millis, 250);
+    }
+
+    #[test]
+    fn slots_follow_memory_and_cpu_with_safe_cap() {
+        let sixteen_gib = 16 * (1 << 30);
+        let sixty_four_gib = 64 * (1 << 30);
+        assert_eq!(
+            calculate_slots(Some(sixteen_gib), 16_000, 1, DEFAULT_MAX_CONCURRENCY),
+            1
+        );
+        assert_eq!(
+            calculate_slots(Some(sixty_four_gib), 16_000, 1, DEFAULT_MAX_CONCURRENCY),
+            4
+        );
+        assert_eq!(calculate_slots(Some(sixty_four_gib), 16_000, 1, 1), 1);
     }
 }

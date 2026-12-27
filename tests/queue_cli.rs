@@ -114,6 +114,49 @@ fn stdin_preview_and_strict_cli_error_handling() {
 }
 
 #[test]
+fn indexed_reader_observes_another_process_enqueue_and_claim() {
+    use pm_verifier_contract::queue::{JobState, QueueError, QueueStore};
+
+    let dir = TempDir::new("index");
+    let sd = dir.path.to_str().unwrap();
+    let store = QueueStore::in_state_dir(&dir.path);
+    let id = "draft-legacy";
+    assert!(matches!(
+        store.read_status(id, Ok),
+        Err(QueueError::UnknownJob(_))
+    ));
+    parse_stdout_json(&run_cli(
+        &["enqueue", "--state-dir", sd],
+        Some(&make_request_json(id, "lean4:l1")),
+    ));
+    assert!(store.claim_may_change(10));
+    assert_eq!(store.read_status(id, Ok).unwrap().state, JobState::Queued);
+    parse_stdout_json(&run_cli(
+        &[
+            "claim",
+            "--state-dir",
+            sd,
+            "--worker",
+            "w1",
+            "--now",
+            "10",
+            "--ttl",
+            "30",
+        ],
+        None,
+    ));
+    for reader in [store, QueueStore::in_state_dir(&dir.path)] {
+        assert_eq!(reader.active_count_for_worker("w1", || 39).unwrap(), 1);
+        assert_eq!(reader.active_count_for_worker("w2", || 39).unwrap(), 0);
+        assert_eq!(reader.read_status(id, Ok).unwrap().state, JobState::Leased);
+        #[cfg(unix)]
+        assert!(!reader.claim_may_change(39));
+        assert!(reader.claim_may_change(40));
+        assert_eq!(reader.active_count_for_worker("w1", || 40).unwrap(), 0);
+    }
+}
+
+#[test]
 fn trusted_executor_is_process_local_and_never_persisted() {
     let dir = TempDir::new("trust-local");
     let sd = dir.path.to_str().unwrap();

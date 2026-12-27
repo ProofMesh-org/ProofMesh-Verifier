@@ -17,42 +17,14 @@ fn ascii_ident(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-/// Default `visible_source` semantics: mask nested and line comments, keeping
-/// newlines and Unicode character positions. The import guard deliberately
-/// uses the comment-only mode, including when looking at literal text.
+/// Canonical Lean 4 comment masker (`Basic.lean:578-585`), delegated to
+/// `pm_verifier_contract::lean`. Preserves newlines and exact UTF-8 byte offsets.
 pub(crate) fn mask_comments(source: &str) -> Option<String> {
-    let mut visible = String::with_capacity(source.len());
-    let mut chars = source.chars().peekable();
-    let mut depth = 0;
-    let mut line_comment = false;
-    while let Some(c) = chars.next() {
-        if c == '\n' {
-            visible.push('\n');
-            line_comment = false;
-        } else if line_comment {
-            visible.push(' ');
-        } else if c == '/' && chars.peek() == Some(&'-') {
-            chars.next();
-            depth += 1;
-            visible.push_str("  ");
-        } else if c == '-' && chars.peek() == Some(&'/') {
-            if depth == 0 {
-                return None;
-            }
-            chars.next();
-            depth -= 1;
-            visible.push_str("  ");
-        } else if depth != 0 {
-            visible.push(' ');
-        } else if c == '-' && chars.peek() == Some(&'-') {
-            chars.next();
-            line_comment = true;
-            visible.push_str("  ");
-        } else {
-            visible.push(c);
-        }
-    }
-    (depth == 0).then_some(visible)
+    pm_verifier_contract::lean::mask_comments(source)
+}
+
+pub(crate) fn mask_comments_with_line_depths(source: &str) -> Option<(String, Vec<usize>)> {
+    pm_verifier_contract::lean::mask_comments_with_line_depths(source)
 }
 
 fn import_line(line: &str) -> Option<&str> {
@@ -79,17 +51,20 @@ fn contains_import(line: &str) -> bool {
     })
 }
 
-fn base_import(name: &str) -> bool {
-    matches!(name, "Mathlib" | "Main" | "Statements")
-        || ["Mathlib.", "Lib.", "New."]
-            .iter()
-            .any(|p| name.starts_with(p))
+fn import_permitted(name: &str, allowed: &BTreeSet<String>) -> bool {
+    allowed.contains(name)
+        || (allowed.contains("Mathlib") && name.starts_with("Mathlib."))
+        || ((allowed.contains("Main") || allowed.contains("Statements"))
+            && (name.starts_with("Lib.") || name.starts_with("New.")))
+        || (allowed.contains("ResearchSupport.GRH")
+            && name.starts_with("ResearchSupport.GRHSource."))
 }
 
 /// Match the prefix of Python `check_lean_source(..., single_file=True)`
 /// through its last import diagnostic. `None` disables the allowlist, as in
-/// Python; an empty allowlist permits only baseline modules. Community limits
-/// apply in both cases. An invalid limit is a caller configuration error.
+/// Python; an explicit `Some(allowed)` enforces a strict allowlist with zero
+/// implicit baseline exemptions. Community limits apply in both cases. An
+/// invalid limit is a caller configuration error.
 pub fn check_import_header(
     source: &str,
     allowed: Option<&BTreeSet<String>>,
@@ -153,10 +128,7 @@ pub fn check_import_header(
             };
             result.imports.push(name.to_owned());
             if let Some(allowed) = allowed {
-                let listed = allowed.contains(name)
-                    || (allowed.contains("ResearchSupport.GRH")
-                        && name.starts_with("ResearchSupport.GRHSource."));
-                if Some(name) == target || (!base_import(name) && !listed) {
+                if Some(name) == target || !import_permitted(name, allowed) {
                     result
                         .errors
                         .push(format!("line {}: import {name} is not allowed", idx + 1));

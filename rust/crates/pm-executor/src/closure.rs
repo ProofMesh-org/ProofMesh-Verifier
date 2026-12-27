@@ -3,7 +3,7 @@ use crate::{
     guard, overlay,
     verification::{Module, Verdict, Verifier},
 };
-use pm_domain::lean_guard::strict_lean_tokens;
+use pm_verifier_domain::lean_guard::strict_lean_tokens;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};

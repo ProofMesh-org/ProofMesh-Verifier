@@ -1,6 +1,15 @@
 use super::*;
 use std::sync::mpsc;
 
+#[path = "capacity_keepalive_tests.rs"]
+mod capacity_keepalive_tests;
+#[path = "completion_compat.rs"]
+mod completion_compat;
+#[path = "failover_tests.rs"]
+mod failover_tests;
+#[path = "probe_422_tests.rs"]
+mod probe_422_tests;
+
 /// Change the sampled host *after* receiving the HTTP long poll. The first
 /// lease must be returned without a receipt, then three spaced samples must
 /// precede the next claim. The listener also bounds a broken busy loop.
@@ -157,7 +166,8 @@ fn paused_once_and_failed_writes_never_leak_a_reservation() {
             "paused" => assert_eq!(result, Ok(TickOutcome::Paused)),
             "bad_ack" => assert_eq!(result, Err(ServiceError::Decode("lease transition"))),
             "idle" => assert_eq!(result, Ok(TickOutcome::Idle)),
-            _ => assert_eq!(result, Err(ServiceError::Transport)),
+            "start" => assert_eq!(result, Err(ServiceError::Transport)),
+            _ => assert_eq!(result, Err(ServiceError::Disconnected)),
         }
         join_test_http(server);
         assert_eq!(cfg.ledger.used(), (0, 0, 0));
@@ -253,33 +263,33 @@ fn corrected_local_plan_can_start_under_the_same_capacity_id() {
 
 fn write_sleep_runner_plan(
     root: &std::path::Path,
-    request: &Request,
+    request: &mut Request,
     sleep_secs: u64,
     write_pid_to: Option<&std::path::Path>,
 ) {
+    let job_json = sample_runner_job_json(&request.request_id, 256, 1.0, 30, 16_384);
+    request.content_sha256 = hex::encode(Sha256::digest(job_json.as_bytes()));
     let input_file = root.join("input.json");
-    fs::write(&input_file, b"{}").unwrap();
-    let digest = "a".repeat(64);
-    let result_json = format!(
-        "{{\"schema_version\":1,\"request_id\":\"{}\",\"config_sha256\":\"{digest}\",\"result_sha256\":\"{digest}\",\"outcome\":\"passed\"}}",
-        request.request_id
-    );
+    fs::write(&input_file, job_json.as_bytes()).unwrap();
+    let result_json =
+        canonical_runner_result_json(&request.request_id, "passed", true, None, true, "ok");
     let script = root.join("sleep-runner.sh");
+    let parse_out = "out=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --out) out=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\n";
     let body = match write_pid_to {
         Some(pid_file) => format!(
-            "#!/bin/sh\n/bin/sleep {sleep_secs} &\nchild=$!\necho $child > {}\nwait $child\nprintf '%s\\n' '{}'\n",
+            "#!/bin/sh\n{parse_out}/bin/sleep {sleep_secs} &\nchild=$!\necho $child > {}\nwait $child\nprintf '%s\\n' '{}' > \"$out\"\n",
             pid_file.display(),
             result_json
         ),
         None => format!(
-            "#!/bin/sh\n/bin/sleep {sleep_secs}\nprintf '%s\\n' '{}'\n",
+            "#!/bin/sh\n{parse_out}/bin/sleep {sleep_secs}\nprintf '%s\\n' '{}' > \"$out\"\n",
             result_json
         ),
     };
     fs::write(&script, body).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let plan = json!({
-        "request": request,
+        "request": &*request,
         "program": script,
         "args": [],
         "input_file": input_file,
@@ -581,8 +591,8 @@ fn drain_ambiguous_start_never_declines() {
 #[test]
 fn drain_1st_sigterm_finishes_active_job_and_submits_receipt() {
     let dir = tempfile::tempdir().unwrap();
-    let request = sample_req("lab725:holdout-check", b"{}");
-    write_sleep_runner_plan(dir.path(), &request, 2, None);
+    let mut request = sample_req("lab725:holdout-check", b"{}");
+    write_sleep_runner_plan(dir.path(), &mut request, 2, None);
     let allowlist = BTreeSet::from([fs::canonicalize(dir.path().join("sleep-runner.sh")).unwrap()]);
     let mut cfg = test_cfg(
         dir.path().to_owned(),
@@ -598,14 +608,34 @@ fn drain_1st_sigterm_finishes_active_job_and_submits_receipt() {
     let lease = sample_lease(&request, 220);
     let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
     let drain_trigger = shutdown.clone();
+    let (done_tx, done_rx) = mpsc::channel();
     let server = thread::spawn(move || {
         let _on_failure = StopOnServerPanic(drain_trigger.clone());
         let mut renew_count = 0usize;
         let mut completed = None;
         let mut saw_draining = false;
+        let mut claim_count = 0usize;
+        let mut lease1_start_count = 0usize;
+        let mut non_lease1_start_count = 0usize;
+        let mut non_lease1_complete_count = 0usize;
+        let mut unexpected_paths = Vec::new();
+        let mut released = false;
+        let deadline = Instant::now() + TEST_HTTP_LIMIT;
         listener.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
+        loop {
+            if !released {
+                match done_rx.recv_timeout(Duration::from_millis(2)) {
+                    Ok(()) => released = true,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        released = true;
+                    }
+                }
+            }
+            assert!(
+                released || Instant::now() < deadline,
+                "HTTP fixture was not released within TEST_HTTP_LIMIT after run_loop"
+            );
             match listener.accept() {
                 Ok((stream, _)) => {
                     let (path, bytes, mut stream) = read_http_req(stream);
@@ -614,22 +644,34 @@ fn drain_1st_sigterm_finishes_active_job_and_submits_receipt() {
                             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                             if body["available_slots"] == 0 && body["reason"] == "draining" {
                                 saw_draining = true;
-                                write_http_json(&mut stream, "200 OK", &resource_ack());
-                                break;
                             }
                             write_http_json(&mut stream, "200 OK", &resource_ack());
                         }
                         "/v1/resource-claim" => {
-                            write_http_json(
-                                &mut stream,
-                                "200 OK",
-                                &json!({"request": request, "lease": lease}),
-                            );
+                            claim_count += 1;
+                            if claim_count == 1 {
+                                write_http_json(
+                                    &mut stream,
+                                    "200 OK",
+                                    &json!({"request": request, "lease": lease}),
+                                );
+                            } else {
+                                // Never hand out another lease; record and return empty.
+                                write_http_json(&mut stream, "200 OK", &serde_json::Value::Null);
+                            }
                         }
                         "/v1/start" => {
+                            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                            if body["lease_id"] == json!(lease.lease_id) {
+                                lease1_start_count += 1;
+                            } else {
+                                non_lease1_start_count += 1;
+                            }
                             write_http_json(&mut stream, "200 OK", &json!({"status": "started"}));
-                            // Trigger 1st SIGTERM drain while the job is running.
-                            drain_trigger.request_drain();
+                            // Trigger 1st SIGTERM drain while lease1 is running.
+                            if lease1_start_count == 1 && non_lease1_start_count == 0 {
+                                drain_trigger.request_drain();
+                            }
                         }
                         "/v1/renew" => {
                             renew_count += 1;
@@ -643,31 +685,81 @@ fn drain_1st_sigterm_finishes_active_job_and_submits_receipt() {
                         }
                         "/v1/complete" => {
                             let receipt: Receipt = serde_json::from_slice(&bytes).unwrap();
-                            completed = Some(receipt.outcome);
+                            if receipt.lease_id == lease.lease_id {
+                                completed = Some(receipt.outcome);
+                            } else {
+                                non_lease1_complete_count += 1;
+                            }
                             write_http_json(
                                 &mut stream,
                                 "200 OK",
                                 &json!({"status": "completed", "receipt": receipt}),
                             );
                         }
-                        other => panic!("unexpected {other}"),
+                        other => {
+                            unexpected_paths.push(other.to_owned());
+                            write_http_json(&mut stream, "200 OK", &json!({"status": "ok"}));
+                        }
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5))
+                    if released {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(2));
                 }
                 Err(e) => panic!("{e}"),
             }
         }
         assert!(saw_draining, "missing draining capacity report");
-        (renew_count, completed)
+        (
+            renew_count,
+            completed,
+            claim_count,
+            lease1_start_count,
+            non_lease1_start_count,
+            non_lease1_complete_count,
+            unexpected_paths,
+        )
     });
     let client = loopback_test_client(Duration::from_secs(5));
     let renew_client = build_renew_client(&cfg.base).unwrap();
-    assert_eq!(run_loop(&client, &renew_client, &cfg, &shutdown), Ok(()));
-    let (renew_count, completed) = join_test_http(server);
+    let run_result = run_loop(&client, &renew_client, &cfg, &shutdown);
+    // Observe the entire run_loop tail (post-complete and final draining report).
+    let _ = done_tx.send(());
+    drop(done_tx);
+    let (
+        renew_count,
+        completed,
+        claim_count,
+        lease1_start_count,
+        non_lease1_start_count,
+        non_lease1_complete_count,
+        unexpected_paths,
+    ) = join_test_http(server);
+    assert_eq!(run_result, Ok(()));
     assert!(renew_count >= 1, "renewer must keep renewing during drain");
     assert_eq!(completed, Some(Outcome::Passed));
+    assert_eq!(
+        claim_count, 1,
+        "draining worker must issue exactly one resource claim over run_loop"
+    );
+    assert_eq!(
+        lease1_start_count, 1,
+        "lease1 must be started exactly once and never re-started"
+    );
+    assert_eq!(
+        non_lease1_start_count, 0,
+        "no second or non-lease1 start may be sent during drain"
+    );
+    assert_eq!(
+        non_lease1_complete_count, 0,
+        "no receipt for a non-lease1 lease may be submitted during drain"
+    );
+    assert!(
+        unexpected_paths.is_empty(),
+        "unexpected requests during drain observation window: {unexpected_paths:?}"
+    );
     assert_eq!(cfg.ledger.used(), (0, 0, 0));
 }
 
@@ -712,8 +804,8 @@ fn drain_2nd_sigterm_or_timeout_cancels_and_reaps_without_false_receipt() {
     for mode in ["second_sigterm", "timeout"] {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("child.pid");
-        let request = sample_req("lab725:holdout-check", b"{}");
-        write_sleep_runner_plan(dir.path(), &request, 15, Some(&pid_file));
+        let mut request = sample_req("lab725:holdout-check", b"{}");
+        write_sleep_runner_plan(dir.path(), &mut request, 15, Some(&pid_file));
         let allowlist =
             BTreeSet::from([fs::canonicalize(dir.path().join("sleep-runner.sh")).unwrap()]);
         let mut cfg = test_cfg(
@@ -819,17 +911,8 @@ fn accept_test_request_until(
     deadline: Instant,
     phase: &str,
 ) -> (String, Vec<u8>, std::net::TcpStream) {
-    listener.set_nonblocking(true).unwrap();
-    loop {
-        assert!(Instant::now() < deadline, "timed out waiting for {phase}");
-        match listener.accept() {
-            Ok((stream, _)) => return read_http_req(stream),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => panic!("{e}"),
-        }
-    }
+    let (path, body, _, stream) = accept_test_request_headers_until(listener, deadline, phase);
+    (path, body, stream)
 }
 
 fn expect_http(listener: &TcpListener, path: &str) -> std::net::TcpStream {
@@ -991,8 +1074,8 @@ fn renew_409_and_401_before_complete_cancel_execution() {
         ("401 Unauthorized", ServiceError::Unauthorized),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let request = sample_req("lab725:holdout-check", b"{}");
-        write_sleep_runner_plan(dir.path(), &request, 10, None);
+        let mut request = sample_req("lab725:holdout-check", b"{}");
+        write_sleep_runner_plan(dir.path(), &mut request, 10, None);
         let allowlist =
             BTreeSet::from([fs::canonicalize(dir.path().join("sleep-runner.sh")).unwrap()]);
         let mut cfg = test_cfg(
@@ -1332,8 +1415,8 @@ fn complete_stall_interrupts_immediately_on_second_sigterm_force_stop() {
 #[test]
 fn force_stop_detaches_stalled_renewer_within_bounded_grace() {
     let dir = tempfile::tempdir().unwrap();
-    let request = sample_req("lab725:holdout-check", b"{}");
-    write_sleep_runner_plan(dir.path(), &request, 10, None);
+    let mut request = sample_req("lab725:holdout-check", b"{}");
+    write_sleep_runner_plan(dir.path(), &mut request, 10, None);
     let allowlist = BTreeSet::from([fs::canonicalize(dir.path().join("sleep-runner.sh")).unwrap()]);
     let mut cfg = test_cfg(
         dir.path().to_owned(),
@@ -1595,52 +1678,6 @@ fn gateway_502_on_start_never_declines_and_never_leaks_reservation() {
 }
 
 #[test]
-fn gateway_502_across_capacity_claim_and_complete_never_leaks_reservation() {
-    for stage in ["capacity", "claim", "complete"] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = test_cfg(dir.path().to_owned(), None, None, None);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        cfg.base = format!("http://{}/", listener.local_addr().unwrap())
-            .parse()
-            .unwrap();
-        let server = thread::spawn(move || {
-            let mut stream = expect_http(&listener, "/v1/capacity");
-            if stage == "capacity" {
-                write_http_gateway_502(&mut stream);
-                return;
-            }
-            write_http_json(&mut stream, "200 OK", &resource_ack());
-
-            let mut stream = expect_http(&listener, "/v1/resource-claim");
-            if stage == "claim" {
-                write_http_gateway_502(&mut stream);
-                return;
-            }
-            let request = sample_req("lab725:holdout-check", b"{}");
-            let lease = sample_lease(&request, 220);
-            write_http_json(
-                &mut stream,
-                "200 OK",
-                &json!({"request": request, "lease": lease}),
-            );
-
-            let mut stream = expect_http(&listener, "/v1/start");
-            write_http_json(&mut stream, "200 OK", &json!({"status": "started"}));
-
-            let mut stream = expect_http(&listener, "/v1/complete");
-            write_http_gateway_502(&mut stream);
-        });
-        let client = loopback_test_client(Duration::from_secs(5));
-        let renew_client = build_renew_client(&cfg.base).unwrap();
-        let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
-        let result = tick(&client, &renew_client, &cfg, &shutdown, false);
-        assert_eq!(result, Err(ServiceError::HttpStatus(502)), "stage={stage}");
-        join_test_http(server);
-        assert_eq!(cfg.ledger.used(), (0, 0, 0), "stage={stage}");
-    }
-}
-
-#[test]
 fn stalled_draining_capacity_body_respects_short_drain_timeout() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_cfg(dir.path().to_owned(), None, None, None);
@@ -1787,8 +1824,8 @@ fn stalled_payload_body_interrupts_on_force_stop() {
 #[test]
 fn stalled_renew_body_interrupts_and_cancels_active_job_on_force_stop() {
     let dir = tempfile::tempdir().unwrap();
-    let request = sample_req("lab725:holdout-check", b"{}");
-    write_sleep_runner_plan(dir.path(), &request, 10, None);
+    let mut request = sample_req("lab725:holdout-check", b"{}");
+    write_sleep_runner_plan(dir.path(), &mut request, 10, None);
     let allowlist = BTreeSet::from([fs::canonicalize(dir.path().join("sleep-runner.sh")).unwrap()]);
     let lease = sample_lease(&request, 220);
     let mut cfg = test_cfg(
@@ -1967,7 +2004,7 @@ case "$source" in
     echo "'goal' does not depend on any axioms"
     ;;
   *)
-    if [ -e lost ]; then echo '<stdin>:1:1: error: missing module'; exit 1; fi
+    if [ -e lost ] && echo "$source" | grep -q "import Toy.Base"; then echo '<stdin>:1:1: error: missing module'; exit 1; fi
     echo "'proofMeshSelfcheck' does not depend on any axioms"
     ;;
 esac
@@ -2002,13 +2039,19 @@ fn source_env_fault_preserves_verified_modules_while_probe_failure_withdraws() {
     cfg.verified_modules =
         std::sync::Mutex::new(BTreeSet::from(["Toy.Base".into(), "Other.Base".into()]));
 
-    let simp_source = "import Toy.Base\n-- @[simp]\ntheorem goal : True := by trivial\n";
-    let mut req1 = sample_req("lean4:l1", simp_source.as_bytes());
-    req1.request_id = "req-simp-env".into();
+    let dup_sig_source = "import Toy.Base\ntheorem goal : True := by trivial\n";
+    let mut req1 = sample_req("lean4:l1", dup_sig_source.as_bytes());
+    req1.request_id = "req-dup-sig-env".into();
     req1.environment_id = "lean436".into();
     let lease1 = sample_lease(&req1, 220);
 
-    let ok_source = "import Toy.Base\ntheorem goal : True := by trivial\n";
+    let simp_source = "import Toy.Base\n-- @[simp]\ntheorem goal : True := by trivial\n";
+    let mut req_simp = sample_req("lean4:l1", simp_source.as_bytes());
+    req_simp.request_id = "req-simp-diag".into();
+    req_simp.environment_id = "lean436".into();
+    let lease_simp = sample_lease(&req_simp, 220);
+
+    let ok_source = "import Other.Base\nimport Toy.Base\ntheorem goal : True := by trivial\n";
     let mut req2 = sample_req("lean4:l1", ok_source.as_bytes());
     req2.request_id = "req-lost-module".into();
     req2.environment_id = "lean436".into();
@@ -2019,11 +2062,34 @@ fn source_env_fault_preserves_verified_modules_while_probe_failure_withdraws() {
         .parse()
         .unwrap();
     let r1 = req1.clone();
+    let rs = req_simp.clone();
     let r2 = req2.clone();
     let server = thread::spawn(move || {
-        for (req, lease, source, expected_header) in [
-            (r1, lease1, simp_source, "Other.Base,Toy.Base"),
-            (r2, lease2, ok_source, "Other.Base,Toy.Base"),
+        for (req, lease, source, sigs, expected_outcome, expected_class) in [
+            (
+                r1,
+                lease1,
+                dup_sig_source,
+                vec!["theorem goal : True", "theorem goal : True"],
+                Outcome::InfraFault,
+                Some(FailureClass::Environment),
+            ),
+            (
+                rs,
+                lease_simp,
+                simp_source,
+                vec!["theorem goal : True"],
+                Outcome::Failed,
+                Some(FailureClass::ProofRejected),
+            ),
+            (
+                r2,
+                lease2,
+                ok_source,
+                vec!["theorem goal : True"],
+                Outcome::InfraFault,
+                Some(FailureClass::Environment),
+            ),
         ] {
             let mut stream = expect_http(&listener, "/v1/capacity");
             write_http_json(&mut stream, "200 OK", &resource_ack());
@@ -2035,13 +2101,18 @@ fn source_env_fault_preserves_verified_modules_while_probe_failure_withdraws() {
             assert_eq!(path, "/v1/resource-claim");
             assert_eq!(
                 headers.get("x-pm-lean-modules").map(String::as_str),
-                Some(expected_header)
+                Some("Other.Base,Toy.Base")
             );
             write_http_json(
                 &mut stream,
                 "200 OK",
                 &json!({"request": req, "lease": lease}),
             );
+            let modules = if source == ok_source {
+                vec!["Other.Base", "Toy.Base"]
+            } else {
+                vec!["Toy.Base"]
+            };
             let mut stream = expect_http(&listener, "/v1/payload");
             write_http_json(
                 &mut stream,
@@ -2049,9 +2120,9 @@ fn source_env_fault_preserves_verified_modules_while_probe_failure_withdraws() {
                 &json!({
                     "request": req,
                     "source": source,
-                    "signatures": ["theorem goal : True"],
-                    "allowed_imports": ["Toy.Base"],
-                    "required_modules": ["Toy.Base"]
+                    "signatures": sigs,
+                    "allowed_imports": modules,
+                    "required_modules": modules
                 }),
             );
             let mut stream = expect_http(&listener, "/v1/start");
@@ -2060,11 +2131,11 @@ fn source_env_fault_preserves_verified_modules_while_probe_failure_withdraws() {
                 accept_test_request_until(&listener, Instant::now() + TEST_HTTP_LIMIT, "complete");
             assert_eq!(path, "/v1/complete");
             let receipt: Receipt = serde_json::from_slice(&body).unwrap();
-            assert_eq!(receipt.outcome, Outcome::InfraFault);
-            assert_eq!(receipt.failure_class, Some(FailureClass::Environment));
+            assert_eq!(receipt.outcome, expected_outcome);
+            assert_eq!(receipt.failure_class, expected_class);
             write_http_json(&mut stream, "200 OK", &json!({"status": "completed"}));
         }
-        // Third tick after module probe failure must advertise only Other.Base.
+        // Fourth tick after module probe failure must advertise only Other.Base.
         let mut stream = expect_http(&listener, "/v1/capacity");
         write_http_json(&mut stream, "200 OK", &resource_ack());
         let (path, _, headers, mut stream) = accept_test_request_headers_until(
@@ -2083,6 +2154,16 @@ fn source_env_fault_preserves_verified_modules_while_probe_failure_withdraws() {
     let client = loopback_test_client(Duration::from_secs(5));
     let renew_client = build_renew_client(&cfg.base).unwrap();
     let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
+    // 1. Pre-compiler guard EnvFault preserves verified modules.
+    assert_eq!(
+        tick(&client, &renew_client, &cfg, &shutdown, false),
+        Ok(TickOutcome::Processed)
+    );
+    assert_eq!(
+        *cfg.verified_modules.lock().unwrap(),
+        BTreeSet::from(["Other.Base".into(), "Toy.Base".into()])
+    );
+    // 2. `@[simp]` ProofRejected preserves verified modules.
     assert_eq!(
         tick(&client, &renew_client, &cfg, &shutdown, false),
         Ok(TickOutcome::Processed)
@@ -2092,6 +2173,7 @@ fn source_env_fault_preserves_verified_modules_while_probe_failure_withdraws() {
         BTreeSet::from(["Other.Base".into(), "Toy.Base".into()])
     );
 
+    // 3. Lost module probe failure withdraws only Toy.Base.
     fs::write(root.join("lost"), "").unwrap();
     assert_eq!(
         tick(&client, &renew_client, &cfg, &shutdown, false),
@@ -2110,23 +2192,38 @@ fn source_env_fault_preserves_verified_modules_while_probe_failure_withdraws() {
 
 #[test]
 fn module_measurement_retries_after_temporary_dynamic_memory_shortage() {
+    assert_measurement_recovers(false);
+}
+
+#[test]
+fn module_measurement_retries_after_temporary_cpu_quota_shortage() {
+    assert_measurement_recovers(true);
+}
+
+fn assert_measurement_recovers(cpu: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let local = setup_stub_lean_workspace(root);
     let mut cfg = test_cfg(root.to_owned(), Some("lean4:l1"), Some("lean436"), None);
     cfg.plans = None;
     cfg.local_lean = Some(local);
-    cfg.configured_modules = BTreeSet::from(["Init".into(), "Mathlib".into()]);
-    cfg.modules_measured = AtomicBool::new(false);
+    cfg.pending_modules = std::sync::Mutex::new(vec!["Init".into(), "Mathlib".into()]);
     // 4 GiB available passes the 3 GiB floor & 1 GiB minimum reservation, but fails Mathlib probe.
-    set_available(root, 4);
+    if cpu {
+        let lean = cfg.local_lean.as_mut().unwrap();
+        lean.threads = 2;
+        lean.threads_explicit = true;
+        fs::write(root.join("groups/cpu.max"), "100000 100000").unwrap();
+    } else {
+        set_available(root, 4);
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     cfg.base = format!("http://{}/", listener.local_addr().unwrap())
         .parse()
         .unwrap();
     let server = thread::spawn(move || {
-        // Tick 1: dynamic memory shortage pauses without claiming or completing measurement.
+        // Tick 1: resource shortage pauses without claiming or completing measurement.
         let (path, body, mut stream) = accept_test_request_until(
             &listener,
             Instant::now() + TEST_HTTP_LIMIT,
@@ -2137,7 +2234,7 @@ fn module_measurement_retries_after_temporary_dynamic_memory_shortage() {
         assert_eq!(report["available_slots"], 0);
         write_http_json(&mut stream, "200 OK", &resource_ack());
 
-        // Tick 2: memory recovers, both Init and Mathlib are measured and advertised.
+        // Tick 2: capacity recovers, both Init and Mathlib are measured and advertised.
         let (path, body, mut stream) = accept_test_request_until(
             &listener,
             Instant::now() + TEST_HTTP_LIMIT,
@@ -2168,16 +2265,17 @@ fn module_measurement_retries_after_temporary_dynamic_memory_shortage() {
         tick(&client, &renew_client, &cfg, &shutdown, false),
         Ok(TickOutcome::Paused)
     );
-    assert!(!cfg.modules_measured.load(Ordering::Acquire));
+    assert!(!cfg.pending_modules.lock().unwrap().is_empty());
     assert!(cfg.verified_modules.lock().unwrap().is_empty());
     assert_eq!(cfg.ledger.used(), (0, 0, 0));
 
+    fs::write(root.join("groups/cpu.max"), "max 100000").unwrap();
     set_available(root, 24);
     assert_eq!(
         tick(&client, &renew_client, &cfg, &shutdown, false),
         Ok(TickOutcome::Idle)
     );
-    assert!(cfg.modules_measured.load(Ordering::Acquire));
+    assert!(cfg.pending_modules.lock().unwrap().is_empty());
     assert_eq!(
         *cfg.verified_modules.lock().unwrap(),
         BTreeSet::from(["Init".into(), "Mathlib".into()])
@@ -2187,15 +2285,14 @@ fn module_measurement_retries_after_temporary_dynamic_memory_shortage() {
 }
 
 #[test]
-fn module_measurement_skips_mathlib_when_static_budget_is_too_small() {
+fn module_measurement_retries_mathlib_when_cgroup_ceiling_increases() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let local = setup_stub_lean_workspace(root);
     let mut cfg = test_cfg(root.to_owned(), Some("lean4:l1"), Some("lean436"), None);
     cfg.plans = None;
     cfg.local_lean = Some(local);
-    cfg.configured_modules = BTreeSet::from(["Init".into(), "Mathlib".into()]);
-    cfg.modules_measured = AtomicBool::new(false);
+    cfg.pending_modules = std::sync::Mutex::new(vec!["Init".into(), "Mathlib".into()]);
     // 6 GiB static cgroup ceiling cannot fit Mathlib (8 GiB), but can fit Init.
     fs::write(root.join("groups/memory.max"), format!("{}", 6u64 << 30)).unwrap();
     fs::write(
@@ -2211,19 +2308,21 @@ fn module_measurement_skips_mathlib_when_static_budget_is_too_small() {
         .parse()
         .unwrap();
     let server = thread::spawn(move || {
-        let mut stream = expect_http(&listener, "/v1/capacity");
-        write_http_json(&mut stream, "200 OK", &resource_ack());
-        let (path, _, headers, mut stream) = accept_test_request_headers_until(
-            &listener,
-            Instant::now() + TEST_HTTP_LIMIT,
-            "static-budget resource-claim",
-        );
-        assert_eq!(path, "/v1/resource-claim");
-        assert_eq!(
-            headers.get("x-pm-lean-modules").map(String::as_str),
-            Some("Init")
-        );
-        write_http_json(&mut stream, "200 OK", &json!(null));
+        for expected in ["Init", "Init,Mathlib"] {
+            let mut stream = expect_http(&listener, "/v1/capacity");
+            write_http_json(&mut stream, "200 OK", &resource_ack());
+            let (path, _, headers, mut stream) = accept_test_request_headers_until(
+                &listener,
+                Instant::now() + TEST_HTTP_LIMIT,
+                "static-budget resource-claim",
+            );
+            assert_eq!(path, "/v1/resource-claim");
+            assert_eq!(
+                headers.get("x-pm-lean-modules").map(String::as_str),
+                Some(expected)
+            );
+            write_http_json(&mut stream, "200 OK", &json!(null));
+        }
     });
 
     let client = loopback_test_client(Duration::from_secs(5));
@@ -2233,11 +2332,21 @@ fn module_measurement_skips_mathlib_when_static_budget_is_too_small() {
         tick(&client, &renew_client, &cfg, &shutdown, false),
         Ok(TickOutcome::Idle)
     );
-    assert!(cfg.modules_measured.load(Ordering::Acquire));
+    assert_eq!(
+        *cfg.pending_modules.lock().unwrap(),
+        vec!["Mathlib".to_owned()]
+    );
     assert_eq!(
         *cfg.verified_modules.lock().unwrap(),
         BTreeSet::from(["Init".into()])
     );
+    assert_eq!(cfg.ledger.used(), (0, 0, 0));
+    fs::write(root.join("groups/memory.max"), "max").unwrap();
+    assert_eq!(
+        tick(&client, &renew_client, &cfg, &shutdown, false),
+        Ok(TickOutcome::Idle)
+    );
+    assert!(cfg.pending_modules.lock().unwrap().is_empty());
     assert_eq!(cfg.ledger.used(), (0, 0, 0));
     join_test_http(server);
 }

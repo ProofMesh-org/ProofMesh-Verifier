@@ -4,10 +4,11 @@
 //! Offline mode never issues a passing verdict; trusted verdicts require an
 //! explicit process-local [`queue::TrustPolicy`] that is never persisted.
 
-pub mod http;
+pub mod fs_util;
 pub mod lean;
 pub mod protocol;
 pub mod queue;
+pub mod runner;
 
 use crate::protocol::{Request, MAX_PREVIEW_BYTES};
 use serde_json::{json, Value};

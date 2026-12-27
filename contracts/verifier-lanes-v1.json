@@ -1,0 +1,104 @@
+{
+  "schema_version": 1,
+  "lean_lanes": [
+    {
+      "lane": "L1",
+      "capability": "lean4:l1",
+      "delivery_kind": "leaf_proof",
+      "build_tier": null,
+      "capacity_lane": "L1",
+      "deployable_specialized": false,
+      "is_l1_family": true,
+      "is_draft": false
+    },
+    {
+      "lane": "L1_GLUE",
+      "capability": "lean4:l1-glue",
+      "delivery_kind": "decomposition",
+      "build_tier": null,
+      "capacity_lane": "L1",
+      "deployable_specialized": false,
+      "is_l1_family": true,
+      "is_draft": false
+    },
+    {
+      "lane": "L1_MATHLIB",
+      "capability": "lean4:l1-draft",
+      "delivery_kind": null,
+      "build_tier": null,
+      "capacity_lane": "L1_MATHLIB",
+      "deployable_specialized": false,
+      "is_l1_family": true,
+      "is_draft": true
+    },
+    {
+      "lane": "AXIOMS",
+      "capability": "lean4:axioms",
+      "delivery_kind": "audit",
+      "build_tier": null,
+      "capacity_lane": "AXIOMS",
+      "deployable_specialized": true,
+      "is_l1_family": false,
+      "is_draft": false
+    },
+    {
+      "lane": "L2",
+      "capability": "lean4:l2",
+      "delivery_kind": "preflight",
+      "build_tier": null,
+      "capacity_lane": "L2",
+      "deployable_specialized": true,
+      "is_l1_family": false,
+      "is_draft": false
+    },
+    {
+      "lane": "BUILD_L1",
+      "capability": "lean4:module-build",
+      "delivery_kind": "module_build",
+      "build_tier": "build-l1",
+      "capacity_lane": "BUILD_L1",
+      "deployable_specialized": true,
+      "is_l1_family": false,
+      "is_draft": false
+    },
+    {
+      "lane": "BUILD_L2",
+      "capability": "lean4:module-build",
+      "delivery_kind": "module_build",
+      "build_tier": "build-l2",
+      "capacity_lane": "BUILD_L2",
+      "deployable_specialized": true,
+      "is_l1_family": false,
+      "is_draft": false
+    },
+    {
+      "lane": "CERTIFICATE",
+      "capability": "lean4:certificate",
+      "delivery_kind": "certificate",
+      "build_tier": null,
+      "capacity_lane": "CERTIFICATE",
+      "deployable_specialized": true,
+      "is_l1_family": false,
+      "is_draft": false
+    }
+  ],
+  "capacity_lanes": [
+    "L1",
+    "L2",
+    "AXIOMS",
+    "L1_MATHLIB",
+    "BUILD_L1",
+    "BUILD_L2",
+    "CERTIFICATE"
+  ],
+  "parity_capabilities": [
+    "lean4:l1",
+    "lean4:l1-glue",
+    "lean4:l1-draft",
+    "lean4:axioms",
+    "lean4:module-build",
+    "lean4:l2",
+    "lean4:certificate",
+    "lab725:holdout-check"
+  ]
+}

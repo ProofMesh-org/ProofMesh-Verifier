@@ -19,6 +19,7 @@ ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 MemoryMax=512M
 TasksMax=128
+LimitNOFILE=16384
 UMask=0077
 
 [Install]

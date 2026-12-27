@@ -8,7 +8,10 @@
 //! shared 100% with the native `/v1/{claim,payload,renew,complete}` path.
 
 use crate::{
-    http::{claim_once_for_worker, now, ApiError, App, ClaimedDispatch, ClaimedKind},
+    http::{
+        acquire_worker_dispatch, claim_once_for_worker_locked, now, parse_worker_version,
+        worker_enroll, ApiError, App, ClaimMetadata, ClaimedDispatch, ClaimedKind,
+    },
     registry::{CompatBinding, CompatTarget},
 };
 use axum::{
@@ -37,51 +40,9 @@ fn parse_draft_capabilities(headers: &HeaderMap) -> (bool, bool) {
     (allow_sorry, client_memory_mb)
 }
 
-pub async fn draft_enroll(
-    State(cfg): State<App>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, ApiError> {
-    let identity = cfg
-        .auth
-        .authenticate_worker(&headers, true)
-        .await
-        .map_err(|status| ApiError::new(status, "unauthorized"))?;
-    let wire_id = identity
-        .raw_pat_hash
-        .clone()
-        .unwrap_or_else(|| identity.worker_id.clone());
-    let quarantined = cfg.quarantine.is_quarantined(&identity.worker_id);
-    let t = now();
-    let ready = if quarantined {
-        false
-    } else {
-        let mut reg = cfg.registry.lock().unwrap();
-        reg.reap(t);
-        if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
-            if let Some(m) = &identity.member_id {
-                w.member_id = Some(m.clone());
-            }
-            w.trusted = identity.trusted;
-            let cooling = w.is_cooling(t);
-            let online = w.is_online(t);
-            let canary_ok = cfg.canary_interval == 0 || w.canary_verified;
-            let role_ready = if identity.trusted {
-                w.ready && w.trusted_ready
-            } else {
-                w.ready
-            };
-            online && !cooling && role_ready && canary_ok
-        } else {
-            false
-        }
-    };
-    Ok(Json(json!({
-        "worker_id": wire_id,
-        "worker_alias": identity.worker_id,
-        "ready": ready,
-        "trusted": identity.trusted && !quarantined,
-        "quarantined": quarantined,
-    })))
+/// Transitional alias delegating to the permanent native `POST /v1/enroll` handler.
+pub async fn draft_enroll(state: State<App>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    worker_enroll(state, headers).await
 }
 
 pub async fn draft_plan(
@@ -96,15 +57,26 @@ pub async fn draft_plan(
         .authenticate_worker(&headers, false)
         .await
         .map_err(|status| ApiError::new(status, "unauthorized"))?;
-    if cfg.quarantine.is_quarantined(&identity.worker_id) {
+    if cfg
+        .quarantine
+        .is_identity_quarantined(&identity.worker_id, identity.member_id.as_deref())
+    {
         return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
     }
+    let worker_version = parse_worker_version(&headers)?;
     let (supports_allow_sorry, client_sets_memory_mb) = parse_draft_capabilities(&headers);
     let wire_worker_id = identity
         .raw_pat_hash
         .clone()
         .unwrap_or_else(|| identity.worker_id.clone());
     let t = now();
+
+    // Serialize the entire check -> claim -> `w.compat = Some(binding)` section
+    // under per-worker `w.dispatch` so concurrent `/v1/draft/plan` requests can
+    // never leak leases or overwrite an active compat binding.
+    let Some(dispatch_guard) = acquire_worker_dispatch(&cfg, &identity, None).await? else {
+        return Err(ApiError::new(Code::CONFLICT, "active_plan_exists"));
+    };
 
     // Update client memory capability and reject overlapping pre-claim plans.
     {
@@ -123,10 +95,20 @@ pub async fn draft_plan(
         if w.is_cooling(t) {
             return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "worker_cooling"));
         }
+        w.worker_version = Some(worker_version.unwrap_or_else(|| "compat-v3".to_owned()));
     }
 
-    let Some(dispatch) =
-        claim_once_for_worker(&cfg, &identity, &headers, supports_allow_sorry, None, None).await?
+    let Some(dispatch) = claim_once_for_worker_locked(
+        &cfg,
+        &identity,
+        &headers,
+        supports_allow_sorry,
+        ClaimMetadata::default(),
+        None,
+        &dispatch_guard,
+        false,
+    )
+    .await?
     else {
         return Ok(Code::NO_CONTENT.into_response());
     };
@@ -168,9 +150,13 @@ pub async fn draft_plan(
             .workers
             .get_mut(&identity.worker_id)
             .ok_or_else(|| ApiError::new(Code::CONFLICT, "worker_missing"))?;
+        if w.compat.is_some() {
+            return Err(ApiError::new(Code::CONFLICT, "active_plan_exists"));
+        }
         w.compat = Some(binding);
         w.send_memory_mb && !w.client_sets_memory_mb
     };
+    drop(dispatch_guard);
 
     let name = hex::encode(Sha256::digest(wire_req.request_id.as_bytes()));
     let imports: Vec<String> = if payload

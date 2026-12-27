@@ -121,6 +121,7 @@ with tempfile.TemporaryDirectory() as td:
         PM_VERIFY_PLANS=str(plans),
         PM_VERIFY_WORKER_TOKEN=execute,
         PM_VERIFY_WORKER_ID="worker",
+        PM_VERIFY_SANDBOX=os.environ.get("PM_VERIFY_SANDBOX", "unsafe-none"),
     )
     legacy_matrix(worker, worker_env)
     observed = root / "lean-argv"
@@ -137,8 +138,15 @@ with tempfile.TemporaryDirectory() as td:
         post(addr, "status", {"request_id": "../bad"}, submit, 400)
         post(addr, "status", {"request_id": "missing-e2e-job"}, submit, 404)
 
-        for n, (proof, outcome) in enumerate([("by trivial", "passed"), ("by sorry", "failed")]):
-            source = f"theorem goal : True := {proof}\n"
+        # Exercise a full single-signature glue job beyond the old 16 KiB limit.
+        wide = "theorem goal (child : True)" + " " * 33_000 + ": True"
+        for n, (signature, proof, outcome) in enumerate([
+            ("theorem goal : True", "by trivial", "passed"),
+            ("theorem goal : True", "by sorry", "failed"),
+            (wide, "by exact child", "passed"),
+            (wide, "by exact False", "failed"),
+        ]):
+            source = f"{signature} := {proof}\n"
             rid = f"e2e-{n}"
             job = dict(
                 schema_version=1,
@@ -156,7 +164,7 @@ with tempfile.TemporaryDirectory() as td:
             plan = dict(
                 request=job,
                 source=source,
-                signatures=["theorem goal : True"],
+                signatures=[signature],
                 allowed_imports=[],
                 lean=str(wrapper),
                 threads=1,
@@ -243,17 +251,38 @@ with tempfile.TemporaryDirectory() as td:
     addr = free_addr()
     runner_state = root / "runner_state"
     runner_state.mkdir()
-    runner_input = root / "holdout.json"
-    runner_input.write_bytes(b'{"candidate":"synthetic"}\n')
     runner_script = root / "runner.py"
     runner_script.write_text(
-        "import hashlib, json, sys, time\n"
-        "job = json.load(sys.stdin)\n"
+        "import argparse, hashlib, json, pathlib, time\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--job', required=True)\n"
+        "p.add_argument('--out', required=True)\n"
+        "p.add_argument('--artifacts-dir', required=True)\n"
+        "args = p.parse_args()\n"
+        "job = json.loads(pathlib.Path(args.job).read_text(encoding='utf-8'))\n"
         "if job['request_id'] == 'e2e-runner-0':\n"
         "    time.sleep(2.5)\n"
-        "d = hashlib.sha256(b'cfg').hexdigest()\n"
-        "print(json.dumps({'schema_version': 1, 'request_id': job['request_id'], "
-        "'config_sha256': d, 'result_sha256': d, 'outcome': 'passed'}))\n"
+        "cfg = json.dumps({'params': job['params'], 'runner_kind': job['runner_kind'], 'schema_version': job['schema_version']}, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()\n"
+        "res = {\n"
+        "    'schema_version': 1,\n"
+        "    'job_id': job['job_id'],\n"
+        "    'runner_kind': job['runner_kind'],\n"
+        "    'ok': True,\n"
+        "    'verdict': 'passed',\n"
+        "    'failure_class': None,\n"
+        "    'trusted_execution': True,\n"
+        "    'config_sha256': hashlib.sha256(cfg).hexdigest(),\n"
+        "    'result_sha256': '0' * 64,\n"
+        "    'metrics': {'duration_ms': 1},\n"
+        "    'artifacts': [],\n"
+        "    'diagnostics': 'ok',\n"
+        "    'request_id': job['request_id'],\n"
+        "    'capability': job['capability'],\n"
+        "    'environment_id': job['environment_id'],\n"
+        "}\n"
+        "core = {k: ({mk: mv for mk, mv in v.items() if mk != 'duration_ms'} if k == 'metrics' else v) for k, v in res.items() if k != 'result_sha256'}\n"
+        "res['result_sha256'] = hashlib.sha256(json.dumps(core, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()\n"
+        "pathlib.Path(args.out).write_text(json.dumps(res), encoding='utf-8')\n"
     )
     server_env = dict(
         PM_VERIFY_BIND=addr,
@@ -274,6 +303,7 @@ with tempfile.TemporaryDirectory() as td:
         PM_VERIFY_WORKER_ID="runner-worker",
         PM_VERIFY_RUNNER_ALLOWLIST=str(Path(sys.executable).resolve()),
         PM_VERIFY_HEARTBEAT_FILE=str(runner_heartbeat),
+        PM_VERIFY_SANDBOX=os.environ.get("PM_VERIFY_SANDBOX", "unsafe-none"),
     )
     proc = start(addr, server_env)
     daemon = subprocess.Popen(
@@ -294,6 +324,26 @@ with tempfile.TemporaryDirectory() as td:
     try:
         for idx in range(2):
             rid = f"e2e-runner-{idx}"
+            runner_input = root / f"holdout-{idx}.json"
+            runner_job_bytes = json.dumps(
+                {
+                    "schema_version": 1,
+                    "job_id": rid,
+                    "runner_kind": "lab_probe",
+                    "params": {"candidate": "synthetic"},
+                    "timeout_secs": 15,
+                    "resource_limits": {
+                        "max_memory_mb": 256,
+                        "max_cpus": 1,
+                        "max_output_bytes": 16384,
+                        "network": "none",
+                    },
+                    "request_id": rid,
+                    "capability": "lab725:holdout-check",
+                    "environment_id": "runner-v1",
+                }
+            ).encode()
+            runner_input.write_bytes(runner_job_bytes)
             job = dict(
                 schema_version=1,
                 project_id="sample",
@@ -305,7 +355,7 @@ with tempfile.TemporaryDirectory() as td:
                 delivery_id=rid,
                 environment_id="runner-v1",
                 capability="lab725:holdout-check",
-                content_sha256=hashlib.sha256(runner_input.read_bytes()).hexdigest(),
+                content_sha256=hashlib.sha256(runner_job_bytes).hexdigest(),
             )
             plan = dict(
                 request=job,
@@ -387,22 +437,32 @@ def run_drain_e2e(worker, free_addr, start, stop, post):
         state = root / "state"
         plans.mkdir()
         state.mkdir()
-        inp = root / "holdout.json"
-        inp.write_bytes(b'{"candidate":"drain-test"}\n')
-        inp_sha = hashlib.sha256(inp.read_bytes()).hexdigest()
         submit_tok, worker_tok, rkey = [secrets.token_hex(32) for _ in range(3)]
         started_file = root / "finish.started"
         pid_file = root / "grandchild.pid"
         runner_script = root / "drain_runner.py"
         runner_script.write_text(
-            "import hashlib, json, subprocess, sys, time\n"
-            "job = json.load(sys.stdin)\n"
+            "import argparse, hashlib, json, pathlib, subprocess, time\n"
+            "p = argparse.ArgumentParser()\n"
+            "p.add_argument('--job', required=True)\n"
+            "p.add_argument('--out', required=True)\n"
+            "p.add_argument('--artifacts-dir', required=True)\n"
+            "args = p.parse_args()\n"
+            "job = json.loads(pathlib.Path(args.job).read_text(encoding='utf-8'))\n"
             "if job['request_id'] == 'e2e-drain-finish':\n"
             f"    open({str(started_file)!r}, 'w').write('started')\n"
             "    time.sleep(2.5)\n"
-            "    d = hashlib.sha256(b'cfg').hexdigest()\n"
-            "    print(json.dumps({'schema_version': 1, 'request_id': job['request_id'], "
-            "'config_sha256': d, 'result_sha256': d, 'outcome': 'passed'}))\n"
+            "    cfg = json.dumps({'params': job['params'], 'runner_kind': job['runner_kind'], 'schema_version': job['schema_version']}, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()\n"
+            "    res = {\n"
+            "        'schema_version': 1, 'job_id': job['job_id'], 'runner_kind': job['runner_kind'],\n"
+            "        'ok': True, 'verdict': 'passed', 'failure_class': None, 'trusted_execution': True,\n"
+            "        'config_sha256': hashlib.sha256(cfg).hexdigest(), 'result_sha256': '0' * 64,\n"
+            "        'metrics': {'duration_ms': 1}, 'artifacts': [], 'diagnostics': 'ok',\n"
+            "        'request_id': job['request_id'], 'capability': job['capability'], 'environment_id': job['environment_id'],\n"
+            "    }\n"
+            "    core = {k: ({mk: mv for mk, mv in v.items() if mk != 'duration_ms'} if k == 'metrics' else v) for k, v in res.items() if k != 'result_sha256'}\n"
+            "    res['result_sha256'] = hashlib.sha256(json.dumps(core, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()\n"
+            "    pathlib.Path(args.out).write_text(json.dumps(res), encoding='utf-8')\n"
             "elif job['request_id'] == 'e2e-drain-force':\n"
             "    child = subprocess.Popen(['/bin/sleep', '30'])\n"
             f"    open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
@@ -428,10 +488,32 @@ def run_drain_e2e(worker, free_addr, start, stop, post):
             PM_VERIFY_RUNNER_ALLOWLIST=str(Path(sys.executable).resolve()),
             PM_VERIFY_HEARTBEAT_FILE=str(root / "drain.heartbeat"),
             PM_VERIFY_WAIT_SECS="20",
+            PM_VERIFY_SANDBOX=os.environ.get("PM_VERIFY_SANDBOX", "unsafe-none"),
         )
         proc = start(addr, srv_env)
         try:
             def make_job(rid):
+                inp = root / f"holdout-{rid}.json"
+                job_bytes = json.dumps(
+                    {
+                        "schema_version": 1,
+                        "job_id": rid,
+                        "runner_kind": "lab_probe",
+                        "params": {"candidate": "drain-test"},
+                        "timeout_secs": 30,
+                        "resource_limits": {
+                            "max_memory_mb": 256,
+                            "max_cpus": 1,
+                            "max_output_bytes": 16384,
+                            "network": "none",
+                        },
+                        "request_id": rid,
+                        "capability": "lab725:holdout-check",
+                        "environment_id": "runner-v1",
+                    }
+                ).encode()
+                inp.write_bytes(job_bytes)
+                inp_sha = hashlib.sha256(job_bytes).hexdigest()
                 job = dict(
                     schema_version=1,
                     project_id="sample",
@@ -551,3 +633,86 @@ def run_drain_e2e(worker, free_addr, start, stop, post):
 
 
 run_drain_e2e(worker, free_addr, start, stop, post)
+
+
+def run_trusted_module_probe_e2e():
+    """One long-lived worker, with real Lake artifacts and a real retry queue."""
+    lake = Path(lean).with_name("lake")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        state = root / "state"
+        state.mkdir()
+        pin = "leanprover/lean4:v4.36.0"
+        (root / "lean-toolchain").write_text(pin)
+        (root / ".proofmesh-revision").write_text("b" * 40)
+        (root / "lakefile.toml").write_text(
+            'name = "probe"\n[[lean_lib]]\nname = "Gone"\n[[lean_lib]]\nname = "Stay"\n'
+        )
+        for name in ["Gone", "Stay"]:
+            (root / f"{name}.lean").write_text(f"theorem marker{name} : True := True.intro\n")
+        subprocess.run([lake, "build", "Gone", "Stay"], cwd=root, env={}, check=True, timeout=60)
+        manifest = hashlib.sha256((root / "lake-manifest.json").read_bytes()).hexdigest()
+        addr = free_addr()
+        scope = dict(PM_VERIFY_WORKER_ID="lake-worker", PM_VERIFY_WORKER_TOKEN=execute,
+                     PM_VERIFY_CAPABILITY="lean4:l1", PM_VERIFY_ENVIRONMENT="lean436")
+        srv_env = dict(scope, PM_VERIFY_BIND=addr, PM_VERIFY_STATE=str(state),
+                       PM_VERIFY_SUBMIT_TOKEN=submit, PM_VERIFY_RECEIPT_KEY=key)
+        env = dict(scope, PM_VERIFY_URL="http://" + addr, PM_VERIFY_LEAN_BIN=lean,
+                   PM_VERIFY_LAKE_BIN=str(lake), PM_VERIFY_LEAN_DIR=td,
+                   PM_VERIFY_LEAN_TOOLCHAIN=pin, PM_VERIFY_PROJECT_REVISION="b" * 40,
+                   PM_VERIFY_LAKE_MANIFEST_SHA256=manifest, PM_VERIFY_LEAN_MODULES="Gone,Stay",
+                   PM_VERIFY_HEARTBEAT_FILE=str(root / "heartbeat"),
+                   PM_VERIFY_SANDBOX=os.environ.get("PM_VERIFY_SANDBOX", "unsafe-none"))
+        proc = start(addr, srv_env)
+        try:
+            daemon = subprocess.Popen([worker, "--service", "--poll-ms", "100"], env=env)
+            try:
+                def run_job(rid, modules, comment="", expect_outage=False, signatures=None):
+                    source = "".join(f"import {name}\n" for name in modules)
+                    source += comment + "theorem goal : True := by trivial\n"
+                    job = dict(schema_version=1, project_id="sample", bench_id="lean4-proof",
+                               manifest_version="1", request_id=rid, work_id=rid, work_version=1,
+                               delivery_id=rid, environment_id="lean436", capability="lean4:l1",
+                               content_sha256=hashlib.sha256(source.encode()).hexdigest())
+                    payload = dict(request=job, source=source,
+                                   signatures=signatures or ["theorem goal : True"],
+                                   allowed_imports=modules, required_modules=modules)
+                    assert post(addr, "enqueue-lean", payload, submit)["status"] == "enqueued"
+                    deadline = time.monotonic() + 75
+                    while time.monotonic() < deadline:
+                        assert daemon.poll() is None, daemon.returncode
+                        result = post(addr, "status", {"request_id": rid}, submit)
+                        if expect_outage and result["state"] == "queued" and result["attempts"] == 1:
+                            assert result["scheduling"]["environment_fault_workers"] == ["lake-worker"]
+                            return None
+                        if result["state"] == "completed":
+                            assert not expect_outage, result
+                            return json.loads(result["signed"]["payload"])
+                        time.sleep(.1)
+                    raise AssertionError((rid, result))
+
+                modules = ["Gone", "Stay"]
+                simp_rejected = run_job("source-simp", modules, "-- @[simp]\n")
+                assert (simp_rejected["outcome"], simp_rejected["failure_class"], simp_rejected["attempt"]) == (
+                    "failed", "proof_rejected", 1
+                ), simp_rejected
+                fault = run_job(
+                    "source-env",
+                    modules,
+                    signatures=["theorem goal : True", "theorem goal : True"],
+                )
+                assert (fault["outcome"], fault["failure_class"], fault["attempt"]) == (
+                    "infra_fault", "environment", 3
+                ), fault
+                assert run_job("healthy", modules)["outcome"] == "passed"
+                (root / ".lake/build/lib/lean/Gone.olean").unlink()
+                run_job("lost", modules, expect_outage=True)
+                assert run_job("sibling", ["Stay"])["outcome"] == "passed"
+                print("trusted L1 source retry and selective module withdrawal OK")
+            finally:
+                stop(daemon)
+        finally:
+            stop(proc)
+
+
+run_trusted_module_probe_e2e()

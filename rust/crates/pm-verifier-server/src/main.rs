@@ -16,6 +16,7 @@ mod payload;
 mod quarantine;
 mod registry;
 mod signing;
+mod telemetry;
 #[cfg(test)]
 mod tests;
 
@@ -26,7 +27,7 @@ use crate::{
         build_internal_router, build_router, build_worker_router, prune_settled_queue_entries, App,
         Config, DEFAULT_MAX_RETAINED_JOBS, DEFAULT_RETENTION_SECS,
     },
-    payload::PayloadStore,
+    payload::{PayloadStore, RunnerPayloadStore},
     quarantine::QuarantineStore,
     registry::WorkerRegistry,
     signing::ReceiptSigner,
@@ -51,6 +52,7 @@ use std::{
     },
     time::Duration,
 };
+use subtle::ConstantTimeEq;
 use tokio::{
     net::TcpListener,
     sync::{Notify, Semaphore},
@@ -63,10 +65,14 @@ const DEFAULT_LEASE_TTL_SECS: u64 = 120;
 const MIN_LEASE_TTL_SECS: u64 = 5;
 const MAX_LEASE_TTL_SECS: u64 = 3_600;
 const DEFAULT_CANARY_INTERVAL: u64 = 10;
-const MAX_CONCURRENT_CONNECTIONS: usize = 128;
-const MAX_BLOCKING_SLOTS: usize = 8;
+const MAX_INTERNAL_CONNECTIONS: usize = 256;
+const DEFAULT_MAX_WORKER_CONNECTIONS: usize = 2_560; // 2048 workers + 512 control-plane reserve
+const MIN_WORKER_CONNECTIONS: usize = 128;
+const MAX_WORKER_CONNECTIONS_LIMIT: usize = 8_192;
+const MAX_BLOCKING_SLOTS: usize = 16;
 // Exceeds max long-poll window (25s) with comfortable margin.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(40);
+const DEFAULT_MAX_QUEUE_WAIT_SECS: u64 = 86_400;
 const BACKGROUND_PRUNE_INTERVAL: Duration = Duration::from_secs(600);
 
 #[derive(Debug)]
@@ -237,19 +243,112 @@ fn parse_u64_env(name: &'static str, default: u64, max: u64) -> Result<u64, Star
     }
 }
 
+/// Resolve the canonical `PM_VERIFY_QUARANTINE_TOKEN` with deprecated fallback
+/// to `PM_VERIFY_HOST_CALLBACK_TOKEN`. Fails closed if both are set to different
+/// values, or if `host_url_configured` is true without a valid >=32-char token.
+fn resolve_quarantine_token(
+    canonical: Option<String>,
+    deprecated: Option<String>,
+    host_url_configured: bool,
+) -> Result<(Option<String>, bool), StartupError> {
+    let (token, used_deprecated) = match (canonical, deprecated) {
+        (Some(a), Some(b)) => {
+            if !bool::from(a.as_bytes().ct_eq(b.as_bytes())) {
+                return Err(StartupError::InvalidConfig(
+                    "PM_VERIFY_QUARANTINE_TOKEN and deprecated PM_VERIFY_HOST_CALLBACK_TOKEN are both set with different values",
+                ));
+            }
+            (Some(a), false)
+        }
+        (Some(a), None) => (Some(a), false),
+        (None, Some(b)) => (Some(b), true),
+        (None, None) => (None, false),
+    };
+    if host_url_configured && token.is_none() {
+        return Err(StartupError::MissingOrInvalidSecret(
+            "PM_VERIFY_QUARANTINE_TOKEN",
+        ));
+    }
+    Ok((token, used_deprecated))
+}
+
+#[cfg(unix)]
+fn clamp_worker_connections_to_nofile(requested: usize) -> usize {
+    let mut rlim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } == 0
+        && rlim.rlim_cur != libc::RLIM_INFINITY
+    {
+        // Reserve FDs for internal listener, loopback PatHostAuth pool, queue/temp files, stdio.
+        let reserve = MAX_INTERNAL_CONNECTIONS + 256;
+        let safe_cap = (rlim.rlim_cur as usize)
+            .saturating_sub(reserve)
+            .max(MIN_WORKER_CONNECTIONS);
+        if requested > safe_cap {
+            eprintln!(
+                "pm-verifier-server: warning: clamping max_worker_connections from {requested} to {safe_cap} due to RLIMIT_NOFILE={}; raise LimitNOFILE=16384",
+                rlim.rlim_cur
+            );
+            return safe_cap;
+        }
+    }
+    requested
+}
+
+#[cfg(not(unix))]
+fn clamp_worker_connections_to_nofile(requested: usize) -> usize {
+    requested
+}
+
+fn parse_max_worker_connections(raw: Option<&str>) -> Result<usize, StartupError> {
+    let requested = match raw {
+        None | Some("") => DEFAULT_MAX_WORKER_CONNECTIONS,
+        Some(val) => {
+            let n = val.parse::<usize>().map_err(|_| {
+                StartupError::InvalidConfig("PM_VERIFY_MAX_CONNECTIONS must be an integer")
+            })?;
+            if !(MIN_WORKER_CONNECTIONS..=MAX_WORKER_CONNECTIONS_LIMIT).contains(&n) {
+                return Err(StartupError::InvalidConfig(
+                    "PM_VERIFY_MAX_CONNECTIONS out of allowed range [128, 8192]",
+                ));
+            }
+            n
+        }
+    };
+    Ok(clamp_worker_connections_to_nofile(requested))
+}
+
+fn compute_max_long_polls(max_worker_connections: usize) -> usize {
+    max_worker_connections
+        .saturating_sub((max_worker_connections / 4).max(32))
+        .clamp(1, crate::registry::MAX_WORKERS)
+}
+
 struct LoadedServer {
     cfg: App,
     internal_addr: SocketAddr,
     worker_addr: Option<SocketAddr>,
     allow_non_loopback: bool,
+    max_worker_connections: usize,
 }
 
 fn load_config() -> Result<LoadedServer, StartupError> {
     let host_token = read_secret("PM_VERIFY_SUBMIT_TOKEN")?;
     let key = read_secret("PM_VERIFY_RECEIPT_KEY")?;
     let worker_token = read_optional_secret("PM_VERIFY_WORKER_TOKEN")?;
-    let host_callback_token = read_optional_secret("PM_VERIFY_HOST_CALLBACK_TOKEN")?;
     let host_url_raw = read_optional_trimmed("PM_VERIFY_HOST_URL")?;
+    let (host_callback_token, used_deprecated_cb_env) = resolve_quarantine_token(
+        read_optional_secret("PM_VERIFY_QUARANTINE_TOKEN")?,
+        read_optional_secret("PM_VERIFY_HOST_CALLBACK_TOKEN")?,
+        host_url_raw.is_some(),
+    )?;
+    if used_deprecated_cb_env {
+        eprintln!(
+            "pm-verifier-server: warning: PM_VERIFY_HOST_CALLBACK_TOKEN is deprecated; migrate to PM_VERIFY_QUARANTINE_TOKEN"
+        );
+    }
 
     let mut secrets = BTreeSet::new();
     for s in [&host_token, &key]
@@ -278,7 +377,8 @@ fn load_config() -> Result<LoadedServer, StartupError> {
         ));
     }
 
-    let is_l1_pool = LeanLane::from_scope(&cap, &environment) == Some(LeanLane::L1);
+    let is_l1_pool =
+        cap == "lean4:l1" && LeanLane::from_scope(&cap, &environment) == Some(LeanLane::L1);
 
     let pat_host = match host_url_raw {
         Some(raw) => {
@@ -348,11 +448,25 @@ fn load_config() -> Result<LoadedServer, StartupError> {
         },
         10_000,
     )?;
+    let max_queue_wait_secs = parse_u64_env(
+        "PM_VERIFY_MAX_QUEUE_WAIT_SECS",
+        DEFAULT_MAX_QUEUE_WAIT_SECS,
+        365 * 86_400,
+    )?;
+    if max_queue_wait_secs == 0 {
+        return Err(StartupError::InvalidConfig(
+            "PM_VERIFY_MAX_QUEUE_WAIT_SECS must be positive",
+        ));
+    }
     let retention_secs = parse_u64_env(
         "PM_VERIFY_RETENTION_SECS",
         DEFAULT_RETENTION_SECS,
         365 * 86_400,
     )?;
+    let max_worker_connections = parse_max_worker_connections(
+        read_optional_trimmed("PM_VERIFY_MAX_CONNECTIONS")?.as_deref(),
+    )?;
+    let max_long_polls = compute_max_long_polls(max_worker_connections);
 
     let internal_addr: SocketAddr = read_optional_trimmed("PM_VERIFY_BIND")?
         .unwrap_or_else(|| DEFAULT_BIND.to_owned())
@@ -380,21 +494,30 @@ fn load_config() -> Result<LoadedServer, StartupError> {
         .map_err(|_| StartupError::InvalidConfig("failed to load quarantined.json"))?;
     let queue = QueueStore::in_state_dir(&dir);
     let payloads = PayloadStore::new(&dir);
+    let runner_payloads = RunnerPayloadStore::new(&dir);
 
-    // Recover submitter metadata. Required modules are bound to the durable
-    // queue record and must agree with the corresponding sidecar.
+    // Recover submitter metadata and sweep any orphan sidecars under FileLockGuard.
+    // Required modules are bound to the durable queue record and must agree with
+    // the corresponding sidecar.
     let mut registry = WorkerRegistry::default();
     let entries = queue
         .read(|q| {
             let mut out = Vec::new();
+            let mut live_payloads = BTreeSet::new();
             for job in q.jobs.values() {
                 if matches!(job.state, JobState::Queued | JobState::Leased) {
+                    live_payloads.insert(job.request.request_id.clone());
                     let payload = payloads.load_for_job(job)?;
                     if let Some(sub) = payload.and_then(|p| p.submitter_member_id) {
                         out.push((job.request.request_id.clone(), sub));
                     }
+                    let _ = runner_payloads.load(&job.request)?;
                 }
             }
+            let live_receipts: BTreeSet<String> = q.receipts.keys().cloned().collect();
+            payloads.gc_orphans(&live_payloads);
+            runner_payloads.gc_orphans(&live_payloads);
+            signer.gc_orphans(&live_receipts);
             Ok(out)
         })
         .map_err(|_| StartupError::InvalidConfig("failed to restore queue metadata"))?;
@@ -406,6 +529,7 @@ fn load_config() -> Result<LoadedServer, StartupError> {
     let cfg = Arc::new(Config {
         queue,
         payloads,
+        runner_payloads,
         signer,
         auth,
         cap,
@@ -414,10 +538,12 @@ fn load_config() -> Result<LoadedServer, StartupError> {
         allow_self_verify,
         canary_interval,
         retention_secs,
+        max_queue_wait_secs,
         max_retained_jobs: DEFAULT_MAX_RETAINED_JOBS,
         enable_draft_compat,
         host_callback_token,
         slots: Arc::new(Semaphore::new(MAX_BLOCKING_SLOTS)),
+        long_poll_slots: Arc::new(Semaphore::new(max_long_polls)),
         draft_queue: Mutex::new(DraftQueue::default()),
         registry: Mutex::new(registry),
         quarantine,
@@ -431,6 +557,7 @@ fn load_config() -> Result<LoadedServer, StartupError> {
         internal_addr,
         worker_addr,
         allow_non_loopback,
+        max_worker_connections,
     })
 }
 
@@ -460,9 +587,11 @@ async fn shutdown_signal() {
 pub(crate) async fn serve(
     listener: TcpListener,
     router: Router,
+    max_connections: usize,
     shutdown: impl Future<Output = ()>,
 ) {
-    let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let max_connections = max_connections.max(1);
+    let slots = Arc::new(Semaphore::new(max_connections));
     tokio::pin!(shutdown);
     loop {
         let permit = tokio::select! {
@@ -505,7 +634,7 @@ pub(crate) async fn serve(
     drop(listener);
     let _ = timeout(
         CONNECTION_TIMEOUT + Duration::from_secs(1),
-        slots.acquire_many(MAX_CONCURRENT_CONNECTIONS as u32),
+        slots.acquire_many(max_connections as u32),
     )
     .await;
 }
@@ -527,14 +656,40 @@ async fn run() -> Result<(), StartupError> {
         shutdown_cfg.shutdown.notify_waiters();
     });
 
-    // Background periodic pruner to keep queue.json well below 4096 entries.
+    if let (Some(pat_host), Some(cb_token)) = (
+        loaded.cfg.auth.pat_host(),
+        loaded.cfg.host_callback_token.as_ref(),
+    ) {
+        quarantine::spawn_host_quarantine_worker(
+            loaded.cfg.clone(),
+            pat_host.http().clone(),
+            pat_host.host_url().to_owned(),
+            cb_token.clone(),
+            shutdown.clone(),
+        );
+    }
+
+    // Reap on startup and periodically even when every worker is offline.
+    // Keep the more expensive sidecar sweep on its own schedule.
     let prune_cfg = loaded.cfg.clone();
     let prune_stop = shutdown.clone();
     tokio::spawn(async move {
+        let mut reap = tokio::time::interval(Duration::from_secs(prune_cfg.lease_ttl_secs.min(30)));
+        let mut prune = tokio::time::interval_at(
+            tokio::time::Instant::now() + BACKGROUND_PRUNE_INTERVAL,
+            BACKGROUND_PRUNE_INTERVAL,
+        );
+        reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = prune_stop.notified() => break,
-                _ = tokio::time::sleep(BACKGROUND_PRUNE_INTERVAL) => {
+                _ = reap.tick() => {
+                    if let Err(err) = http::recover_stalled_jobs(&prune_cfg).await {
+                        eprintln!("pm-verifier-server: queue recovery failed ({})", err.code);
+                    }
+                }
+                _ = prune.tick() => {
                     prune_settled_queue_entries(&prune_cfg).await;
                 }
             }
@@ -554,12 +709,22 @@ async fn run() -> Result<(), StartupError> {
             let s1 = shutdown.clone();
             let s2 = shutdown.clone();
             tokio::join!(
-                serve(internal_listener, internal_router, async move {
-                    s1.notified().await;
-                }),
-                serve(worker_listener, worker_router, async move {
-                    s2.notified().await;
-                }),
+                serve(
+                    internal_listener,
+                    internal_router,
+                    MAX_INTERNAL_CONNECTIONS,
+                    async move {
+                        s1.notified().await;
+                    }
+                ),
+                serve(
+                    worker_listener,
+                    worker_router,
+                    loaded.max_worker_connections,
+                    async move {
+                        s2.notified().await;
+                    }
+                ),
             );
         }
         None => {
@@ -568,9 +733,14 @@ async fn run() -> Result<(), StartupError> {
                 .map_err(StartupError::BindFailed)?;
             let router = build_router(loaded.cfg);
             let s1 = shutdown.clone();
-            serve(listener, router, async move {
-                s1.notified().await;
-            })
+            serve(
+                listener,
+                router,
+                loaded.max_worker_connections,
+                async move {
+                    s1.notified().await;
+                },
+            )
             .await;
         }
     }

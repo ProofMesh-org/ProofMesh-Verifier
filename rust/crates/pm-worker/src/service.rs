@@ -3,22 +3,41 @@
 //! The operator pins executable paths and the local baseline. Specialized
 //! Lean lanes consume data-only payloads and ignore any same-host plans.
 //! Periodic `/v1/renew` keeps leases alive during long Lean or Runner jobs.
+mod capacity_keepalive;
+mod http_errors;
 mod lanes;
 mod modules;
 mod plan;
+mod retry;
 #[cfg(test)]
 mod tests;
 
-use self::plan::{
-    dispatch_plan, is_safe_abs_path, load_plan, DispatchOutcome, LocalLeanConfig, Plan,
-    RemoteLeanPayload, DEFAULT_LEAN_MEMORY_MB, DEFAULT_LEAN_TIMEOUT_SECS, MAX_LEAN_MEMORY_MB,
-    MAX_LEAN_THREADS, MAX_REMOTE_PAYLOAD_BYTES, MIN_LEAN_MEMORY_MB, MIN_LEAN_THREADS,
+use self::capacity_keepalive::{
+    announce_capacity, parse_capacity_response, spawn_capacity_keepalive, stop_capacity_keepalive,
+    CapacityKeepalive, CapacityKeepaliveHandle, CapacityScopeHeaders, CapacityTracker,
+    CAPACITY_SEQ_HEADER,
 };
+use self::http_errors::{
+    check_status, classify_complete_error, sleep_interruptible, sleep_probe_cooldown,
+    warn_high_lean_threads, CompleteLogSummary,
+};
+
+use self::plan::{
+    dispatch_plan, is_safe_abs_path, load_plan, load_runner_job, DispatchOutcome, LocalLeanConfig,
+    LocalRunnerConfig, Plan, RemoteLeanPayload, RemoteRunnerPayload, DEFAULT_LEAN_MEMORY_MB,
+    DEFAULT_LEAN_TIMEOUT_SECS, DEFAULT_RUNNER_OUTPUT_BYTES, DEFAULT_RUNNER_TIMEOUT_SECS,
+    MAX_LEAN_MEMORY_MB, MAX_LEAN_THREADS, MAX_REMOTE_PAYLOAD_BYTES,
+    MAX_REMOTE_RUNNER_PAYLOAD_BYTES, MAX_RUNNER_ARGS, MAX_RUNNER_ARG_BYTES,
+    MAX_RUNNER_OUTPUT_BYTES, MAX_RUNNER_TIMEOUT_SECS, MIN_LEAN_MEMORY_MB, MIN_LEAN_THREADS,
+    RUNNER_MIN_RESERVATION_BYTES, RUNNER_VM_HEADROOM_BYTES,
+};
+use self::retry::{transport_error, Retry};
 use pm_executor::capacity::{
-    AdmissionError, MemoryPressure, MemorySample, ReservationLedger, ResourceNeed,
+    AdmissionError, MemoryPressure, MemorySample, ReservationLedger, ResourceBudget, ResourceNeed,
 };
 use pm_verifier_contract::protocol::{
-    is_valid_identifier, is_valid_sha256_hex, ExecutionLease, Outcome, Receipt, Request,
+    is_valid_identifier, is_valid_sha256_hex, ExecutionLease, FailureClass, Outcome, Receipt,
+    Request, ELAPSED_MS_HEADER, PEAK_RSS_KB_HEADER,
 };
 use reqwest::blocking::Client;
 use serde::Deserialize;
@@ -29,7 +48,7 @@ use std::{
     env, fmt,
     fs::{self, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -44,7 +63,6 @@ const MIN_POLL_MS: u64 = 50;
 const MAX_POLL_MS: u64 = 60_000;
 const DEFAULT_WAIT_SECS: u64 = 20;
 const MAX_WAIT_SECS: u64 = 25;
-const MAX_BACKOFF_SECS: u64 = 30;
 const MAX_RENEW_SECS: u64 = 60;
 const DEFAULT_RUNNER_MAX_MEM_BYTES: u64 = 4 << 30;
 const MIN_RUNNER_MAX_MEM_BYTES: u64 = 64 << 20;
@@ -188,8 +206,11 @@ pub enum ServiceError {
     Unavailable(&'static str),
     Signal,
     Transport,
+    Disconnected,
+    RetryAfter(u16, Duration),
     Unauthorized,
     HttpStatus(u16),
+    ProbeFailed { cooldown_secs: Option<u64> },
     Decode(&'static str),
     LeaseBinding,
     LeaseLost,
@@ -204,9 +225,18 @@ impl fmt::Display for ServiceError {
                 f,
                 "verifier service error: failed to install signal handler"
             ),
+            Self::RetryAfter(code, delay) => write!(
+                f,
+                "verifier service error: HTTP {code}, retry after {delay:?}"
+            ),
+            Self::Disconnected => write!(
+                f,
+                "verifier service error: connection refused, reset or truncated"
+            ),
             Self::Transport => write!(f, "verifier service error: transport failure"),
             Self::Unauthorized => write!(f, "verifier service error: authentication rejected"),
             Self::HttpStatus(code) => write!(f, "verifier service error: HTTP status {code}"),
+            Self::ProbeFailed { .. } => write!(f, "verifier service error: admission probe failed"),
             Self::Decode(msg) => write!(f, "verifier service error: invalid response ({msg})"),
             Self::LeaseBinding => write!(f, "verifier service error: lease binding mismatch"),
             Self::LeaseLost => write!(f, "verifier service error: lease lost during execution"),
@@ -218,7 +248,13 @@ impl std::error::Error for ServiceError {}
 
 impl ServiceError {
     fn is_transient(&self) -> bool {
-        matches!(self, Self::Transport | Self::HttpStatus(429 | 500..=599))
+        matches!(
+            self,
+            Self::Transport
+                | Self::Disconnected
+                | Self::RetryAfter(..)
+                | Self::HttpStatus(429 | 500..=599)
+        )
     }
 }
 
@@ -288,9 +324,11 @@ struct ServiceConfig {
     environment: Option<String>,
     plans: Option<PathBuf>,
     local_lean: Option<LocalLeanConfig>,
+    local_runner: Option<LocalRunnerConfig>,
+    workspace_lock: Option<PathBuf>,
+    sandbox: pm_executor::SandboxPolicy,
     verified_modules: std::sync::Mutex<BTreeSet<String>>,
-    configured_modules: BTreeSet<String>,
-    modules_measured: AtomicBool,
+    pending_modules: Mutex<Vec<String>>,
     specialized: Option<lanes::Specialized>,
     poll_interval: Duration,
     wait_secs: u64,
@@ -304,7 +342,9 @@ struct ServiceConfig {
     pub(super) proc_path: PathBuf,
     pub(super) cgroups_path: PathBuf,
     pub(super) pressure: Arc<Mutex<MemoryPressure>>,
+    max_concurrency: u16,
     pub(super) ledger: ReservationLedger,
+    capacity_tracker: CapacityTracker,
 }
 
 impl ServiceConfig {
@@ -344,20 +384,11 @@ impl ServiceConfig {
             None
         };
 
-        let worker_id = match options.worker_id {
-            Some(v) => v,
-            None => match optional_env_var("PM_VERIFY_WORKER_ID")? {
-                Some(v) => v,
-                None if token.starts_with("pmt_") => {
-                    let digest = hex::encode(Sha256::digest(token.as_bytes()));
-                    format!("draft-{}", &digest[..12])
-                }
-                None => return Err(ServiceError::Config("missing PM_VERIFY_WORKER_ID")),
-            },
-        };
-        if !is_valid_identifier(&worker_id) {
-            return Err(ServiceError::Config("invalid worker_id"));
-        }
+        let worker_id = resolve_worker_id(
+            &token,
+            options.worker_id,
+            optional_env_var("PM_VERIFY_WORKER_ID")?,
+        )?;
 
         let capability = match options.capability {
             Some(v) => Some(v),
@@ -387,6 +418,15 @@ impl ServiceConfig {
             }
         }
         let local_lean = parse_local_lean_config(optional_env_var)?;
+        if let Some(ref local) = local_lean {
+            pm_executor::TrustedBaseline {
+                lean_toolchain: &local.toolchain,
+                lake_manifest_sha256: &local.manifest_sha256,
+                project_revision: &local.revision,
+            }
+            .validate_deployed(&local.directory)
+            .map_err(ServiceError::Config)?;
+        }
         let configured_modules =
             modules::parse(optional_env_var("PM_VERIFY_LEAN_MODULES")?.as_deref())?;
         if !configured_modules.is_empty() {
@@ -407,9 +447,27 @@ impl ServiceConfig {
             local_lean.as_ref(),
             optional_env_var,
         )?;
-        if plans.is_none() && local_lean.is_none() {
+        let is_build_lane = specialized.as_ref().is_some_and(|s| s.lane.is_build());
+        let workspace_lock =
+            parse_workspace_lock(optional_env_var("PM_VERIFY_WORKSPACE_LOCK")?, is_build_lane)?;
+        let runner_allowlist = parse_runner_allowlist_env(env::var("PM_VERIFY_RUNNER_ALLOWLIST"))?;
+        let runner_max_mem_bytes =
+            parse_runner_max_mem_bytes(optional_env_var("PM_VERIFY_RUNNER_MAX_MEM_BYTES")?)?;
+        let local_runner = parse_local_runner_config(optional_env_var, runner_allowlist.as_ref())?;
+        if local_runner.is_some()
+            && capability
+                .as_deref()
+                .is_some_and(|cap| cap.starts_with("lean4:"))
+        {
             return Err(ServiceError::Config(
-                "PM_VERIFY_PLANS or complete PM_VERIFY_LEAN_* baseline required",
+                "PM_VERIFY_RUNNER_BIN cannot be used with a lean4:* capability",
+            ));
+        }
+        let sandbox_mode = parse_sandbox_mode(optional_env_var("PM_VERIFY_SANDBOX")?.as_deref())?;
+        let sandbox = resolve_sandbox_policy(sandbox_mode)?;
+        if plans.is_none() && local_lean.is_none() && local_runner.is_none() {
+            return Err(ServiceError::Config(
+                "PM_VERIFY_PLANS, PM_VERIFY_LEAN_*, or PM_VERIFY_RUNNER_BIN baseline required",
             ));
         }
 
@@ -459,18 +517,18 @@ impl ServiceConfig {
             options.drain_timeout_secs,
             optional_env_var("PM_VERIFY_DRAIN_TIMEOUT_SECS")?,
         )?;
+        let max_concurrency =
+            pm_executor::resources::max_concurrency_limit().map_err(ServiceError::Config)?;
 
-        let runner_allowlist = parse_runner_allowlist_env(env::var("PM_VERIFY_RUNNER_ALLOWLIST"))?;
-        let runner_max_mem_bytes =
-            parse_runner_max_mem_bytes(optional_env_var("PM_VERIFY_RUNNER_MAX_MEM_BYTES")?)?;
         let heartbeat_file = crate::resolve_heartbeat_path();
         if !is_safe_abs_path(&heartbeat_file) {
             return Err(ServiceError::Config("absolute heartbeat path required"));
         }
 
-        let mathlib = capability
-            .as_deref()
-            .is_none_or(|cap| cap.starts_with("lean4:"))
+        let mathlib = local_runner.is_none()
+            && capability
+                .as_deref()
+                .is_none_or(|cap| cap.starts_with("lean4:"))
             && local_lean.as_ref().is_none_or(|lean| {
                 !lean.memory_explicit || lean.memory_mb >= plan::MATHLIB_LEAN_MEMORY_MB
             });
@@ -479,11 +537,21 @@ impl ServiceConfig {
             capability.as_deref(),
             environment.as_deref(),
             &local_lean,
+            &local_runner,
             runner_max_mem_bytes,
         );
-        let (budget, _memory_sample) =
-            pm_executor::resources::sample_budget(Path::new("/proc"), Path::new("/sys/fs/cgroup"));
+        let (budget, _memory_sample) = pm_executor::resources::sample_budget_with_limit(
+            Path::new("/proc"),
+            Path::new("/sys/fs/cgroup"),
+            local_lean.as_ref().map_or(1, |lean| lean.threads),
+            max_concurrency,
+        );
         if let Some(lean) = &local_lean {
+            if lean.threads_explicit && budget.cpu_millis > 0 {
+                slot_lean_threads(Some(lean.threads), budget).map_err(|_| {
+                    ServiceError::Config("PM_VERIFY_LEAN_THREADS exceeds per-slot CPU budget")
+                })?;
+            }
             eprintln!(
                 "Lean configuration: memory={} MiB ({}), threads={}, timeout={}s",
                 lean.memory_mb,
@@ -499,8 +567,14 @@ impl ServiceConfig {
                 },
                 lean.timeout_secs
             );
+            warn_high_lean_threads(lean.threads, lean.threads_explicit);
         }
-        eprintln!("Worker budget: {} millicores, {} bytes, serial admission; shared RSS attribution unavailable", budget.cpu_millis,budget.memory_bytes);
+        eprintln!(
+            "Worker budget: {} millicores, {} bytes, {} execution slots; shared RSS attribution unavailable",
+            budget.cpu_millis,
+            budget.memory_bytes,
+            budget.slots
+        );
         let ledger = ReservationLedger::new(budget);
         Ok(Self {
             base,
@@ -511,9 +585,11 @@ impl ServiceConfig {
             environment,
             plans,
             local_lean,
+            local_runner,
+            workspace_lock,
+            sandbox,
             verified_modules: std::sync::Mutex::new(BTreeSet::new()),
-            configured_modules,
-            modules_measured: AtomicBool::new(false),
+            pending_modules: Mutex::new(configured_modules.into_iter().collect()),
             specialized,
             poll_interval: Duration::from_millis(poll_ms),
             wait_secs,
@@ -524,12 +600,40 @@ impl ServiceConfig {
             heartbeat_file,
             config_id,
             mathlib,
+            max_concurrency,
             proc_path: PathBuf::from("/proc"),
             cgroups_path: PathBuf::from("/sys/fs/cgroup"),
             pressure: Arc::new(Mutex::new(MemoryPressure::default())),
             ledger,
+            capacity_tracker: CapacityTracker::default(),
         })
     }
+}
+
+fn resolve_worker_id(
+    token: &str,
+    cli_worker_id: Option<String>,
+    env_worker_id: Option<String>,
+) -> Result<String, ServiceError> {
+    let explicit = cli_worker_id.or(env_worker_id);
+    let worker_id = if token.starts_with("pmt_") {
+        let digest = hex::encode(Sha256::digest(token.as_bytes()));
+        let derived = format!("draft-{}", &digest[..12]);
+        if let Some(supplied) = explicit {
+            if supplied != derived {
+                return Err(ServiceError::Config(
+                    "PM_VERIFY_WORKER_ID / --worker-id does not match PAT-derived identity; leave unset for pmt_* PATs (or re-run installer after PAT rotation) and use PM_VERIFY_DISPLAY_NAME / --display-name for labels",
+                ));
+            }
+        }
+        derived
+    } else {
+        explicit.ok_or(ServiceError::Config("missing PM_VERIFY_WORKER_ID"))?
+    };
+    if !is_valid_identifier(&worker_id) {
+        return Err(ServiceError::Config("invalid worker_id"));
+    }
+    Ok(worker_id)
 }
 
 fn encode_display_name_header(value: &str) -> String {
@@ -547,12 +651,13 @@ fn service_config_id(
     capability: Option<&str>,
     environment: Option<&str>,
     lean: &Option<LocalLeanConfig>,
+    runner: &Option<LocalRunnerConfig>,
     runner_max_mem_bytes: u64,
 ) -> String {
     let mut hash = Sha256::new();
-    // Re-evaluate exclusions made before local-plan retries and comment-aware
-    // import admission. This version is private to the capacity fingerprint.
-    hash.update(b"proofmesh-worker-capacity-v2\0");
+    // Re-evaluate exclusions made before local-plan retries, comment-aware
+    // import admission, and canonical runner-v1 CLI config pinning.
+    hash.update(b"proofmesh-worker-capacity-v3\0");
     for value in [
         worker_id,
         capability.unwrap_or(""),
@@ -569,6 +674,21 @@ fn service_config_id(
         hash.update(lean.timeout_secs.to_be_bytes());
         hash.update(lean.toolchain.as_bytes());
         hash.update(lean.manifest_sha256.as_bytes());
+    }
+    if let Some(runner) = runner {
+        hash.update([1u8]);
+        let prog = runner.program.as_os_str().as_encoded_bytes();
+        hash.update((prog.len() as u64).to_be_bytes());
+        hash.update(prog);
+        hash.update((runner.args.len() as u64).to_be_bytes());
+        for arg in &runner.args {
+            hash.update((arg.len() as u64).to_be_bytes());
+            hash.update(arg.as_bytes());
+        }
+        hash.update(runner.timeout_secs.to_be_bytes());
+        hash.update((runner.max_output_bytes as u64).to_be_bytes());
+    } else {
+        hash.update([0u8]);
     }
     hex::encode(hash.finalize())
 }
@@ -650,6 +770,132 @@ fn optional_env_var(name: &'static str) -> Result<Option<String>, ServiceError> 
         Ok(v) if v.is_empty() => Ok(None),
         Ok(v) => Ok(Some(v)),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SandboxMode {
+    Auto,
+    Bwrap,
+    External,
+    UnsafeNone,
+}
+
+fn parse_sandbox_mode(raw: Option<&str>) -> Result<SandboxMode, ServiceError> {
+    match raw {
+        None | Some("auto") => Ok(SandboxMode::Auto),
+        Some("bwrap") => Ok(SandboxMode::Bwrap),
+        Some("external") => Ok(SandboxMode::External),
+        Some("unsafe-none") => Ok(SandboxMode::UnsafeNone),
+        Some(_) => Err(ServiceError::Config(
+            "invalid PM_VERIFY_SANDBOX (expected auto|bwrap|external|unsafe-none)",
+        )),
+    }
+}
+
+fn resolve_sandbox_policy_with(
+    mode: SandboxMode,
+    external_isolated: bool,
+    bwrap_probe: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<pm_executor::SandboxPolicy, ServiceError> {
+    match mode {
+        SandboxMode::Auto => {
+            if external_isolated {
+                return Ok(pm_executor::SandboxPolicy::Direct {
+                    readonly_stdin: true,
+                });
+            }
+            match bwrap_probe() {
+                Ok(bwrap_bin) => Ok(pm_executor::SandboxPolicy::Bubblewrap {
+                    bwrap_bin,
+                    readonly_stdin: true,
+                }),
+                Err(reason) => {
+                    eprintln!(
+                        concat!(
+                            "verifier service error: PM_VERIFY_SANDBOX=auto fail-closed: ",
+                            "no external isolation detected and bwrap probe failed ({})"
+                        ),
+                        reason
+                    );
+                    Err(ServiceError::Config(concat!(
+                        "no OS sandbox available (container/systemd external isolation or ",
+                        "working bwrap required; set PM_VERIFY_SANDBOX=unsafe-none only for ",
+                        "trusted local testing)"
+                    )))
+                }
+            }
+        }
+        SandboxMode::Bwrap => match bwrap_probe() {
+            Ok(bwrap_bin) => Ok(pm_executor::SandboxPolicy::Bubblewrap {
+                bwrap_bin,
+                readonly_stdin: true,
+            }),
+            Err(reason) => {
+                eprintln!("verifier service error: PM_VERIFY_SANDBOX=bwrap failed: {reason}");
+                Err(ServiceError::Config(
+                    "PM_VERIFY_SANDBOX=bwrap requires a working bwrap binary",
+                ))
+            }
+        },
+        SandboxMode::External => {
+            if external_isolated {
+                Ok(pm_executor::SandboxPolicy::Direct {
+                    readonly_stdin: true,
+                })
+            } else {
+                Err(ServiceError::Config(concat!(
+                    "PM_VERIFY_SANDBOX=external requires external isolation ",
+                    "(NoNewPrivs=1, zero CapEff, and container or zero CapBnd)"
+                )))
+            }
+        }
+        SandboxMode::UnsafeNone => {
+            eprintln!(concat!(
+                "verifier service warning: PM_VERIFY_SANDBOX=unsafe-none selected; ",
+                "running without container/bwrap isolation"
+            ));
+            Ok(pm_executor::SandboxPolicy::Direct {
+                readonly_stdin: false,
+            })
+        }
+    }
+}
+
+fn resolve_sandbox_policy(mode: SandboxMode) -> Result<pm_executor::SandboxPolicy, ServiceError> {
+    let external = pm_executor::detect_external_isolation();
+    resolve_sandbox_policy_with(mode, external, || {
+        let bin = pm_executor::default_bwrap_path().ok_or_else(|| {
+            "bwrap binary not found in /usr/bin, /bin, or /usr/local/bin".to_owned()
+        })?;
+        pm_executor::probe_bwrap(&bin)?;
+        Ok(bin)
+    })
+}
+
+fn parse_workspace_lock(
+    raw: Option<String>,
+    is_build_lane: bool,
+) -> Result<Option<PathBuf>, ServiceError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if is_build_lane {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_WORKSPACE_LOCK is not allowed on build lanes",
+        ));
+    }
+    let path = PathBuf::from(val);
+    if !is_safe_abs_path(&path) {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_WORKSPACE_LOCK must be an absolute path without parent traversal",
+        ));
+    }
+    if path.file_name().is_none() || path.parent().is_none_or(|p| !p.is_dir()) {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_WORKSPACE_LOCK must point inside an existing directory",
+        ));
+    }
+    Ok(Some(path))
 }
 
 fn is_lower_hex(value: &str, len: usize) -> bool {
@@ -760,6 +1006,94 @@ fn parse_local_lean_config(
     }))
 }
 
+fn parse_local_runner_config(
+    mut get: impl FnMut(&'static str) -> Result<Option<String>, ServiceError>,
+    allowlist: Option<&BTreeSet<PathBuf>>,
+) -> Result<Option<LocalRunnerConfig>, ServiceError> {
+    let bin = get("PM_VERIFY_RUNNER_BIN")?;
+    let args_raw = get("PM_VERIFY_RUNNER_ARGS")?;
+    let timeout_raw = get("PM_VERIFY_RUNNER_TIMEOUT_SECS")?;
+    let output_raw = get("PM_VERIFY_RUNNER_OUTPUT_BYTES")?;
+
+    let any = [&bin, &args_raw, &timeout_raw, &output_raw]
+        .iter()
+        .any(|v| v.is_some());
+    if !any {
+        return Ok(None);
+    }
+
+    let raw_bin = bin.ok_or(ServiceError::Config("missing PM_VERIFY_RUNNER_BIN"))?;
+    let path = PathBuf::from(raw_bin);
+    if !is_safe_abs_path(&path) {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_RUNNER_BIN must be an absolute path without parent traversal",
+        ));
+    }
+    let canonical = fs::canonicalize(&path)
+        .map_err(|_| ServiceError::Config("PM_VERIFY_RUNNER_BIN cannot be resolved"))?;
+    if !fs::metadata(&canonical)
+        .ok()
+        .is_some_and(|m| m.is_file() && m.mode() & 0o111 != 0 && m.mode() & 0o002 == 0)
+    {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_RUNNER_BIN must be a non-world-writable executable regular file",
+        ));
+    }
+    if !allowlist.is_some_and(|allowed| allowed.contains(&canonical)) {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_RUNNER_BIN must be listed in PM_VERIFY_RUNNER_ALLOWLIST",
+        ));
+    }
+
+    let args = match args_raw {
+        None => Vec::new(),
+        Some(raw) => {
+            let parsed: Vec<String> = serde_json::from_str(&raw).map_err(|_| {
+                ServiceError::Config("PM_VERIFY_RUNNER_ARGS must be a JSON string array")
+            })?;
+            if parsed.len() > MAX_RUNNER_ARGS
+                || !parsed
+                    .iter()
+                    .all(|a| a.len() <= MAX_RUNNER_ARG_BYTES && !a.as_bytes().contains(&0))
+            {
+                return Err(ServiceError::Config("invalid PM_VERIFY_RUNNER_ARGS"));
+            }
+            parsed
+        }
+    };
+
+    let timeout_secs = match timeout_raw {
+        None => DEFAULT_RUNNER_TIMEOUT_SECS,
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| ServiceError::Config("invalid PM_VERIFY_RUNNER_TIMEOUT_SECS"))?,
+    };
+    if !(1..=MAX_RUNNER_TIMEOUT_SECS).contains(&timeout_secs) {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_RUNNER_TIMEOUT_SECS out of allowed range [1, 600]",
+        ));
+    }
+
+    let max_output_bytes = match output_raw {
+        None => DEFAULT_RUNNER_OUTPUT_BYTES,
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| ServiceError::Config("invalid PM_VERIFY_RUNNER_OUTPUT_BYTES"))?,
+    };
+    if !(1024..=MAX_RUNNER_OUTPUT_BYTES).contains(&max_output_bytes) {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_RUNNER_OUTPUT_BYTES out of allowed range [1024, 262144]",
+        ));
+    }
+
+    Ok(Some(LocalRunnerConfig {
+        program: canonical,
+        args,
+        timeout_secs,
+        max_output_bytes,
+    }))
+}
+
 fn parse_runner_allowlist_env(
     raw: Result<String, env::VarError>,
 ) -> Result<Option<BTreeSet<PathBuf>>, ServiceError> {
@@ -842,21 +1176,7 @@ struct Claim {
 }
 
 pub(super) fn capability_matches(configured: &str, claimed: &str) -> bool {
-    configured == claimed
-        || (matches!(configured, "lean4:l1" | "lean4:l1-glue") && claimed == "lean4:l1-draft")
-}
-
-fn check_status(
-    resp: reqwest::blocking::Response,
-) -> Result<reqwest::blocking::Response, ServiceError> {
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(resp);
-    }
-    match status.as_u16() {
-        401 | 403 => Err(ServiceError::Unauthorized),
-        code => Err(ServiceError::HttpStatus(code)),
-    }
+    configured == claimed || (configured == "lean4:l1" && claimed == "lean4:l1-draft")
 }
 
 #[derive(Deserialize)]
@@ -874,7 +1194,12 @@ fn capacity_url(cfg: &ServiceConfig) -> Result<reqwest::Url, ServiceError> {
 
 fn current_capacity(cfg: &ServiceConfig) -> Result<MemorySample, &'static str> {
     let mut pressure = cfg.pressure.lock().unwrap_or_else(|e| e.into_inner());
-    let (budget, sample) = pm_executor::resources::sample_budget(&cfg.proc_path, &cfg.cgroups_path);
+    let (budget, sample) = pm_executor::resources::sample_budget_with_limit(
+        &cfg.proc_path,
+        &cfg.cgroups_path,
+        cfg.local_lean.as_ref().map_or(1, |lean| lean.threads),
+        cfg.max_concurrency,
+    );
     cfg.ledger.update_budget(budget);
     pressure.update(Instant::now(), || {
         if budget.cpu_millis == 0 || budget.memory_bytes == 0 {
@@ -896,8 +1221,24 @@ fn current_capacity(cfg: &ServiceConfig) -> Result<MemorySample, &'static str> {
     Ok(sample)
 }
 
+// The shared resolver rounds fractional quotas up. Only a sub-core worker
+// needs that exception: whole threads on all slots must fit simultaneously.
+fn slot_lean_threads(
+    explicit: Option<u16>,
+    budget: ResourceBudget,
+) -> Result<u16, pm_executor::settings::ThreadConfigError> {
+    let share = budget.cpu_millis / u64::from(budget.slots.max(1));
+    let quota = if share < 1000 {
+        share
+    } else {
+        share / 1000 * 1000
+    };
+    pm_executor::settings::resolve_lean_threads(explicit, u16::MAX, quota)
+}
+
 fn plan_need(plan: &mut Plan, cfg: &ServiceConfig) -> Result<ResourceNeed, &'static str> {
-    let cpu = cfg.ledger.budget().cpu_millis;
+    let budget = cfg.ledger.budget();
+    let cpu = budget.cpu_millis;
     match plan {
         Plan::Lean(lean) => {
             if let Some(operator) = &cfg.local_lean {
@@ -914,12 +1255,8 @@ fn plan_need(plan: &mut Plan, cfg: &ServiceConfig) -> Result<ResourceNeed, &'sta
                     }
                 }
             }
-            lean.threads = pm_executor::settings::resolve_lean_threads(
-                lean.threads_explicit.then_some(lean.threads),
-                u16::MAX,
-                cpu,
-            )
-            .map_err(|_| "Lean threads exceed effective CPU quota")?;
+            lean.threads = slot_lean_threads(lean.threads_explicit.then_some(lean.threads), budget)
+                .map_err(|_| "Lean threads exceed effective CPU quota")?;
             if lean.mathlib_required && lean.memory_mb < plan::MATHLIB_LEAN_MEMORY_MB {
                 return Err("Mathlib exceeds explicit Lean memory ceiling");
             }
@@ -929,40 +1266,54 @@ fn plan_need(plan: &mut Plan, cfg: &ServiceConfig) -> Result<ResourceNeed, &'sta
                 cpu,
             ))
         }
-        Plan::Runner(_) => Ok(ResourceNeed {
-            cpu_millis: 1000.min(cpu),
-            memory_bytes: cfg.runner_max_mem_bytes.saturating_add(256 << 20),
-        }),
+        Plan::Runner(runner) => {
+            let Some((_, job)) = load_runner_job(runner, &runner.request) else {
+                // Corrupt or digest-mismatched local/remote job fails closed in dispatch_plan
+                // rather than looping on resource declines.
+                return Ok(ResourceNeed {
+                    cpu_millis: 1000.min(cpu),
+                    memory_bytes: cfg.runner_max_mem_bytes.min(RUNNER_MIN_RESERVATION_BYTES),
+                });
+            };
+            let job_mem_bytes = job.max_memory_mb.saturating_mul(1 << 20);
+            if job_mem_bytes > cfg.runner_max_mem_bytes {
+                return Err("runner job max_memory_mb exceeds PM_VERIFY_RUNNER_MAX_MEM_BYTES");
+            }
+            let req_cpu = (job.max_cpus * 1000.0).ceil();
+            if !req_cpu.is_finite() || req_cpu < 1.0 || req_cpu > cpu as f64 {
+                return Err("runner job max_cpus exceeds static CPU budget");
+            }
+            runner.timeout_secs = runner.timeout_secs.min(job.timeout_secs);
+            runner.max_output_bytes = runner
+                .max_output_bytes
+                .min(job.max_output_bytes.min(usize::MAX as u64) as usize);
+            if runner.timeout_secs == 0 || runner.max_output_bytes < 1024 {
+                return Err("runner job timeout or max_output_bytes out of bounds");
+            }
+            Ok(ResourceNeed {
+                cpu_millis: (req_cpu as u64).max(1),
+                memory_bytes: job_mem_bytes
+                    .saturating_add(RUNNER_VM_HEADROOM_BYTES)
+                    .min(cfg.runner_max_mem_bytes),
+            })
+        }
     }
 }
 
 fn scoped_request(
-    mut claim: reqwest::blocking::RequestBuilder,
+    claim: reqwest::blocking::RequestBuilder,
     cfg: &ServiceConfig,
 ) -> reqwest::blocking::RequestBuilder {
-    if cfg.specialized.is_some() {
-        claim = claim
-            .header(
-                "x-pm-capability",
-                cfg.capability.as_deref().unwrap_or_default(),
-            )
-            .header(
-                "x-pm-environment",
-                cfg.environment.as_deref().unwrap_or_default(),
-            )
-            .header("x-pm-worker-id", &cfg.worker_id);
-    } else {
-        claim = claim.header("x-pm-capabilities", "allow-sorry,probe");
-    }
-    claim
+    CapacityScopeHeaders::from_cfg(cfg).apply(claim)
 }
 
 fn capacity_payload(cfg: &ServiceConfig, available_slots: u8, reason: &str) -> serde_json::Value {
     let budget = cfg.ledger.budget();
     let config_id = hex::encode(Sha256::digest(format!(
-        "{}:{}:{}",
-        cfg.config_id, budget.cpu_millis, budget.memory_bytes
+        "{}:{}:{}:{}",
+        cfg.config_id, budget.cpu_millis, budget.memory_bytes, budget.slots
     )));
+    let max_slots = budget.slots.min(64) as u8;
     let mathlib = cfg.mathlib
         && pm_executor::resources::lean_need(
             1,
@@ -978,58 +1329,17 @@ fn capacity_payload(cfg: &ServiceConfig, available_slots: u8, reason: &str) -> s
             <= budget.memory_bytes;
     json!({
         "protocol": 1,
-        "available_slots": available_slots,
+        "available_slots": available_slots.min(max_slots),
+        "max_slots": max_slots,
+        "max_concurrency": max_slots,
         "reason": reason,
         "config_id": config_id,
         "mathlib": mathlib,
     })
 }
 
-/// Announces the current local service capacity. This request is also the
-/// protocol negotiation: an old server cannot safely receive a claim because
-/// it may dispatch a probe or honeypot whose timeout changes worker readiness.
-fn announce_capacity(
-    client: &Client,
-    cfg: &ServiceConfig,
-    available_slots: u8,
-    reason: &str,
-    shutdown: &ShutdownControl,
-) -> Result<Option<CapacityReply>, ServiceError> {
-    let body = capacity_payload(cfg, available_slots, reason);
-    let req = scoped_request(client.post(capacity_url(cfg)?), cfg)
-        .bearer_auth(&cfg.token)
-        .json(&body);
-    match run_until_force_stop(shutdown, move || {
-        let response = req.send().map_err(|_| ServiceError::Transport)?;
-        parse_capacity_response(response)
-    }) {
-        InterruptibleOp::Completed(Ok(reply)) => Ok(Some(reply)),
-        InterruptibleOp::Completed(Err(err)) => Err(err),
-        InterruptibleOp::ForceStopped => Ok(None),
-        InterruptibleOp::Disconnected => Err(ServiceError::Transport),
-    }
-}
-
-fn parse_capacity_response(
-    response: reqwest::blocking::Response,
-) -> Result<CapacityReply, ServiceError> {
-    if matches!(response.status().as_u16(), 404 | 405 | 501) {
-        return Err(ServiceError::Config(
-            "Server lacks Worker capacity protocol; upgrade Server before starting Worker",
-        ));
-    }
-    let response = check_status(response)?;
-    if response.status().as_u16() != 200 {
-        return Err(ServiceError::Config(
-            "unexpected capacity status; upgrade Server",
-        ));
-    }
-    let reply = response.json::<CapacityReply>().ok().filter(|reply| {
-        reply.protocol == 1 && reply.resource_decline && (1..=90).contains(&reply.ttl_secs)
-    });
-    reply.ok_or(ServiceError::Config(
-        "invalid capacity protocol response; upgrade Server before starting Worker",
-    ))
+fn active_announced_slots(cfg: &ServiceConfig) -> u8 {
+    cfg.ledger.used().2.min(cfg.ledger.budget().slots).min(64) as u8
 }
 
 enum InterruptibleOp<T> {
@@ -1089,12 +1399,16 @@ fn announce_draining_best_effort(
         return;
     }
     if shutdown.is_draining_delivered() || !shutdown.mark_draining_sync_attempted() {
+        cfg.capacity_tracker.clear_positive();
         return;
     }
     let Ok(url) = capacity_url(cfg) else {
+        cfg.capacity_tracker.clear_positive();
         return;
     };
+    let announcement = cfg.capacity_tracker.begin_announcement(0, None);
     let req = scoped_request(short_client.post(url), cfg)
+        .header(CAPACITY_SEQ_HEADER, &announcement.header_value)
         .bearer_auth(&cfg.token)
         .json(&capacity_payload(cfg, 0, "draining"));
     if matches!(
@@ -1114,12 +1428,16 @@ fn spawn_draining_announcement(
     shutdown: &ShutdownControl,
 ) {
     if shutdown.is_draining_delivered() {
+        cfg.capacity_tracker.clear_positive();
         return;
     }
     let Ok(url) = capacity_url(cfg) else {
+        cfg.capacity_tracker.clear_positive();
         return;
     };
+    let announcement = cfg.capacity_tracker.begin_announcement(0, None);
     let req = scoped_request(short_client.post(url), cfg)
+        .header(CAPACITY_SEQ_HEADER, &announcement.header_value)
         .bearer_auth(&cfg.token)
         .json(&capacity_payload(cfg, 0, "draining"));
     let delivered = Arc::clone(&shutdown.draining_delivered);
@@ -1147,6 +1465,7 @@ fn is_loopback_url(url: &reqwest::Url) -> bool {
 
 fn build_http_client(base: &reqwest::Url, timeout: Duration) -> Result<Client, ServiceError> {
     let mut builder = Client::builder()
+        .retry(reqwest::retry::never())
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none());
     if is_loopback_url(base) {
@@ -1268,7 +1587,8 @@ fn spawn_lease_renewer(
     let (exit_tx, exit_rx) = mpsc::channel();
     let handle = thread::spawn(move || {
         let _exit_signal = ExitSignal(exit_tx);
-        let mut next_renew = Instant::now() + interval;
+        let mut retry = Retry::default();
+        let mut next_renew = Some(Instant::now() + interval);
         while !done.load(Ordering::Acquire) {
             // During bounded drain (Draining { .. }), keep renewing the active lease.
             // Only ForceStop (2nd SIGTERM, SIGINT, or drain timeout) cancels execution.
@@ -1276,26 +1596,19 @@ fn spawn_lease_renewer(
                 cancel.store(true, Ordering::Release);
                 break;
             }
-            if Instant::now() >= next_renew {
+            if next_renew.is_some_and(|due| Instant::now() >= due) {
                 let req = client
                     .post(renew_url.clone())
                     .bearer_auth(&token)
                     .json(&json!({ "request_id": request_id, "lease_id": lease_id }));
-                enum RenewOutcome {
-                    Renewed(bool),
-                    Unauthorized,
-                    Lost,
-                    Transient,
-                }
+                let req = retry.request(req);
                 let req_lease_id = lease_id.clone();
                 let req_request_id = request_id.clone();
                 let req_worker_id = worker_id.clone();
                 #[cfg(test)]
                 let body_started = shutdown.renew_body_started.clone();
                 let outcome = match run_until_force_stop(&shutdown, move || {
-                    let Ok(resp) = req.send() else {
-                        return RenewOutcome::Transient;
-                    };
+                    let resp = req?.send().map_err(transport_error)?;
                     let code = resp.status().as_u16();
                     if resp.status().is_success() {
                         #[cfg(test)]
@@ -1310,21 +1623,22 @@ fn spawn_lease_renewer(
                             }
                             resp
                         };
-                        let valid = resp.json::<ExecutionLease>().ok().is_some_and(|renewed| {
-                            renewed.validate().is_ok()
-                                && renewed.lease_id == req_lease_id
-                                && renewed.request_id == req_request_id
-                                && renewed.worker_id == req_worker_id
-                                && renewed.epoch == epoch
-                                && renewed.attempt == attempt
-                        });
-                        RenewOutcome::Renewed(valid)
+                        let renewed = resp
+                            .json::<ExecutionLease>()
+                            .map_err(|err| retry::decode_error(err, ServiceError::LeaseLost))?;
+                        let valid = renewed.validate().is_ok()
+                            && renewed.lease_id == req_lease_id
+                            && renewed.request_id == req_request_id
+                            && renewed.worker_id == req_worker_id
+                            && renewed.epoch == epoch
+                            && renewed.attempt == attempt;
+                        valid.then_some(()).ok_or(ServiceError::LeaseLost)
                     } else if matches!(code, 401 | 403) {
-                        RenewOutcome::Unauthorized
+                        Err(ServiceError::Unauthorized)
                     } else if matches!(code, 404 | 409) {
-                        RenewOutcome::Lost
+                        Err(ServiceError::LeaseLost)
                     } else {
-                        RenewOutcome::Transient
+                        Err(retry::status_error(&resp))
                     }
                 }) {
                     InterruptibleOp::ForceStopped => {
@@ -1332,28 +1646,20 @@ fn spawn_lease_renewer(
                         break;
                     }
                     InterruptibleOp::Completed(outcome) => outcome,
-                    InterruptibleOp::Disconnected => RenewOutcome::Transient,
+                    InterruptibleOp::Disconnected => Err(ServiceError::Transport),
                 };
                 let mut retry_delay = interval;
                 match outcome {
-                    RenewOutcome::Renewed(valid) => {
-                        if !valid {
-                            if completing.load(Ordering::Acquire) {
-                                state.store(RENEW_CONFLICT_DURING_COMPLETE, Ordering::Release);
-                            } else {
-                                state.store(RENEW_LOST, Ordering::Release);
-                                cancel.store(true, Ordering::Release);
-                            }
-                            break;
-                        }
+                    Ok(()) => {
+                        retry = Retry::default();
                         touch_heartbeat(&heartbeat_file);
                     }
-                    RenewOutcome::Unauthorized => {
+                    Err(ServiceError::Unauthorized) => {
                         state.store(RENEW_UNAUTHORIZED, Ordering::Release);
                         cancel.store(true, Ordering::Release);
                         break;
                     }
-                    RenewOutcome::Lost => {
+                    Err(ServiceError::LeaseLost) => {
                         if completing.load(Ordering::Acquire) {
                             // A concurrent POST /v1/complete may have already consumed the lease.
                             state.store(RENEW_CONFLICT_DURING_COMPLETE, Ordering::Release);
@@ -1363,12 +1669,17 @@ fn spawn_lease_renewer(
                         }
                         break;
                     }
-                    RenewOutcome::Transient => {
-                        eprintln!("verifier service warning: transient lease renewal failure");
-                        retry_delay = interval.min(Duration::from_secs(RENEW_RETRY_CAP_SECS));
+                    Err(err) => {
+                        eprintln!("verifier service warning: renewal failed ({err})");
+                        retry_delay = if err.is_transient() {
+                            retry.delay(&err, Duration::from_secs(RENEW_RETRY_CAP_SECS))
+                        } else {
+                            retry = Retry::default();
+                            interval.max(Duration::from_secs(1))
+                        };
                     }
                 }
-                next_renew = Instant::now() + retry_delay;
+                next_renew = Instant::now().checked_add(retry_delay);
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -1472,6 +1783,16 @@ fn stop_lease_renewer(control: &RenewControl, renewer: &mut Option<LeaseRenewer>
     }
 }
 
+fn stop_job_background(
+    control: &RenewControl,
+    renewer: &mut Option<LeaseRenewer>,
+    keepalive: &mut Option<CapacityKeepaliveHandle>,
+) {
+    control.done.store(true, Ordering::Release);
+    stop_lease_renewer(control, renewer);
+    stop_capacity_keepalive(control, keepalive);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TickOutcome {
     Idle,
@@ -1515,7 +1836,7 @@ fn fetch_remote_lean_payload(
             401 | 403 => return RemotePayloadRaw::Error(ServiceError::Unauthorized),
             409 => return RemotePayloadRaw::Error(ServiceError::LeaseLost),
             404 => return RemotePayloadRaw::MissingOrInvalid,
-            code => return RemotePayloadRaw::Error(ServiceError::HttpStatus(code)),
+            _ => return RemotePayloadRaw::Error(retry::status_error(&resp)),
         }
         let mut raw = Vec::new();
         if resp
@@ -1548,19 +1869,97 @@ fn fetch_remote_lean_payload(
     RemotePayloadFetch::Found(Box::new(Plan::Lean(local_lean.build_plan(*payload))))
 }
 
+enum ClaimResponse {
+    Claimed(Box<Claim>),
+    Empty,
+    CapacityPaused,
+}
+
+fn fetch_remote_runner_payload(
+    client: &Client,
+    cfg: &ServiceConfig,
+    local_runner: &LocalRunnerConfig,
+    lease: &ExecutionLease,
+    request: &Request,
+    shutdown: &ShutdownControl,
+) -> RemotePayloadFetch {
+    let Ok(url) = cfg.base.join("v1/runner-payload") else {
+        return RemotePayloadFetch::Error(ServiceError::Config("invalid runner-payload endpoint"));
+    };
+    let req = client.post(url).bearer_auth(&cfg.token).json(&json!({
+        "request_id": lease.request_id,
+        "lease_id": lease.lease_id,
+    }));
+    enum RemoteRunnerRaw {
+        Found(Box<RemoteRunnerPayload>),
+        MissingOrInvalid,
+        Error(ServiceError),
+    }
+    let payload = match run_until_force_stop(shutdown, move || {
+        let Ok(resp) = req.send() else {
+            return RemoteRunnerRaw::Error(ServiceError::Transport);
+        };
+        match resp.status().as_u16() {
+            200 => {}
+            401 | 403 => return RemoteRunnerRaw::Error(ServiceError::Unauthorized),
+            409 => return RemoteRunnerRaw::Error(ServiceError::LeaseLost),
+            404 => return RemoteRunnerRaw::MissingOrInvalid,
+            _ => return RemoteRunnerRaw::Error(retry::status_error(&resp)),
+        }
+        let mut raw = Vec::new();
+        if resp
+            .take(MAX_REMOTE_RUNNER_PAYLOAD_BYTES + 1)
+            .read_to_end(&mut raw)
+            .is_err()
+            || raw.len() as u64 > MAX_REMOTE_RUNNER_PAYLOAD_BYTES
+        {
+            return RemoteRunnerRaw::MissingOrInvalid;
+        }
+        match serde_json::from_slice::<RemoteRunnerPayload>(&raw) {
+            Ok(payload) => RemoteRunnerRaw::Found(Box::new(payload)),
+            Err(_) => RemoteRunnerRaw::MissingOrInvalid,
+        }
+    }) {
+        InterruptibleOp::Completed(RemoteRunnerRaw::Found(payload)) => payload,
+        InterruptibleOp::Completed(RemoteRunnerRaw::MissingOrInvalid) => {
+            return RemotePayloadFetch::MissingOrInvalid;
+        }
+        InterruptibleOp::Completed(RemoteRunnerRaw::Error(err)) => {
+            return RemotePayloadFetch::Error(err);
+        }
+        InterruptibleOp::ForceStopped | InterruptibleOp::Disconnected => {
+            return RemotePayloadFetch::Error(ServiceError::Transport);
+        }
+    };
+    if payload.request != *request
+        || hex::encode(Sha256::digest(payload.job_json.as_bytes())) != request.content_sha256
+    {
+        return RemotePayloadFetch::MissingOrInvalid;
+    }
+    RemotePayloadFetch::Found(Box::new(Plan::Runner(local_runner.build_plan(*payload))))
+}
+
 fn execute_claim_request(
     claim_req: reqwest::blocking::RequestBuilder,
-) -> Result<Option<Claim>, ServiceError> {
-    let claim_resp = claim_req.send().map_err(|_| ServiceError::Transport)?;
-    if claim_resp.status().as_u16() == 422 {
-        return Err(ServiceError::Config(
-            "server scope or mandatory Mathlib challenge incompatible with Worker budget",
-        ));
+) -> Result<ClaimResponse, ServiceError> {
+    let claim_resp = claim_req.send().map_err(transport_error)?;
+    match claim_resp.status().as_u16() {
+        409 => return Ok(ClaimResponse::CapacityPaused),
+        422 => {
+            return Err(ServiceError::Config(
+                "server scope or mandatory Mathlib challenge incompatible with Worker budget",
+            ));
+        }
+        _ => {}
     }
     let claim_resp = check_status(claim_resp)?;
-    claim_resp
+    match claim_resp
         .json::<Option<Claim>>()
-        .map_err(|_| ServiceError::Decode("claim"))
+        .map_err(|err| retry::decode_error(err, ServiceError::Decode("claim")))?
+    {
+        Some(claim) => Ok(ClaimResponse::Claimed(Box::new(claim))),
+        None => Ok(ClaimResponse::Empty),
+    }
 }
 
 fn tick(
@@ -1570,83 +1969,90 @@ fn tick(
     shutdown: &ShutdownControl,
     long_poll: bool,
 ) -> Result<TickOutcome, ServiceError> {
-    if shutdown.phase() != ShutdownPhase::Running {
-        return Ok(TickOutcome::Stopped);
-    }
-    let sample = match current_capacity(cfg) {
-        Ok(sample) => sample,
-        Err(reason) => {
-            eprintln!("verifier service paused: {reason}");
-            if announce_capacity(client, cfg, 0, reason, shutdown)?.is_none() {
-                return Ok(TickOutcome::Stopped);
-            }
-            return Ok(TickOutcome::Paused);
-        }
-    };
-    let budget = cfg.ledger.budget();
-    if let Some(lean) = &cfg.local_lean {
-        if lean.threads_explicit
-            && pm_executor::settings::resolve_lean_threads(
-                Some(lean.threads),
-                u16::MAX,
-                budget.cpu_millis,
-            )
-            .is_err()
-        {
-            if announce_capacity(
-                client,
-                cfg,
-                0,
-                "configured threads exceed CPU budget",
-                shutdown,
-            )?
-            .is_none()
-            {
-                return Ok(TickOutcome::Stopped);
-            }
-            return Err(ServiceError::Config(
-                "PM_VERIFY_LEAN_THREADS exceeds effective CPU quota",
-            ));
-        }
-    }
-    let minimum = if let Some(lean) = cfg
-        .local_lean
-        .as_ref()
-        .filter(|_| cfg.plans.is_none() || cfg.specialized.is_some())
-    {
-        pm_executor::resources::lean_need(lean.threads, lean.memory_mb, budget.cpu_millis)
-    } else {
-        pm_executor::resources::lean_need(1, DEFAULT_LEAN_MEMORY_MB, budget.cpu_millis)
-    };
-    if minimum
-        .memory_bytes
-        .saturating_add(pm_executor::capacity::DEFAULT_SAFETY_MARGIN_BYTES)
-        > budget.memory_bytes
-    {
-        if announce_capacity(
-            client,
-            cfg,
-            0,
-            "configured minimum exceeds static budget",
-            shutdown,
-        )?
-        .is_none()
-        {
+    tick_with_retry(
+        client,
+        renew_client,
+        cfg,
+        shutdown,
+        long_poll,
+        &mut Retry::default(),
+    )
+}
+
+fn tick_with_retry(
+    client: &Client,
+    renew_client: &Client,
+    cfg: &ServiceConfig,
+    shutdown: &ShutdownControl,
+    long_poll: bool,
+    retry: &mut Retry,
+) -> Result<TickOutcome, ServiceError> {
+    // Re-sample after compilation, but probe at most once per tick.
+    let mut measured = false;
+    let (mut reservation, budget, minimum) = loop {
+        if shutdown.phase() != ShutdownPhase::Running {
             return Ok(TickOutcome::Stopped);
         }
-        return Err(ServiceError::Config(
-            "minimum execution budget exceeds memory ceiling",
-        ));
-    }
-    let mut reservation = match cfg.ledger.try_reserve(minimum, sample.available_bytes) {
-        Ok(reservation) => reservation,
-        Err(err) => {
+        let sample = match current_capacity(cfg) {
+            Ok(sample) => sample,
+            Err(reason) => {
+                eprintln!("verifier service paused: {reason}");
+                if announce_capacity(client, cfg, 0, reason, shutdown, retry)?.is_none() {
+                    return Ok(TickOutcome::Stopped);
+                }
+                return Ok(TickOutcome::Paused);
+            }
+        };
+        let budget = cfg.ledger.budget();
+        if let Some(lean) = &cfg.local_lean {
+            if lean.threads_explicit && slot_lean_threads(Some(lean.threads), budget).is_err() {
+                if announce_capacity(
+                    client,
+                    cfg,
+                    0,
+                    "configured threads exceed CPU budget",
+                    shutdown,
+                    retry,
+                )?
+                .is_none()
+                {
+                    return Ok(TickOutcome::Stopped);
+                }
+                return Ok(TickOutcome::Paused);
+            }
+        }
+        let minimum = if let Some(lean) = cfg
+            .local_lean
+            .as_ref()
+            .filter(|_| cfg.plans.is_none() || cfg.specialized.is_some())
+        {
+            pm_executor::resources::lean_need(lean.threads, lean.memory_mb, budget.cpu_millis)
+        } else if cfg.local_lean.is_none()
+            && (cfg.local_runner.is_some()
+                || cfg
+                    .capability
+                    .as_deref()
+                    .is_some_and(|cap| !cap.starts_with("lean4:")))
+        {
+            ResourceNeed {
+                cpu_millis: 1000.min(budget.cpu_millis),
+                memory_bytes: cfg.runner_max_mem_bytes.min(RUNNER_MIN_RESERVATION_BYTES),
+            }
+        } else {
+            pm_executor::resources::lean_need(1, DEFAULT_LEAN_MEMORY_MB, budget.cpu_millis)
+        };
+        if minimum
+            .memory_bytes
+            .saturating_add(pm_executor::capacity::DEFAULT_SAFETY_MARGIN_BYTES)
+            > budget.memory_bytes
+        {
             if announce_capacity(
                 client,
                 cfg,
                 0,
-                &format!("local resource reservation unavailable: {err:?}"),
+                "configured minimum exceeds static budget",
                 shutdown,
+                retry,
             )?
             .is_none()
             {
@@ -1654,14 +2060,43 @@ fn tick(
             }
             return Ok(TickOutcome::Paused);
         }
-    };
-    if !cfg.modules_measured.load(Ordering::Acquire) && !cfg.configured_modules.is_empty() {
+        let mut reservation = match cfg.ledger.try_reserve(minimum, sample.available_bytes) {
+            Ok(reservation) => reservation,
+            Err(err) => {
+                let used_slots = cfg.ledger.used().2;
+                if err == AdmissionError::NoSlots && (used_slots > 0 || budget.slots > 0) {
+                    return Ok(TickOutcome::Paused);
+                }
+                let available_slots = used_slots.min(budget.slots).min(64) as u8;
+                if announce_capacity(
+                    client,
+                    cfg,
+                    available_slots,
+                    &format!("local resource reservation unavailable: {err:?}"),
+                    shutdown,
+                    retry,
+                )?
+                .is_none()
+                {
+                    return Ok(TickOutcome::Stopped);
+                }
+                return Ok(TickOutcome::Paused);
+            }
+        };
+        let mut configured = cfg
+            .pending_modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if measured || configured.is_empty() {
+            break (reservation, budget, minimum);
+        }
         let local = cfg
             .local_lean
             .as_ref()
             .ok_or(ServiceError::Config("missing Lean baseline"))?;
         // Reserve the largest probe before launching any compiler. Explicit ceilings remain binding.
-        let mut configured = cfg.configured_modules.clone();
+        let mut deferred = Vec::new();
         let is_mathlib = modules::needs_mathlib;
         if configured.iter().any(|n| is_mathlib(n)) && !local.memory_explicit {
             let need = pm_executor::resources::lean_need(
@@ -1674,20 +2109,22 @@ fn tick(
                 .saturating_add(pm_executor::capacity::DEFAULT_SAFETY_MARGIN_BYTES)
                 > budget.memory_bytes;
             if exceeds_static {
-                configured.retain(|n| !is_mathlib(n));
+                (deferred, configured) = configured.into_iter().partition(|n| is_mathlib(n));
             } else if let Err(err) = reservation.adjust(need, sample.available_bytes) {
                 match err {
                     AdmissionError::Cpu | AdmissionError::Memory => {
-                        configured.retain(|n| !is_mathlib(n));
+                        (deferred, configured) =
+                            configured.into_iter().partition(|n| is_mathlib(n));
                     }
                     _ => {
                         drop(reservation);
                         if announce_capacity(
                             client,
                             cfg,
-                            0,
+                            active_announced_slots(cfg),
                             &format!("local resource reservation unavailable: {err:?}"),
                             shutdown,
+                            retry,
                         )?
                         .is_none()
                         {
@@ -1698,21 +2135,40 @@ fn tick(
                 }
             }
         }
-        let verified =
-            modules::measure_until_shutdown(local, &configured, shutdown, &cfg.heartbeat_file);
+        if configured.is_empty() {
+            break (reservation, budget, minimum);
+        }
+        let result = modules::measure_until_shutdown(
+            local,
+            &configured,
+            cfg.workspace_lock.as_deref(),
+            &cfg.sandbox,
+            shutdown,
+            &cfg.heartbeat_file,
+        );
         if shutdown.phase() != ShutdownPhase::Running {
             return Ok(TickOutcome::Stopped);
         }
-        *cfg.verified_modules
+        cfg.verified_modules
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = verified;
-        cfg.modules_measured.store(true, Ordering::Release);
-        // Re-sample after potentially lengthy compiler probes.
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(result.verified);
+        deferred.extend(result.retry);
+        *cfg.pending_modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = deferred;
         touch_heartbeat(&cfg.heartbeat_file);
-        drop(reservation);
-        return tick(client, renew_client, cfg, shutdown, long_poll);
-    }
-    let Some(capacity_reply) = announce_capacity(client, cfg, 1, "ready", shutdown)? else {
+        measured = true;
+    };
+    let Some(capacity_reply) = announce_capacity(
+        client,
+        cfg,
+        cfg.ledger.budget().slots.min(64) as u8,
+        "ready",
+        shutdown,
+        retry,
+    )?
+    else {
         return Ok(TickOutcome::Stopped);
     };
     let negotiated_decline = capacity_reply.resource_decline;
@@ -1757,11 +2213,12 @@ fn tick(
     if let Some(name) = cfg.display_name_header.lock().unwrap().as_ref() {
         claim = claim.header("x-pm-display-name-hex", name);
     }
-    let wait_enabled = long_poll && cfg.wait_secs > 0;
+    // Recovery polls must not occupy the remaining window with a 20s wait.
+    let wait_enabled = long_poll && cfg.wait_secs > 0 && !retry.is_fast();
     if wait_enabled {
         claim = claim.header("x-pm-wait-secs", cfg.wait_secs.to_string());
     }
-    let claim_req = claim.bearer_auth(&cfg.token);
+    let claim_req = retry.request(claim.bearer_auth(&cfg.token))?;
     let claim_result = if wait_enabled {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
@@ -1823,9 +2280,11 @@ fn tick(
             InterruptibleOp::Disconnected => Err(ServiceError::Transport),
         }
     };
-    let maybe_claim = match claim_result {
+    let claim_response = match claim_result {
         Ok(claim) => claim,
-        Err(ServiceError::Transport) if shutdown.phase() != ShutdownPhase::Running => {
+        Err(ServiceError::Transport | ServiceError::Disconnected)
+            if shutdown.phase() != ShutdownPhase::Running =>
+        {
             eprintln!(
                 "verifier service: claim HTTP outcome unknown during drain; letting lease protocol reclaim if assigned"
             );
@@ -1833,14 +2292,27 @@ fn tick(
         }
         Err(err) => return Err(err),
     };
-    // A shared PAT must not reassert its name after a successful poll.
-    *cfg.display_name_header.lock().unwrap() = None;
-    let Some(Claim { lease, request }) = maybe_claim else {
-        return if shutdown.phase() != ShutdownPhase::Running {
-            Ok(TickOutcome::Stopped)
-        } else {
-            Ok(TickOutcome::Idle)
-        };
+    let Claim { lease, request } = match claim_response {
+        ClaimResponse::Claimed(claim) => {
+            // A shared PAT must not reassert its name after a successful poll.
+            *cfg.display_name_header.lock().unwrap() = None;
+            *claim
+        }
+        ClaimResponse::Empty => {
+            *cfg.display_name_header.lock().unwrap() = None;
+            return if shutdown.phase() != ShutdownPhase::Running {
+                Ok(TickOutcome::Stopped)
+            } else {
+                Ok(TickOutcome::Idle)
+            };
+        }
+        ClaimResponse::CapacityPaused => {
+            return if shutdown.phase() != ShutdownPhase::Running {
+                Ok(TickOutcome::Stopped)
+            } else {
+                Ok(TickOutcome::Paused)
+            };
+        }
     };
 
     lease.validate().map_err(|_| ServiceError::LeaseBinding)?;
@@ -1865,6 +2337,7 @@ fn tick(
         return Ok(outcome);
     }
 
+    let capacity_keepalive = CapacityKeepalive::from_cfg(cfg, capacity_reply.ttl_secs)?;
     let control = RenewControl::new(shutdown.clone());
     let mut renewer = Some(spawn_lease_renewer(
         renew_client.clone(),
@@ -1873,6 +2346,12 @@ fn tick(
         &lease,
         compute_renew_interval(&lease, cfg.renew_interval),
         cfg.heartbeat_file.clone(),
+        &control,
+    ));
+    let mut keepalive = Some(spawn_capacity_keepalive(
+        renew_client.clone(),
+        cfg.token.clone(),
+        capacity_keepalive,
         &control,
     ));
 
@@ -1889,30 +2368,54 @@ fn tick(
     let mut fetch_error: Option<ServiceError> = None;
     let mut plan = match local_plan {
         Some(plan) => Some(plan),
-        None => match cfg.local_lean.as_ref() {
-            Some(local_lean)
-                if cfg.specialized.is_some()
-                    || matches!(
-                        request.capability.as_str(),
-                        "lean4:l1" | "lean4:l1-glue" | "lean4:l1-draft"
-                    ) =>
-            {
-                match fetch_remote_lean_payload(client, cfg, local_lean, &lease, &request, shutdown)
-                {
-                    RemotePayloadFetch::Found(plan) => Some(*plan),
-                    RemotePayloadFetch::MissingOrInvalid => None,
-                    RemotePayloadFetch::Error(err) => {
-                        fetch_error = Some(err);
-                        None
+        None => {
+            if request.capability.starts_with("lean4:") {
+                match cfg.local_lean.as_ref() {
+                    Some(local_lean)
+                        if cfg.specialized.is_some()
+                            || matches!(
+                                request.capability.as_str(),
+                                "lean4:l1" | "lean4:l1-glue" | "lean4:l1-draft"
+                            ) =>
+                    {
+                        match fetch_remote_lean_payload(
+                            client, cfg, local_lean, &lease, &request, shutdown,
+                        ) {
+                            RemotePayloadFetch::Found(plan) => Some(*plan),
+                            RemotePayloadFetch::MissingOrInvalid => None,
+                            RemotePayloadFetch::Error(err) => {
+                                fetch_error = Some(err);
+                                None
+                            }
+                        }
                     }
+                    _ => None,
+                }
+            } else {
+                match cfg.local_runner.as_ref() {
+                    Some(local_runner) => match fetch_remote_runner_payload(
+                        client,
+                        cfg,
+                        local_runner,
+                        &lease,
+                        &request,
+                        shutdown,
+                    ) {
+                        RemotePayloadFetch::Found(plan) => Some(*plan),
+                        RemotePayloadFetch::MissingOrInvalid => None,
+                        RemotePayloadFetch::Error(err) => {
+                            fetch_error = Some(err);
+                            None
+                        }
+                    },
+                    None => None,
                 }
             }
-            _ => None,
-        },
+        }
     };
 
     if let Some(err) = fetch_error {
-        stop_lease_renewer(&control, &mut renewer);
+        stop_job_background(&control, &mut renewer, &mut keepalive);
         if !matches!(err, ServiceError::Unauthorized | ServiceError::Config(_))
             && shutdown.phase() != ShutdownPhase::Running
         {
@@ -1927,7 +2430,7 @@ fn tick(
     if shutdown.phase() != ShutdownPhase::Running
         && (negotiated_decline || shutdown.phase() == ShutdownPhase::ForceStop)
     {
-        stop_lease_renewer(&control, &mut renewer);
+        stop_job_background(&control, &mut renewer, &mut keepalive);
         if let Some(outcome) =
             handle_pre_start_drain(renew_client, cfg, shutdown, &lease, negotiated_decline)
         {
@@ -1956,6 +2459,9 @@ fn tick(
             reservation
                 .adjust(need, fresh.available_bytes)
                 .map_err(|err| match err {
+                    AdmissionError::Cpu if need.cpu_millis <= cfg.ledger.budget().cpu_millis => {
+                        (false, "CPU budget temporarily occupied")
+                    }
                     AdmissionError::Cpu | AdmissionError::Memory => {
                         (true, "task exceeds static budget")
                     }
@@ -1963,7 +2469,7 @@ fn tick(
                 })
         });
     if let Err((permanent, why)) = admission {
-        stop_lease_renewer(&control, &mut renewer);
+        stop_job_background(&control, &mut renewer, &mut keepalive);
         match control.state.load(Ordering::Acquire) {
             RENEW_UNAUTHORIZED => return Err(ServiceError::Unauthorized),
             RENEW_LOST => return Err(ServiceError::LeaseLost),
@@ -2003,7 +2509,16 @@ fn tick(
             return Err(err);
         }
         drop(reservation);
-        if announce_capacity(client, cfg, 0, why, shutdown)?.is_none() {
+        if announce_capacity(
+            client,
+            cfg,
+            active_announced_slots(cfg),
+            why,
+            shutdown,
+            retry,
+        )?
+        .is_none()
+        {
             return Ok(TickOutcome::Stopped);
         }
         if static_error && !long_poll {
@@ -2014,7 +2529,7 @@ fn tick(
     if shutdown.phase() != ShutdownPhase::Running
         && (negotiated_decline || shutdown.phase() == ShutdownPhase::ForceStop)
     {
-        stop_lease_renewer(&control, &mut renewer);
+        stop_job_background(&control, &mut renewer, &mut keepalive);
         if let Some(outcome) =
             handle_pre_start_drain(renew_client, cfg, shutdown, &lease, negotiated_decline)
         {
@@ -2024,7 +2539,7 @@ fn tick(
     if let Err(err) = post_lease_action(client, cfg, "v1/start", &lease, json!({}), shutdown) {
         // NEVER call v1/decline after attempting v1/start: on transport ambiguity
         // the server may have already transitioned started = true.
-        stop_lease_renewer(&control, &mut renewer);
+        stop_job_background(&control, &mut renewer, &mut keepalive);
         eprintln!(
             "verifier service warning: v1/start failed or outcome unknown for request_id={} lease_id={} ({err}); not declining, letting lease protocol reclaim",
             lease.request_id, lease.lease_id
@@ -2036,37 +2551,31 @@ fn tick(
         }
         return Err(err);
     }
+    // A started job can run for minutes. Its completion is a new operation.
+    *retry = Retry::default();
     // Dispatch is synchronous through process-group termination and wait.
     // No task RSS is attributed from a shared cgroup sample.
-    let used_modules = match &plan {
-        Some(Plan::Lean(p)) => p.required_modules.clone(),
-        _ => BTreeSet::new(),
-    };
-    let DispatchOutcome {
-        outcome,
-        failure,
-        detail,
-        withdraw_modules,
-    } = match plan {
+    let declared = matches!(&plan, Some(Plan::Lean(p)) if !p.required_modules.is_empty());
+    let out = match plan {
         Some(plan) => dispatch_plan(plan, &request, cfg, &control.cancel),
         None => DispatchOutcome::env_fault(None),
     };
-    if withdraw_modules && !used_modules.is_empty() {
+    if !out.withdraw_modules.is_empty() {
         cfg.verified_modules
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|name| !used_modules.contains(name));
+            .retain(|name| !out.withdraw_modules.contains(name));
     }
     drop(reservation);
 
     // Pre-complete checks run while the renewer stays alive.
     match control.state.load(Ordering::Acquire) {
         RENEW_UNAUTHORIZED => {
-            stop_lease_renewer(&control, &mut renewer);
+            stop_job_background(&control, &mut renewer, &mut keepalive);
             return Err(ServiceError::Unauthorized);
         }
         RENEW_LOST => {
-            stop_lease_renewer(&control, &mut renewer);
+            stop_job_background(&control, &mut renewer, &mut keepalive);
             return Err(ServiceError::LeaseLost);
         }
         _ => {}
@@ -2074,7 +2583,7 @@ fn tick(
     if control.cancel.load(Ordering::Acquire) {
         // Cancelled by ForceStop (2nd SIGTERM, SIGINT, or drain timeout):
         // NEVER submit a false InfraFault receipt.
-        stop_lease_renewer(&control, &mut renewer);
+        stop_job_background(&control, &mut renewer, &mut keepalive);
         return Ok(TickOutcome::Stopped);
     }
 
@@ -2083,84 +2592,45 @@ fn tick(
             "verifier service warning: force stop reached before submitting completion for request_id={} lease_id={}; letting lease protocol reconcile",
             lease.request_id, lease.lease_id
         );
-        stop_lease_renewer(&control, &mut renewer);
+        stop_job_background(&control, &mut renewer, &mut keepalive);
         return Ok(TickOutcome::Stopped);
     }
 
     let receipt = Receipt::from_request_and_lease(
         &request,
         &lease,
-        outcome,
-        failure,
-        matches!(outcome, Outcome::Passed | Outcome::Failed),
-        detail,
+        out.outcome,
+        out.failure,
+        matches!(out.outcome, Outcome::Passed | Outcome::Failed),
+        out.detail,
     );
+    let complete_summary = CompleteLogSummary {
+        request_id: receipt.request_id.clone(),
+        outcome: receipt.outcome,
+        failure_class: receipt.failure_class,
+        elapsed_ms: out.elapsed_ms,
+        detail: receipt.detail.clone(),
+    };
     // Keep the renewer alive during POST /v1/complete so short lease TTLs survive
     // slow completions; mark completing so a racing 404/409 renew cannot cancel us.
     control.completing.store(true, Ordering::Release);
-    let complete_req = client
+    let mut complete_req = client
         .post(complete_url)
         .bearer_auth(&cfg.token)
         .json(&receipt);
-    enum CompleteOutcome {
-        Processed,
-        LeaseLost,
-        HttpError(ServiceError),
-        TransportError,
+    if let Some(ms) = out.elapsed_ms {
+        complete_req = complete_req.header(ELAPSED_MS_HEADER, ms);
     }
-    let complete_outcome = run_until_force_stop(shutdown, move || {
-        let Ok(resp) = complete_req.send() else {
-            return CompleteOutcome::TransportError;
-        };
-        if resp.status().is_success() {
-            CompleteOutcome::Processed
-        } else if resp.status().as_u16() == 409 {
-            CompleteOutcome::LeaseLost
-        } else {
-            match check_status(resp) {
-                Ok(_) => unreachable!("non-success response handled by check_status"),
-                Err(err) => CompleteOutcome::HttpError(err),
-            }
-        }
-    });
-    stop_lease_renewer(&control, &mut renewer);
-
-    match complete_outcome {
-        InterruptibleOp::ForceStopped => {
-            eprintln!(
-                "verifier service warning: complete HTTP wait interrupted by drain deadline or force stop for request_id={} lease_id={}; completion outcome unknown, letting lease protocol reconcile",
-                lease.request_id, lease.lease_id
-            );
-            Ok(TickOutcome::Stopped)
-        }
-        InterruptibleOp::Completed(CompleteOutcome::Processed) => Ok(TickOutcome::Processed),
-        InterruptibleOp::Completed(CompleteOutcome::LeaseLost) => Err(ServiceError::LeaseLost),
-        InterruptibleOp::Completed(CompleteOutcome::HttpError(err)) => Err(err),
-        InterruptibleOp::Completed(CompleteOutcome::TransportError)
-        | InterruptibleOp::Disconnected => {
-            eprintln!(
-                "verifier service warning: complete HTTP outcome unknown for request_id={} lease_id={}; letting lease protocol reconcile",
-                lease.request_id, lease.lease_id
-            );
-            if shutdown.phase() != ShutdownPhase::Running {
-                Ok(TickOutcome::Stopped)
-            } else {
-                Err(ServiceError::Transport)
-            }
-        }
+    if let Some(kb) = out.peak_rss_kb {
+        complete_req = complete_req.header(PEAK_RSS_KB_HEADER, kb);
     }
-}
-
-fn sleep_interruptible(duration: Duration, shutdown: &ShutdownControl) {
-    let deadline = Instant::now() + duration;
-    while shutdown.phase() == ShutdownPhase::Running {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        let step = (deadline - now).min(Duration::from_millis(50));
-        thread::sleep(step);
+    if declared && out.failure == Some(FailureClass::Environment) && out.withdraw_modules.is_empty()
+    {
+        complete_req = complete_req.header("x-pm-module-fault", "none");
     }
+    let outcome = retry::submit_completion(complete_req, complete_summary, &control, retry);
+    stop_job_background(&control, &mut renewer, &mut keepalive);
+    outcome
 }
 
 fn install_signal_handlers() -> Result<(), ServiceError> {
@@ -2200,46 +2670,76 @@ fn run_loop(
     shutdown: &ShutdownControl,
 ) -> Result<(), ServiceError> {
     touch_heartbeat(&cfg.heartbeat_file);
-    let mut backoff = cfg.poll_interval;
-    while shutdown.phase() == ShutdownPhase::Running {
-        touch_heartbeat(&cfg.heartbeat_file);
-        match tick(client, renew_client, cfg, shutdown, true) {
-            Ok(TickOutcome::Processed) => {
-                backoff = cfg.poll_interval;
-            }
-            Ok(TickOutcome::Idle) => {
-                backoff = cfg.poll_interval;
-                if cfg.wait_secs == 0 {
-                    sleep_interruptible(cfg.poll_interval, shutdown);
+    let slots = usize::from(cfg.ledger.budget().slots.max(1));
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            let client = client.clone();
+            let renew_client = renew_client.clone();
+            handles.push(scope.spawn(move || {
+                let mut retry = Retry::default();
+                while shutdown.phase() == ShutdownPhase::Running {
+                    touch_heartbeat(&cfg.heartbeat_file);
+                    let tick_started = Instant::now();
+                    match tick_with_retry(&client, &renew_client, cfg, shutdown, true, &mut retry) {
+                        Ok(TickOutcome::Processed) => {
+                            retry = Retry::default();
+                        }
+                        Ok(TickOutcome::Idle) => {
+                            retry = Retry::default();
+                            if cfg.wait_secs == 0 || tick_started.elapsed() < cfg.poll_interval {
+                                sleep_interruptible(cfg.poll_interval, shutdown);
+                            }
+                        }
+                        Ok(TickOutcome::Stopped) => break,
+                        Ok(TickOutcome::Paused) => {
+                            retry = Retry::default();
+                            touch_heartbeat(&cfg.heartbeat_file);
+                            sleep_interruptible(
+                                cfg.poll_interval.max(Duration::from_secs(1)),
+                                shutdown,
+                            );
+                        }
+                        Err(ServiceError::LeaseLost) => {
+                            eprintln!("verifier service warning: lease lost during execution");
+                            if shutdown.phase() != ShutdownPhase::Running {
+                                break;
+                            }
+                            retry = Retry::default();
+                            // A stale lease is terminal. Avoid a hot claim/conflict loop.
+                            sleep_interruptible(Duration::from_secs(1), shutdown);
+                        }
+                        Err(ServiceError::ProbeFailed { cooldown_secs }) => {
+                            if shutdown.phase() != ShutdownPhase::Running {
+                                break;
+                            }
+                            sleep_probe_cooldown(cooldown_secs, &cfg.heartbeat_file, shutdown);
+                            retry = Retry::default();
+                        }
+                        Err(err) if err.is_transient() => {
+                            eprintln!("{err}");
+                            if shutdown.phase() != ShutdownPhase::Running {
+                                break;
+                            }
+                            let delay = retry.delay(&err, retry::MAX_BACKOFF);
+                            http_errors::sleep_with_heartbeat(delay, &cfg.heartbeat_file, shutdown);
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
-            }
-            Ok(TickOutcome::Stopped) => break,
-            Ok(TickOutcome::Paused) => {
-                touch_heartbeat(&cfg.heartbeat_file);
-                sleep_interruptible(cfg.poll_interval.max(Duration::from_secs(1)), shutdown);
-            }
-            Err(ServiceError::LeaseLost) => {
-                eprintln!("verifier service warning: lease lost during execution");
-                if shutdown.phase() != ShutdownPhase::Running {
-                    break;
+                if matches!(shutdown.phase(), ShutdownPhase::Draining { .. }) {
+                    announce_draining_best_effort(&renew_client, cfg, shutdown);
                 }
-                backoff = cfg.poll_interval;
-            }
-            Err(err) if err.is_transient() => {
-                eprintln!("{err}");
-                if shutdown.phase() != ShutdownPhase::Running {
-                    break;
-                }
-                sleep_interruptible(backoff, shutdown);
-                backoff = (backoff * 2).min(Duration::from_secs(MAX_BACKOFF_SECS));
-            }
-            Err(err) => return Err(err),
+                Ok(())
+            }));
         }
-    }
-    if matches!(shutdown.phase(), ShutdownPhase::Draining { .. }) {
-        announce_draining_best_effort(renew_client, cfg, shutdown);
-    }
-    Ok(())
+        for handle in handles {
+            handle.join().unwrap_or(Err(ServiceError::Unavailable(
+                "worker execution slot panicked",
+            )))?;
+        }
+        Ok(())
+    })
 }
 
 pub fn run(options: Options, continuous: bool) -> Result<(), ServiceError> {

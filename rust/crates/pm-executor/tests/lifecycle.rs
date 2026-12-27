@@ -1,8 +1,8 @@
 #![cfg(target_os = "linux")]
-use pm_domain::ExecutionClass;
 use pm_executor::{
     run, run_cache_build, run_trusted_probe, LeanProbe, Limits, ProbeOutcome, Termination,
 };
+use pm_verifier_domain::ExecutionClass;
 use std::{
     ffi::OsStr,
     fs,

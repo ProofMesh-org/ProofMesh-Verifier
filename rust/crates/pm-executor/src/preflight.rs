@@ -1,6 +1,6 @@
 //! Local L2 adapter for a separately admitted, isolated heavy environment.
-use crate::{verification::Module, Limits, Termination};
-use pm_domain::ExecutionClass::{self, EnvFault, ResourceLimit, Transport};
+use crate::{verification::Module, Limits, RunOptions, SandboxPolicy, Termination};
+use pm_verifier_domain::ExecutionClass::{self, EnvFault, ResourceLimit, Transport};
 use std::{ffi::OsStr, fs, path::Path, sync::atomic::AtomicBool, time::Duration};
 
 /// Both paths are deployment configuration. Never take these from job input.
@@ -28,6 +28,7 @@ impl Toolkit<'_> {
         module: &Module<'_>,
         target: &str,
         mut limits: Limits,
+        sandbox: &SandboxPolicy,
         stop: &AtomicBool,
     ) -> Result<usize, ExecutionClass> {
         if !valid_target(target)
@@ -72,8 +73,21 @@ impl Toolkit<'_> {
         if limits.timeout.is_zero() {
             return Err(ResourceLimit);
         }
-        let out = crate::run(self.executable, &args, tmp.path(), b"", limits, stop)
-            .map_err(|_| EnvFault)?;
+        let out = crate::run_with_options(
+            self.executable,
+            &args,
+            tmp.path(),
+            b"",
+            &RunOptions {
+                limits,
+                sandbox,
+                readonly_stdin: false,
+                writable_binds: &[tmp.path()],
+                ro_binds: &[self.repository],
+            },
+            stop,
+        )
+        .map_err(|_| EnvFault)?;
         match out.termination {
             Termination::Cancelled => Err(Transport),
             Termination::TimedOut | Termination::OutputLimit => Err(ResourceLimit),

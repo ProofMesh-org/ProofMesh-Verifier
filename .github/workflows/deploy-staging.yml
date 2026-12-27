@@ -86,10 +86,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: staging
+    env:
+      PROOFMESH_STAGING_ORIGIN: ${{ vars.PROOFMESH_STAGING_ORIGIN }}
     concurrency:
       group: deploy-staging-verifier-ssh
       cancel-in-progress: false
     steps:
+      - name: Require staging origin
+        run: |
+          : "${PROOFMESH_STAGING_ORIGIN:?Configure the organization Actions variable PROOFMESH_STAGING_ORIGIN}"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: pm-verifier-staging-release
@@ -139,11 +144,9 @@ jobs:
             fi
           done
       - name: External worker endpoint smoke check
-        env:
-          STAGING_HEALTH_BASE: ${{ vars.STAGING_HEALTH_BASE || 'https://proofmesh.dwknowledge.cloud' }}
         run: |
           set -euo pipefail
-          base="${STAGING_HEALTH_BASE%/}"
+          base="${PROOFMESH_STAGING_ORIGIN%/}"
           claim_code="$(curl -sS --compressed -o /dev/null -w '%{http_code}' --max-time 15 -X POST "${base}/v1/claim")"
           if [ "$claim_code" != "401" ]; then
             echo "Expected 401 from anonymous POST /v1/claim, got ${claim_code}" >&2

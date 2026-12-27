@@ -63,17 +63,92 @@ print(*r.errors, sep='\n') if r.errors else None"#]).arg(if names.is_some(){"som
 
 #[test]
 fn input_and_header_contract() {
-    for (source,imports,errors) in [
-        ("",vec![],vec!["proof file is empty"]),
-        ("-- import Ignored\n/- α /- β -/ γ -/\r\nimport\tMathlib.Data /- δ -/\nimport Main\nimport Statements\nimport Lib.X\nimport New.X\n",vec!["Mathlib.Data","Main","Statements","Lib.X","New.X"],vec![]),
-        ("import Unknown\nimport Mathlib\n",vec!["Unknown","Mathlib"],vec!["line 1: import Unknown is not allowed"]),
-        ("import Bad\n/- unmatched",vec!["Bad"],vec!["unbalanced comment in proof file","line 1: import Bad is not allowed"]),
-        ("-/\nimport Mathlib",vec![],vec!["unbalanced comment in proof file","line 2: the word \"import\" appears after the import header lines"]),
-        ("import Bad.Name.more-\nimport Mathlib",vec![],vec!["line 1: the word \"import\" appears after the import header lines","line 2: the word \"import\" appears after the import header lines"]),
-        ("theorem goal : True := by trivial\n-- αimportβ import_ _import\n/- import Main -/",vec![],vec!["line 2: the word \"import\" appears after the import header lines","line 3: the word \"import\" appears after the import header lines"]),
-        ("-- \0\r\n-- \u{2066}",vec![],vec!["proof file holds a NUL byte","proof file holds control characters","proof file holds invisible or direction-changing characters"]),
-        ("-- \r",vec![],vec!["proof file holds control characters"]),
-    ] {assert_case(Case{source,allowed:Some(&[]),target:None,limit:32,imports:&imports,errors:&errors});}
+    assert_case(Case {
+        source: concat!(
+            "-- import Ignored\n",
+            "/- α /- β -/ γ -/\r\n",
+            "import\tMathlib.Data /- δ -/\n",
+            "import Main\n",
+            "import Statements\n",
+            "import Lib.X\n",
+            "import New.X\n",
+        ),
+        allowed: Some(&["Mathlib", "Main", "Statements"]),
+        target: None,
+        limit: 32,
+        imports: &["Mathlib.Data", "Main", "Statements", "Lib.X", "New.X"],
+        errors: &[],
+    });
+    assert_case(Case {
+        source: "import Unknown\nimport Mathlib\n",
+        allowed: Some(&["Mathlib"]),
+        target: None,
+        limit: 32,
+        imports: &["Unknown", "Mathlib"],
+        errors: &["line 1: import Unknown is not allowed"],
+    });
+    for (source, imports, errors) in [
+        ("", vec![], vec!["proof file is empty"]),
+        (
+            "import Unknown\nimport Mathlib\n",
+            vec!["Unknown", "Mathlib"],
+            vec![
+                "line 1: import Unknown is not allowed",
+                "line 2: import Mathlib is not allowed",
+            ],
+        ),
+        (
+            "import Bad\n/- unmatched",
+            vec!["Bad"],
+            vec![
+                "unbalanced comment in proof file",
+                "line 1: import Bad is not allowed",
+            ],
+        ),
+        (
+            "-/\nimport Mathlib",
+            vec![],
+            vec![
+                "unbalanced comment in proof file",
+                "line 2: the word \"import\" appears after the import header lines",
+            ],
+        ),
+        (
+            "import Bad.Name.more-\nimport Mathlib",
+            vec![],
+            vec![
+                "line 1: the word \"import\" appears after the import header lines",
+                "line 2: the word \"import\" appears after the import header lines",
+            ],
+        ),
+        (
+            "theorem goal : True := by trivial\n-- αimportβ import_ _import\n/- import Main -/",
+            vec![],
+            vec![
+                "line 2: the word \"import\" appears after the import header lines",
+                "line 3: the word \"import\" appears after the import header lines",
+            ],
+        ),
+        (
+            "-- \0\r\n-- \u{2066}",
+            vec![],
+            vec![
+                "proof file holds a NUL byte",
+                "proof file holds control characters",
+                "proof file holds invisible or direction-changing characters",
+            ],
+        ),
+        ("-- \r", vec![], vec!["proof file holds control characters"]),
+    ] {
+        assert_case(Case {
+            source,
+            allowed: Some(&[]),
+            target: None,
+            limit: 32,
+            imports: &imports,
+            errors: &errors,
+        });
+    }
     let source="import Conjectures.A\nimport Conjectures.A\nimport Conjectures.B\nimport ResearchSupport.GRHSource.X\nimport Mathlib\nx\nimport Late";
     let imports = [
         "Conjectures.A",
@@ -186,6 +261,62 @@ fn single_file_byte_limit_and_policy_arguments() {
         assert_eq!(
             check_import_header("", None, None, invalid).unwrap_err(),
             "max_community_imports must be an integer from 1 to 1024"
+        );
+    }
+}
+
+#[test]
+fn empty_allowlist_has_no_implicit_exemptions_and_catches_lean4_comment_bypass() {
+    for module in [
+        "Mathlib",
+        "Mathlib.Data.Nat.Basic",
+        "Main",
+        "Statements",
+        "Lib.X",
+        "New.X",
+        "Init",
+        "Std",
+        "Lean",
+        "Lake",
+    ] {
+        let src = format!("import {module}\n");
+        let err = format!("line 1: import {module} is not allowed");
+        assert_case(Case {
+            source: &src,
+            allowed: Some(&[]),
+            target: None,
+            limit: 32,
+            imports: &[module],
+            errors: &[&err],
+        });
+    }
+
+    // Basic.lean:578-585 depth-0 3rd-char consumption: `/-/- -/` closes before `import Evil`.
+    assert_case(Case {
+        source: "/-/- -/\nimport Evil\n-- -/\n",
+        allowed: Some(&[]),
+        target: None,
+        limit: 32,
+        imports: &["Evil"],
+        errors: &["line 2: import Evil is not allowed"],
+    });
+    assert_case(Case {
+        source: "/-/-/\nimport Init\n",
+        allowed: Some(&["Init"]),
+        target: None,
+        limit: 32,
+        imports: &["Init"],
+        errors: &[],
+    });
+    let empty = BTreeSet::new();
+    for unbalanced in ["/-/", "/--/", "/-!/", "/- /-/- -/ -/"] {
+        let check = check_import_header(unbalanced, Some(&empty), None, 32).unwrap();
+        assert!(
+            check
+                .errors
+                .iter()
+                .any(|e| e == "unbalanced comment in proof file"),
+            "{unbalanced:?}: {check:?}"
         );
     }
 }
