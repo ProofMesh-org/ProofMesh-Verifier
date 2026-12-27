@@ -403,6 +403,23 @@ pub(super) fn failure_class_for_non_diag(
     }
 }
 
+/// Closure module generation and consumer auditing are infrastructure checks.
+/// Their Lean diagnostics must never be attributed to the submitter.
+pub(super) fn failure_class_for_closure(
+    class: Option<ExecutionClass>,
+    diagnostic: &str,
+) -> FailureClass {
+    match class {
+        Some(ExecutionClass::ResourceLimit) => {
+            failure_class_for_non_diag(Some(ExecutionClass::ResourceLimit), diagnostic)
+        }
+        Some(ExecutionClass::Transport) => FailureClass::Timeout,
+        Some(ExecutionClass::LeanDiag | ExecutionClass::EnvFault) | None => {
+            FailureClass::Environment
+        }
+    }
+}
+
 fn detail_from_diagnostic(diag: &str) -> Option<String> {
     let trimmed = diag.trim();
     if trimmed.is_empty() {
@@ -552,7 +569,8 @@ fn execute_lean(plan: &LeanPlan, cfg: &ServiceConfig, cancel: &AtomicBool) -> Di
         {
             return DispatchOutcome::env_fault(None);
         }
-        return match pm_executor::closure::verify(&verifier, &module, &cache_path, cancel) {
+        let started = Instant::now();
+        let outcome = match pm_executor::closure::verify(&verifier, &module, &cache_path, cancel) {
             Ok(result)
                 if result.verdict.ok
                     && result.verdict.guard_ok
@@ -566,7 +584,7 @@ fn execute_lean(plan: &LeanPlan, cfg: &ServiceConfig, cancel: &AtomicBool) -> Di
             }
             Ok(result) => DispatchOutcome::new(
                 Outcome::InfraFault,
-                Some(failure_class_for_non_diag(
+                Some(failure_class_for_closure(
                     result.verdict.execution_class,
                     &result.verdict.diagnostic,
                 )),
@@ -574,6 +592,7 @@ fn execute_lean(plan: &LeanPlan, cfg: &ServiceConfig, cancel: &AtomicBool) -> Di
             ),
             Err(_) => DispatchOutcome::env_fault(None),
         };
+        return outcome.with_metrics(started.elapsed(), None);
     }
     if let Some(specialized) = &cfg.specialized {
         let started = Instant::now();
