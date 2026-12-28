@@ -66,7 +66,7 @@ ProofMesh Caddy configuration with the same route list.
 bash deploy/check-worker-ingress.sh https://worker.example.org
 ```
 
-This opt-in check uses no credentials and submits no jobs. All 11 native POST
+This check uses no credentials and submits no jobs. All 11 native POST
 routes must reach authentication (401), GET on the acknowledgement route
 must return 405, and unknown or management paths must return 404. Checking
 only `/v1/claim` and `/v1/stats` can miss an outdated proxy. A passing check
@@ -74,6 +74,15 @@ does not establish that a signed job can complete. If it fails, stop the
 rollout, check the Worker listener and active locations, and restore the
 backup with another config test and graceful reload if necessary. The
 Verifier deploy receiver does not install this site configuration.
+
+The staging deploy workflow runs this check twice against the configured
+HTTPS origin after the Server deploys. Each request uses a fresh connection.
+Both rounds must pass, since an old proxy process can briefly serve requests
+during a reload. A failure stops verification and leaves the deployed Server
+in place. Check its local listener first, then the effective proxy routes.
+Recheck from outside and use an isolated signed job before upgrading Workers.
+Pull requests test the checker against loopback only. Production deployment
+is unchanged.
 
 ## Security invariants
 

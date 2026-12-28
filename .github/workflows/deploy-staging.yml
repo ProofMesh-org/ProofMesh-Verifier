@@ -8,6 +8,8 @@ on:
     paths:
       - '.github/workflows/deploy-staging.yml'
       - 'deploy/proofmesh-verifier-deploy.sh'
+      - 'deploy/check-worker-ingress.sh'
+      - 'tests/worker_ingress.py'
   workflow_dispatch:
 
 permissions:
@@ -40,6 +42,8 @@ jobs:
           key: pm-verifier-server-musl-release
       - name: Validate receiver script syntax
         run: bash -n deploy/proofmesh-verifier-deploy.sh
+      - name: Test the anonymous Worker route check on loopback
+        run: python3 tests/worker_ingress.py
       - name: Run unit tests for pm-verifier-server
         run: cargo test --locked -p pm-verifier-server
       - name: Build static pm-verifier-server release binary
@@ -95,6 +99,19 @@ jobs:
       - name: Require staging origin
         run: |
           : "${PROOFMESH_STAGING_ORIGIN:?Configure the organization Actions variable PROOFMESH_STAGING_ORIGIN}"
+          base="${PROOFMESH_STAGING_ORIGIN%/}"
+          if [[ ! "$base" =~ ^https://[a-zA-Z0-9][a-zA-Z0-9.-]*(:([1-9][0-9]{0,4}))?$ ]] ||
+             (( ${BASH_REMATCH[2]:-0} > 65535 )); then
+            echo "Staging requires a bare HTTPS origin." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: /deploy/check-worker-ingress.sh
+          sparse-checkout-cone-mode: false
+      - name: Validate Worker route checker before deploying
+        run: bash -n deploy/check-worker-ingress.sh
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: pm-verifier-staging-release
@@ -143,18 +160,17 @@ jobs:
               exit 1
             fi
           done
-      - name: External worker endpoint smoke check
+      - name: Verify public Worker routes on two sets of fresh connections
         run: |
           set -euo pipefail
           base="${PROOFMESH_STAGING_ORIGIN%/}"
-          claim_code="$(curl -sS --compressed -o /dev/null -w '%{http_code}' --max-time 15 -X POST "${base}/v1/claim")"
-          if [ "$claim_code" != "401" ]; then
-            echo "Expected 401 from anonymous POST /v1/claim, got ${claim_code}" >&2
+          failed=0
+          for round in 1 2; do
+            echo "Worker ingress check ${round}/2"
+            bash deploy/check-worker-ingress.sh "$base" || failed=1
+            if [[ "$round" == 1 ]]; then sleep 1; fi
+          done
+          if [[ "$failed" != 0 ]]; then
+            echo "::error::Worker route checks failed after deployment. Check the Worker listener and active proxy before rolling out Workers."
             exit 1
           fi
-          stats_code="$(curl -sS --compressed -o /dev/null -w '%{http_code}' --max-time 15 "${base}/v1/stats")"
-          if [ "$stats_code" != "404" ]; then
-            echo "Expected 404 from public GET /v1/stats, got ${stats_code}" >&2
-            exit 1
-          fi
-          echo "Staging unified verifier verified: /v1/claim=${claim_code}, /v1/stats=${stats_code}"
