@@ -781,21 +781,15 @@ pub struct ClaimedDispatch {
     pub payload: LeanPayload,
 }
 
-async fn active_jobs_for_worker(cfg: &App, worker_id: &str) -> Result<u64, ApiError> {
-    let worker = worker_id.to_owned();
-    let trusted = run_blocking(cfg.clone(), move |c| {
-        c.queue.active_count_for_worker(&worker, now)
-    })
-    .await?;
-    let draft = if cfg.supports_draft_queue() {
+fn active_drafts_for_worker(cfg: &Config, worker_id: &str, t: u64) -> u64 {
+    if cfg.supports_draft_queue() {
         cfg.draft_queue
             .lock()
             .unwrap()
-            .active_count_for_worker(worker_id, now())
+            .active_count_for_worker(worker_id, t)
     } else {
         0
-    };
-    Ok(trusted.saturating_add(draft))
+    }
 }
 
 /// Permanent native worker enrollment & status check (`POST /v1/enroll`),
@@ -853,16 +847,17 @@ pub async fn worker_enroll(
     })))
 }
 
-/// Unconditionally acquire the per-worker dispatch serialization lock.
+/// Serialize attempts to fill multiple slots. Single-slot and compatibility
+/// requests keep their immediate busy response.
 /// Creates the `WorkerState` entry via `reg.touch` for legacy `/v1/claim` and
 /// `/v1/draft/plan` callers so brand-new workers serialize cleanly.
 pub(crate) async fn acquire_worker_dispatch(
     cfg: &App,
     identity: &WorkerIdentity,
     generation: Option<u64>,
-) -> Result<Option<OwnedMutexGuard<()>>, ApiError> {
+) -> Result<Option<Arc<OwnedMutexGuard<()>>>, ApiError> {
     let t = now();
-    let gate = {
+    let (gate, multi_slot) = {
         let mut reg = cfg.registry.lock().unwrap();
         reg.reap(t);
         if let Some(gen) = generation {
@@ -873,15 +868,20 @@ pub(crate) async fn acquire_worker_dispatch(
             else {
                 return Ok(None);
             };
-            w.dispatch.clone()
+            (w.dispatch.clone(), w.admission_slots(t) > 1)
         } else {
             let Some(w) = reg.touch(identity, t) else {
                 return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_workers"));
             };
-            w.dispatch.clone()
+            (w.dispatch.clone(), false)
         }
     };
-    Ok(gate.try_lock_owned().ok())
+    let guard = if multi_slot {
+        Some(gate.lock_owned().await)
+    } else {
+        gate.try_lock_owned().ok()
+    };
+    Ok(guard.map(Arc::new))
 }
 
 /// Core single-shot scheduler shared between native `POST /v1/claim`,
@@ -947,7 +947,7 @@ pub(crate) async fn claim_once_for_worker_locked(
     supports_allow_sorry: bool,
     metadata: ClaimMetadata,
     resource_config: Option<(String, bool, u64)>,
-    _dispatch: &OwnedMutexGuard<()>,
+    dispatch: &Arc<OwnedMutexGuard<()>>,
     allow_compat_binding: bool,
 ) -> Result<Option<ClaimedDispatch>, ApiError> {
     if cfg
@@ -960,39 +960,21 @@ pub(crate) async fn claim_once_for_worker_locked(
     let modules = worker_lean_modules(headers)?;
     let ack = metadata.ack;
     let generation = resource_config.as_ref().map(|(_, _, g)| *g);
-    // Count active leases across queues. Workers without a capacity report
-    // get one slot. Both claim endpoints honor the reported slot limit.
-    let worker = identity.worker_id.clone();
-    if !allow_compat_binding
-        && cfg
-            .registry
-            .lock()
-            .unwrap()
-            .workers
-            .get(&worker)
-            .is_some_and(|w| w.compat.is_some())
-    {
-        return Ok(None);
-    }
-    let admission_cap = if resource_config.is_some() {
-        cfg.registry
-            .lock()
-            .unwrap()
-            .workers
-            .get(&worker)
-            .map_or(0, |w| u64::from(w.admission_slots(now())))
-    } else {
-        1
-    };
-    if admission_cap == 0 || active_jobs_for_worker(cfg, &worker).await? >= admission_cap {
-        return Ok(None);
-    }
-    let t = now();
+    // Under the dispatch gate no other claim can increase these counts.
+    // Completions and expiry can only make this initial check conservative.
+    let wid = identity.worker_id.clone();
+    let mut trusted_active = run_blocking(cfg.clone(), move |c| {
+        c.queue.active_count_for_worker(&wid, now)
+    })
+    .await?;
+    let draft_active = active_drafts_for_worker(cfg, &identity.worker_id, now());
+    let admission_cap;
     // Both endpoints honor negotiated capacity. Only /v1/resource-claim
     // waits for an explicit /v1/start and advertises verified modules.
     // 1. Reap, touch, check cooldown, and issue synthetic Probe or Canary first.
     let (cooling, synthetic_job, trusted_eligible) = {
         let mut reg = cfg.registry.lock().unwrap();
+        let t = now();
         reg.reap(t);
         let Some(w) = reg.touch(identity, t) else {
             return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_workers"));
@@ -1004,16 +986,26 @@ pub(crate) async fn claim_once_for_worker_locked(
                 Ok(None)
             };
         }
-        if resource_mode {
-            w.verified_modules = modules.clone();
-        } else {
-            w.verified_modules.clear();
+        if !allow_compat_binding && w.compat.is_some() {
+            return Ok(None);
         }
         if let Some(name) = metadata.display_name {
             w.display_name = name;
         }
         if let Some(version) = metadata.worker_version {
             w.worker_version = Some(version);
+        }
+        // Generation validation above restricts unnegotiated claims to legacy
+        // workers, for which admission_slots returns one.
+        admission_cap = u64::from(w.admission_slots(t));
+        let active = w.active_jobs_for_worker(trusted_active, draft_active);
+        if active >= admission_cap {
+            return Ok(None);
+        }
+        if resource_mode {
+            w.verified_modules = modules.clone();
+        } else {
+            w.verified_modules.clear();
         }
         let excluded = w.synthetic_excluded_config.as_ref().is_some_and(|old| {
             resource_config
@@ -1087,11 +1079,7 @@ pub(crate) async fn claim_once_for_worker_locked(
         }));
     }
 
-    // Queue transaction is already serialized by `_dispatch` acquired by
-    // `claim_once_for_worker`, and the active-lease admission cap was enforced
-    // above before probing/dispatching.
-
-    // 2. Trusted L1 queue (with fresh PAT verification + anti-self-verification).
+    // 2. Trusted queue (with fresh PAT verification + anti-self-verification).
     if trusted_eligible {
         let fresh_id = if identity.is_static {
             identity.clone()
@@ -1103,7 +1091,7 @@ pub(crate) async fn claim_once_for_worker_locked(
         };
         if !fresh_id.trusted {
             let mut reg = cfg.registry.lock().unwrap();
-            reg.touch(&fresh_id, t);
+            reg.touch(&fresh_id, now());
         } else if !cfg
             .quarantine
             .is_identity_quarantined(&fresh_id.worker_id, fresh_id.member_id.as_deref())
@@ -1112,29 +1100,23 @@ pub(crate) async fn claim_once_for_worker_locked(
             let member = fresh_id.member_id.clone();
             let is_static = fresh_id.is_static;
             let trusted_resource_config = resource_config.clone();
-            let claimed = run_blocking(cfg.clone(), move |c| {
+            // A disconnected client can drop the HTTP future while spawn_blocking
+            // still commits a lease. Keep the gate through canary accounting.
+            let dispatch = Arc::clone(dispatch);
+            let (claimed, current_trusted) = run_blocking(cfg.clone(), move |c| {
+                let _dispatch = dispatch;
                 if !c.queue.claim_may_change(now()) {
-                    return Ok(None);
+                    return Ok((None, trusted_active));
                 }
-                c.queue.transact_maybe(|q: &mut QueueState| {
+                let mut current_trusted = trusted_active;
+                let claimed = c.queue.transact_maybe(|q: &mut QueueState| {
                     let t = now();
-                    if q.jobs.values().any(|job| {
-                        job.active_lease
-                            .as_ref()
-                            .is_some_and(|l| l.worker_id == wid && l.expires_at > t)
-                    }) {
-                        return Ok((None, false));
-                    }
-                    if !c
-                        .registry
-                        .lock()
-                        .unwrap()
-                        .workers
-                        .get(&wid)
-                        .is_some_and(|w| w.accepts_claim_generation(generation, t))
-                    {
-                        return Ok((None, false));
-                    }
+                    current_trusted = q
+                        .jobs
+                        .values()
+                        .filter_map(|job| job.active_lease.as_ref())
+                        .filter(|l| l.worker_id == wid && l.expires_at > t)
+                        .count() as u64;
                     let submitters = if !is_static && !c.allow_self_verify {
                         Some(c.registry.lock().unwrap().submitters.clone())
                     } else {
@@ -1202,28 +1184,45 @@ pub(crate) async fn claim_once_for_worker_locked(
                         return Err(QueueError::BindingMismatch(lease.request_id));
                     }
                     let payload = c.payloads.load_for_job(&q.jobs[&lease.request_id])?;
+                    // Filtering can involve disk reads. Validate the generation and
+                    // challenge gate before committing the speculative queue change.
+                    let drafts = active_drafts_for_worker(c, &wid, now());
+                    let reg = c.registry.lock().unwrap();
+                    let current = now();
+                    let Some(w) = reg.workers.get(&wid) else {
+                        return Ok((None, false));
+                    };
+                    if !w.accepts_claim_generation(generation, current)
+                        || w.dispatch_blocked(current, c.canary_interval)
+                        || w.active_jobs_for_worker(current_trusted, drafts)
+                            >= admission_cap.min(u64::from(w.admission_slots(current)))
+                    {
+                        return Ok((None, false));
+                    }
                     Ok((Some((job, lease, payload)), true))
-                })
-            })
-            .await?;
-
-            if let Some((request, lease, payload_opt)) = claimed {
-                // Advance canary counter at Trusted dispatch time so burst claims
-                // cannot lease multiple trusted jobs at `jobs_since_canary == 0`.
-                {
-                    let claimed_at = now();
-                    let mut reg = cfg.registry.lock().unwrap();
+                })?;
+                if let Some((request, lease, _)) = &claimed {
+                    let mut reg = c.registry.lock().unwrap();
                     reg.telemetry
                         .record_claim(&request.request_id, crate::telemetry::now_ms());
-                    if let Some(w) = reg.workers.get_mut(&fresh_id.worker_id) {
+                    if let Some(w) = reg.workers.get_mut(&wid) {
                         if generation.is_none_or(|g| w.capacity_generation == g) {
-                            w.touch_active_capacity(claimed_at, RESOURCE_CAPACITY_TTL_SECS);
+                            w.touch_active_capacity(now(), RESOURCE_CAPACITY_TTL_SECS);
                         }
-                        if !fresh_id.is_static {
+                        if !is_static {
+                            w.first_trusted_epoch_since_canary
+                                .get_or_insert(lease.epoch);
                             w.jobs_since_canary = w.jobs_since_canary.saturating_add(1);
                         }
                     }
                 }
+                Ok((claimed, current_trusted))
+            })
+            .await?;
+            // A draft fallback must use the transaction's live lease count too.
+            trusted_active = current_trusted;
+
+            if let Some((request, lease, payload_opt)) = claimed {
                 let payload = match payload_opt {
                     Some(p) => p.for_worker(),
                     None => LeanPayload {
@@ -1258,7 +1257,10 @@ pub(crate) async fn claim_once_for_worker_locked(
                 .unwrap()
                 .workers
                 .get(&identity.worker_id)
-                .is_some_and(|w| w.accepts_claim_generation(generation, t))
+                .is_some_and(|w| {
+                    w.accepts_claim_generation(generation, t)
+                        && !w.dispatch_blocked(t, cfg.canary_interval)
+                })
             {
                 return Ok(None);
             }
@@ -1269,7 +1271,7 @@ pub(crate) async fn claim_once_for_worker_locked(
                 resource_config.as_ref().is_some_and(|(_, m, _)| *m),
                 t,
                 cfg.lease_ttl_secs,
-                admission_cap,
+                admission_cap.saturating_sub(trusted_active),
                 ack,
             ) {
                 if !resource_mode && resource_config.is_some() {
@@ -1744,26 +1746,31 @@ async fn decline_resources(
     let req = r.request_id;
     let lease = r.lease_id;
     let worker = identity.worker_id.clone();
-    let (declared_job, transitioned_live_lease) = run_blocking(cfg.clone(), move |c| {
+    let (declared_job, declined_epoch) = run_blocking(cfg.clone(), move |c| {
         c.queue.transact_maybe(|q| {
             let declared = q
                 .jobs
                 .get(&req)
                 .is_some_and(|job| !job.required_modules.is_empty());
-            let was_active = q.jobs.get(&req).is_some_and(|job| {
-                job.active_lease
-                    .as_ref()
-                    .is_some_and(|l| l.lease_id == lease && l.worker_id == worker)
-            });
+            let epoch = q
+                .jobs
+                .get(&req)
+                .and_then(|job| job.active_lease.as_ref())
+                .filter(|l| l.lease_id == lease && l.worker_id == worker)
+                .map(|l| l.epoch);
             q.decline_resources(&req, &lease, &worker, now(), permanent)?;
-            Ok(((declared, was_active), was_active))
+            Ok(((declared, epoch), epoch.is_some()))
         })
     })
     .await?;
-    if transitioned_live_lease && !identity.is_static {
+    if let Some(epoch) = declined_epoch {
         let mut reg = cfg.registry.lock().unwrap();
         if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
-            w.jobs_since_canary = w.jobs_since_canary.saturating_sub(1);
+            if w.first_trusted_epoch_since_canary
+                .is_some_and(|first| epoch >= first)
+            {
+                w.jobs_since_canary = w.jobs_since_canary.saturating_sub(1);
+            }
         }
     }
     if declared_job {
@@ -2410,6 +2417,7 @@ async fn handle_synthetic_complete(
                     if w.capacity_config_id == synth.config_id {
                         w.canary_verified = true;
                         w.jobs_since_canary = 0;
+                        w.first_trusted_epoch_since_canary = None;
                         w.canary_threshold =
                             WorkerState::next_canary_threshold(cfg.canary_interval);
                         w.synthetic_decline_count = 0;

@@ -44,7 +44,9 @@ fn stats_account_for_multiple_worker_slots_and_busy_leases() {
     assert_eq!(row["total_slots"], 4);
     assert_eq!(row["busy_slots"], 2);
     assert_eq!(row["available_slots"], 2);
-    assert_eq!(row["available_trusted_slots"], 0);
+    assert_eq!(row["available_trusted_slots"], 2);
+    assert_eq!(payload["available_trusted_slots"], 2);
+    assert_eq!(payload["available_slots"], 2);
     assert_eq!(row["available_draft_slots"], 2);
 }
 

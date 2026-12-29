@@ -129,6 +129,9 @@ pub struct WorkerState {
     pub trusted_ready: bool,
     pub canary_verified: bool,
     pub jobs_since_canary: u64,
+    /// Durable epochs increase on dispatch. A late decline from before the
+    /// last successful canary must not refund a job in the new interval.
+    pub first_trusted_epoch_since_canary: Option<u64>,
     pub canary_passed: u64,
     pub canary_failed: u64,
     pub next_canary_idx: usize,
@@ -200,6 +203,16 @@ impl WorkerState {
         }
     }
 
+    // Call after reaping expired challenges. An unclaimed retry can recover
+    // its existing challenge without allocating another lease.
+    pub fn active_jobs_for_worker(&self, trusted: u64, draft: u64) -> u64 {
+        let synthetic = self
+            .synthetic
+            .as_ref()
+            .is_some_and(|s| s.claimed || s.started);
+        trusted + draft + u64::from(synthetic)
+    }
+
     pub fn next_canary_threshold(canary_interval: u64) -> u64 {
         if canary_interval == 0 {
             return 0;
@@ -220,7 +233,7 @@ impl WorkerState {
 
     // A pending challenge or legacy binding blocks new business leases even
     // if the resource report still admits more work.
-    fn dispatch_blocked(&self, now: u64, canary_interval: u64) -> bool {
+    pub fn dispatch_blocked(&self, now: u64, canary_interval: u64) -> bool {
         self.compat.is_some()
             || self.synthetic.is_some()
             || self.synthetic_retry_until > now
@@ -630,19 +643,18 @@ impl WorkerRegistry {
             let ready = !quarantined && !degraded && !cooling && !probing && resource_slots > 0;
             let trusted_dispatch = online && ready && w.trusted;
 
-            let trusted_active = trusted_active_by_worker.get(wid).copied().unwrap_or(0);
-            let active_jobs = trusted_active
-                + draft_active_by_worker.get(wid).copied().unwrap_or(0)
-                + u64::from(w.synthetic.is_some());
+            let active_jobs = w.active_jobs_for_worker(
+                trusted_active_by_worker.get(wid).copied().unwrap_or(0),
+                draft_active_by_worker.get(wid).copied().unwrap_or(0),
+            );
 
             let spare = if ready && online && !w.dispatch_blocked(now, canary_interval) {
                 u64::from(resource_slots).saturating_sub(active_jobs)
             } else {
                 0
             };
-            // The durable queue permits one live trusted lease per worker.
-            // L1 drafts share the same slots, so count the union per worker.
-            let trusted_free = u64::from(trusted_dispatch && trusted_active == 0 && spare > 0);
+            // Trusted work and L1 drafts share the same spare slots.
+            let trusted_free = if trusted_dispatch { spare } else { 0 };
             let draft_free = if is_l1_pool { spare } else { 0 };
             let available = trusted_free.max(draft_free);
             available_slots += available;
