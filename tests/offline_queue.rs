@@ -930,3 +930,39 @@ fn incompatible_config_limit_preserves_the_active_lease_and_previous_snapshot() 
         }
     }
 }
+
+#[test]
+fn ranked_claim_filters_before_scoring_and_keeps_fifo_api() {
+    let mut q = QueueState::default();
+    for (id, t) in [("skip", 1), ("z", 2), ("b", 3), ("a", 3), ("high", 4)] {
+        q.enqueue_for_dispatch(sample_request(id, "lean4:l1"), Default::default(), t, 100)
+            .unwrap();
+    }
+    assert_eq!(
+        q.clone()
+            .claim_filtered("w", &[], 5, 60, |j| j.request.request_id != "skip")
+            .unwrap()
+            .unwrap()
+            .request_id,
+        "z"
+    );
+    for expected in ["high", "z", "a", "b"] {
+        let lease = q
+            .claim_best_filtered(
+                "w",
+                &[],
+                5,
+                60,
+                |j| j.request.request_id != "skip",
+                |j| match j.request.request_id.as_str() {
+                    "skip" => panic!("ineligible"),
+                    "high" => i64::MAX,
+                    _ => i64::MIN,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.request_id, expected);
+    }
+    assert_eq!(q.jobs["skip"].attempts, 0);
+}

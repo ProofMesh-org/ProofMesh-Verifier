@@ -10,7 +10,11 @@
 
 mod history;
 
-use crate::{http::ApiError, payload::LeanPayload};
+use crate::{
+    http::ApiError,
+    payload::LeanPayload,
+    scheduler::{Active, SATURATED_SCORE},
+};
 use axum::http::StatusCode as Code;
 use history::{payload_digest, DraftHistory};
 use pm_verifier_contract::protocol::{
@@ -61,6 +65,7 @@ mod ack;
 struct DraftJob {
     payload: LeanPayload,
     payload_digest: [u8; 32],
+    requires_mathlib: bool,
     created_at: u64,
     attempts: u32,
     failed_workers: HashMap<String, u64>,
@@ -93,7 +98,25 @@ pub struct DraftQueue {
     declined: HashMap<(String, String), (String, u64)>,
 }
 
+#[derive(Debug)]
+pub struct HeadroomDeferred;
+
 impl DraftQueue {
+    pub fn count_active_submitters(&self, active: &mut Active, now: u64) {
+        for a in self.active.values().filter(|a| a.lease.expires_at > now) {
+            active.add(a.job.payload.submitter_member_id.as_deref());
+        }
+    }
+
+    pub fn active_submitter(&self, id: &str) -> Option<&str> {
+        self.active
+            .get(id)?
+            .job
+            .payload
+            .submitter_member_id
+            .as_deref()
+    }
+
     pub fn reap(&mut self, now: u64) {
         self.settled.prune(now);
         self.declined.retain(|_, (_, expires)| *expires > now);
@@ -155,6 +178,7 @@ impl DraftQueue {
         }
         self.pending.push_back(DraftJob {
             payload_digest: payload_digest(&payload),
+            requires_mathlib: payload.requires_mathlib(),
             payload,
             created_at: now,
             attempts: 0,
@@ -207,7 +231,7 @@ impl DraftQueue {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn claim_with_resources_and_cap(
         &mut self,
         worker_id: &str,
@@ -219,10 +243,41 @@ impl DraftQueue {
         max_active: u64,
         ack: Option<[u8; 32]>,
     ) -> Option<(Request, ExecutionLease, LeanPayload)> {
+        self.claim_best_with_resources_and_cap(
+            worker_id,
+            supports_allow_sorry,
+            config_id,
+            mathlib,
+            now,
+            lease_ttl_secs,
+            max_active,
+            ack,
+            max_active,
+            |_, _, _| None,
+        )
+        .expect("no reserved slots")
+    }
+
+    /// None scores preserve FIFO within each failed-worker preference group.
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_best_with_resources_and_cap(
+        &mut self,
+        worker_id: &str,
+        supports_allow_sorry: bool,
+        config_id: Option<&str>,
+        mathlib: bool,
+        now: u64,
+        lease_ttl_secs: u64,
+        max_active: u64,
+        ack: Option<[u8; 32]>,
+        draft_cap: u64,
+        score: impl Fn(&LeanPayload, u64, bool) -> Option<i64>,
+    ) -> Result<Option<(Request, ExecutionLease, LeanPayload)>, HeadroomDeferred> {
         self.reap(now);
         // Hard cap: bounded by the worker's reported admission slots (default 1).
-        if self.active_count_for_worker(worker_id, now) >= max_active {
-            return None;
+        let active = self.active_count_for_worker(worker_id, now);
+        if active >= max_active {
+            return Ok(None);
         }
         let sorry_compatible = |j: &DraftJob| {
             supports_allow_sorry
@@ -230,7 +285,7 @@ impl DraftQueue {
         };
         let eligible = |j: &DraftJob| {
             sorry_compatible(j)
-                && (config_id.is_none() || mathlib || !j.payload.requires_mathlib())
+                && (config_id.is_none() || mathlib || !j.requires_mathlib)
                 && j.decline_counts.get(worker_id).copied().unwrap_or(0)
                     < MAX_DECLINES_PER_WORKER_PER_JOB
                 && j.permanent_workers
@@ -238,21 +293,37 @@ impl DraftQueue {
                     .is_none_or(|old| config_id.is_some_and(|id| id != old))
                 && j.retry_after.get(worker_id).copied().unwrap_or(0) <= now
         };
-        // Prefer any worker that has never failed this draft; only allow a
-        // previously-failed worker to reclaim after its failure-time backoff.
+        // Always enforce the failed-worker backoff. Prefer fresh pairings
+        // until the age cap, when all eligible jobs compete by time and ID.
         let pos = self
             .pending
             .iter()
-            .position(|j| eligible(j) && !j.failed_workers.contains_key(worker_id))
-            .or_else(|| {
-                self.pending.iter().position(|j| {
-                    eligible(j)
-                        && j.failed_workers.get(worker_id).is_some_and(|&failed_at| {
-                            now.saturating_sub(failed_at) >= FAILED_WORKER_BACKOFF_SECS
-                        })
-                })
-            })?;
-        let mut job = self.pending.remove(pos)?;
+            .enumerate()
+            .filter(|(_, j)| {
+                eligible(j)
+                    && j.failed_workers.get(worker_id).is_none_or(|&failed_at| {
+                        now.saturating_sub(failed_at) >= FAILED_WORKER_BACKOFF_SECS
+                    })
+            })
+            .min_by_key(|(_, j)| {
+                let points = score(&j.payload, j.created_at, !j.failed_workers.is_empty());
+                let fallback =
+                    j.failed_workers.contains_key(worker_id) && points != Some(SATURATED_SCORE);
+                let rank = points.map(|s| {
+                    (
+                        std::cmp::Reverse(s),
+                        j.created_at,
+                        j.payload.request.request_id.as_str(),
+                    )
+                });
+                (fallback, rank)
+            })
+            .map(|(i, _)| i);
+        let Some(pos) = pos else { return Ok(None) };
+        if active >= draft_cap {
+            return Err(HeadroomDeferred);
+        }
+        let mut job = self.pending.remove(pos).expect("selected pending draft");
         job.attempts = job.attempts.saturating_add(1);
         let lease = ExecutionLease {
             lease_id: format_lease_id(random_lease_seq()),
@@ -275,7 +346,7 @@ impl DraftQueue {
                 config_id: config_id.map(str::to_owned),
             },
         );
-        Some((request, lease, worker_payload))
+        Ok(Some((request, lease, worker_payload)))
     }
 
     pub fn tracks_decline(&self, request: &str, lease: &str, worker: &str, now: u64) -> bool {

@@ -10,6 +10,7 @@ use crate::{
     canary::{CanaryEngine, CanaryKind},
     payload::LeanPayload,
     quarantine::QuarantineStore,
+    scheduler::{Affinity, AffinityKey, Scheduler},
     telemetry::{
         kb_to_mb, TelemetryTracker, CHRONIC_RECENT_MIN_ENV_FAULTS, CHRONIC_RECENT_MIN_SAMPLES,
         CHRONIC_RECENT_WINDOW, CHRONIC_ZERO_PASS_ENV_FAULTS,
@@ -121,6 +122,7 @@ impl CompatBinding {
 
 #[derive(Default)]
 pub struct WorkerState {
+    pub affinity: Affinity,
     /// Reject accidental resubmission of a recently assigned claim ID.
     pub recent_claims: VecDeque<[u8; 32]>,
     pub member_id: Option<String>,
@@ -394,6 +396,9 @@ pub struct WorkerRegistry {
     pub submitters: HashMap<String, String>,
     pub declined_synthetic: HashMap<(String, String, String), u64>,
     pub telemetry: TelemetryTracker,
+    pub scheduler: Scheduler,
+    /// Lean sidecar hints share the lifetime and bound of the durable job map.
+    pub affinity_keys: HashMap<String, Arc<AffinityKey>>,
 }
 
 impl WorkerRegistry {
@@ -620,6 +625,7 @@ impl WorkerRegistry {
 
     pub fn remove_submitter(&mut self, request_id: &str) {
         self.submitters.remove(request_id);
+        self.affinity_keys.remove(request_id);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -849,6 +855,12 @@ impl WorkerRegistry {
         let queued_total = trusted_queued.saturating_add(draft_queued);
         let leased_total = trusted_leased.saturating_add(draft_leased);
         let mut payload = json!({
+            "scheduler": {
+                "fairshare_tracked_submitters": self.scheduler.tracked_submitters(),
+                "affinity_hits": self.scheduler.affinity_hits,
+                "draft_headroom_deferrals": self.scheduler.draft_headroom_deferrals,
+                "trusted_reserved_slots": self.scheduler.trusted_reserved_slots,
+            },
             "online_workers": online_workers,
             "total_workers": workers_json.len() as u64,
             "trusted_workers": trusted_workers,

@@ -221,6 +221,14 @@ pub struct JobRecord {
 }
 
 impl JobRecord {
+    /// Original server dispatch deadline, preserved across retries and replays.
+    pub fn dispatch_deadline(&self) -> Option<u64> {
+        match self.dispatch {
+            Some(Dispatch::Deadline(t)) => Some(t),
+            _ => None,
+        }
+    }
+
     fn settled_at(&self) -> Option<u64> {
         match self.state {
             JobState::Queued | JobState::Leased => None,
@@ -650,7 +658,45 @@ impl QueueState {
         capabilities: &[String],
         now: u64,
         lease_ttl: u64,
+        allow: F,
+    ) -> Result<Option<ExecutionLease>, QueueError>
+    where
+        F: FnMut(&JobRecord) -> bool,
+    {
+        self.claim_ranked(worker_id, capabilities, now, lease_ttl, allow, |job| {
+            job.enqueue_seq
+        })
+    }
+
+    /// Score only eligible jobs after reaping. For a common dispatch window,
+    /// earlier deadlines mean earlier creation. Untimed records tie on time.
+    /// BTreeMap visits request IDs in lexical order and min_by_key keeps the first.
+    pub fn claim_best_filtered<F, S>(
+        &mut self,
+        worker_id: &str,
+        capabilities: &[String],
+        now: u64,
+        lease_ttl: u64,
+        allow: F,
+        score: S,
+    ) -> Result<Option<ExecutionLease>, QueueError>
+    where
+        F: FnMut(&JobRecord) -> bool,
+        S: Fn(&JobRecord) -> i64,
+    {
+        self.claim_ranked(worker_id, capabilities, now, lease_ttl, allow, |job| {
+            (std::cmp::Reverse(score(job)), job.dispatch_deadline())
+        })
+    }
+
+    fn claim_ranked<F, K: Ord>(
+        &mut self,
+        worker_id: &str,
+        capabilities: &[String],
+        now: u64,
+        lease_ttl: u64,
         mut allow: F,
+        rank: impl Fn(&JobRecord) -> K,
     ) -> Result<Option<ExecutionLease>, QueueError>
     where
         F: FnMut(&JobRecord) -> bool,
@@ -681,7 +727,7 @@ impl QueueState {
                         || capabilities.iter().any(|c| c == &job.request.capability))
                     && allow(job)
             })
-            .min_by_key(|job| job.enqueue_seq)
+            .min_by_key(|job| rank(job))
             .map(|job| job.request.request_id.clone());
 
         let Some(request_id) = chosen_id else {

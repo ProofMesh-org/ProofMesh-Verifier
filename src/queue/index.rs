@@ -157,6 +157,13 @@ impl QueueStore {
             .count() as u64)
     }
 
+    /// A draft can skip the durable read when there is neither a queued
+    /// formal job to reserve for nor a lease to charge against capacity/fairness.
+    pub fn dispatch_idle(&self) -> bool {
+        self.current_snapshot()
+            .is_some_and(|s| !s.queued && s.leases.is_empty())
+    }
+
     /// False only for a verified idle snapshot. Queued jobs (including expired
     /// dispatch deadlines), expired leases and cache misses all require the
     /// normal transaction with its full eligibility and admission checks.

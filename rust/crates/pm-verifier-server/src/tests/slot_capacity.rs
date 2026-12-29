@@ -447,7 +447,8 @@ async fn change_before_transaction(
 async fn in_flight_claim_commits_before_capacity_reduction_returns() {
     let dir = tempfile::tempdir().unwrap();
     let (cfg, router) = ready_pat(dir.path()).await;
-    enqueue(&router, "next", "lean4:l1").await;
+    // Keep pending first even when both jobs tie on enqueue second.
+    enqueue(&router, "queued-next", "lean4:l1").await;
     let reduction = report(&router, RACE_TOKEN, 3, 1);
     tokio::pin!(reduction);
     let (code, job) = change_before_transaction(&cfg, &router, None, async || {
@@ -562,3 +563,5 @@ async fn sibling_quarantine_blocks_trusted_commit_and_signing() {
         }
     }
 }
+
+mod scheduler;

@@ -15,6 +15,7 @@ mod http;
 mod payload;
 mod quarantine;
 mod registry;
+mod scheduler;
 mod signing;
 mod telemetry;
 #[cfg(test)]
@@ -519,16 +520,20 @@ fn load_config() -> Result<LoadedServer, StartupError> {
     // Required modules are bound to the durable queue record and must agree with
     // the corresponding sidecar.
     let mut registry = WorkerRegistry::default();
-    let entries = queue
+    registry.scheduler.trusted_reserved_slots =
+        parse_u64_env("PM_VERIFY_TRUSTED_RESERVED_SLOTS", 1, u64::MAX)?;
+    queue
         .read(|q| {
-            let mut out = Vec::new();
             let mut live_payloads = BTreeSet::new();
             for job in q.jobs.values() {
                 if matches!(job.state, JobState::Queued | JobState::Leased) {
                     live_payloads.insert(job.request.request_id.clone());
-                    let payload = payloads.load_for_job(job)?;
-                    if let Some(sub) = payload.and_then(|p| p.submitter_member_id) {
-                        out.push((job.request.request_id.clone(), sub));
+                    if let Some(payload) = payloads.load_for_job(job)? {
+                        let id = &job.request.request_id;
+                        registry.record_submitter(id, payload.submitter_member_id.as_deref());
+                        registry
+                            .affinity_keys
+                            .insert(id.clone(), scheduler::AffinityKey::from_payload(&payload));
                     }
                     let _ = runner_payloads.load(&job.request)?;
                 }
@@ -537,12 +542,9 @@ fn load_config() -> Result<LoadedServer, StartupError> {
             payloads.gc_orphans(&live_payloads);
             runner_payloads.gc_orphans(&live_payloads);
             signer.gc_orphans(&live_receipts);
-            Ok(out)
+            Ok(())
         })
         .map_err(|_| StartupError::InvalidConfig("failed to restore queue metadata"))?;
-    for (rid, sub) in entries {
-        registry.record_submitter(&rid, Some(&sub));
-    }
 
     let auth = Authenticator::new(Sha256::digest(host_token).into(), static_worker, pat_host);
     let cfg = Arc::new(Config {

@@ -55,6 +55,9 @@ async fn idle_claim_and_draft_poll_do_not_wait_on_an_unchanged_snapshot_lock() {
         assert_eq!(code, Code::OK);
         assert_eq!(status["request"]["capability"], "lean4:l1-draft");
         assert_eq!(status["state"], "queued");
+        let (code, claimed) = post(&router, "/v1/claim", WORKER_TOKEN, json!({})).await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(claimed["request"]["request_id"], "legacy");
     })
     .await;
     std::fs::remove_file(lock).unwrap();

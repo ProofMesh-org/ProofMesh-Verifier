@@ -80,6 +80,39 @@ lease, a ready trusted L1 worker can take one more trusted job or one draft.
 A `lean4:l1-glue` worker can take one more trusted job. Job-specific
 requirements such as imports and submitter identity still apply at claim time.
 
+### Queue priority and Trusted headroom
+
+In the shared L1 pool, eligible Trusted work gets first choice. While any
+formal job is queued, a Trusted worker with two or more slots limits concurrent
+drafts to its admission limit minus `PM_VERIFY_TRUSTED_RESERVED_SLOTS`
+(default 1, set to 0 to disable). The reservation always leaves room for
+at least one draft within the total limit. A waiting formal job can require
+an import the worker has yet to advertise. In that case the worker still
+reserves headroom. The reservation ends when the formal queue empties.
+Existing leases keep their slots.
+
+`available_draft_slots` reports spare L1 capacity **before reservation** at
+both worker and pool level. For example, a two-slot Trusted worker with
+one running draft reports one spare slot even when the reservation prevents
+a second draft. The `scheduler` object in `/v1/stats` reports
+`trusted_reserved_slots`, `draft_headroom_deferrals` (otherwise eligible
+claim attempts blocked by reservation), `affinity_hits` (Trusted leases with
+a warm match), and `fairshare_tracked_submitters`. Counters, dispatch usage
+and worker cache history reset on server restart.
+
+Within each queue, wait time earns 10 points per second. FairShare adds
+`2000 / (1 + live leases + recent dispatches)` across both queues, with a
+five-minute dispatch half-life. Missing member IDs share the anonymous
+bucket. An infrastructure retry gains 500 points. Trusted jobs can earn
+up to 800 points for matching modules or targets on the claiming worker,
+fading to zero over ten minutes. A cold worker can always take eligible work.
+
+At ten minutes, jobs take equal top priority. Ties go to the oldest job,
+then the lexicographically smallest request ID. Formal age uses the original
+dispatch deadline minus the configured queue wait window. Changing that
+window on restart can shift estimated ages for pending jobs. Stored deadlines
+and lease expiry are unaffected.
+
 Ordinary Lean checks take a shared workspace lock. Module builds take an
 exclusive lock on that workspace, and overlay preparation serializes staging
 per cache root. Lock waits consume the execution timeout. For a dedicated
