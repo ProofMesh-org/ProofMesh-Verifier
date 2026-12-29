@@ -118,6 +118,39 @@ async fn simultaneous_claims_fill_exactly_the_negotiated_slots() {
 }
 
 #[tokio::test]
+async fn legacy_long_poll_releases_dispatch_and_wakes_on_trusted_enqueue() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = static_test_app(dir.path(), KEY_V1, None);
+    let router = build_router(cfg.clone());
+    let poll = send_req(
+        &router,
+        Method::POST,
+        "/v1/claim",
+        Some(WORKER_TOKEN),
+        &[("x-pm-wait-secs", "5")],
+        None,
+    );
+    let submit = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let gate = {
+            let reg = cfg.registry.lock().unwrap();
+            let worker = &reg.workers["worker-1"];
+            assert_eq!(worker.long_poll_active, 1);
+            worker.dispatch.clone()
+        };
+        // Another operation must be able to take the gate before enqueue wakes the poll.
+        drop(gate.lock().await);
+        enqueue(&router, "wake-legacy", "lean4:l1").await;
+    };
+    let ((code, _, job), ()) =
+        timeout(Duration::from_secs(1), async { tokio::join!(poll, submit) })
+            .await
+            .expect("legacy poll held dispatch or missed the enqueue");
+    assert_eq!(code, Code::OK);
+    assert_eq!(job["request"]["request_id"], "wake-legacy");
+}
+
+#[tokio::test]
 async fn legacy_claim_is_single_slot_until_capacity_is_negotiated() {
     let dir = tempfile::tempdir().unwrap();
     let router = build_router(static_test_app(dir.path(), KEY_V1, None));

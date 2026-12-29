@@ -1453,7 +1453,7 @@ async fn claim_inner(
         Some(poll)
     } else if wait_secs > 0 {
         // touch can revoke trusted readiness. Release the gate before polling.
-        let _dispatch = lock_worker_dispatch(&cfg, &identity.worker_id).await;
+        let dispatch = lock_worker_dispatch(&cfg, &identity.worker_id).await;
         let mut registry = cfg.registry.lock().unwrap();
         let t = now();
         registry.reap(t);
@@ -1475,6 +1475,7 @@ async fn claim_inner(
         _long_poll_permit = Some(permit);
         let notify = Arc::clone(&w.capacity_notify);
         drop(registry);
+        drop(dispatch);
         _worker_lp_guard = Some(WorkerLongPollGuard {
             cfg: cfg.clone(),
             worker_id: identity.worker_id.clone(),
