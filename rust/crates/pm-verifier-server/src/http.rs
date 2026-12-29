@@ -1322,7 +1322,7 @@ pub(crate) async fn claim_once_for_worker_locked(
             existing.claimed = true;
             existing.ack = ack;
             let job = existing.clone();
-            w.record_grant(budget.as_ref(), &job.lease);
+            w.record_grant(budget.as_ref(), &job.lease, !job.started);
             w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
             (false, Some(job), false)
         } else if resource_config
@@ -1352,7 +1352,7 @@ pub(crate) async fn claim_once_for_worker_locked(
             w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
             job.claimed = true;
             job.ack = ack;
-            w.record_grant(budget.as_ref(), &job.lease);
+            w.record_grant(budget.as_ref(), &job.lease, !job.started);
             w.synthetic = Some(job.clone());
             (false, Some(job), false)
         } else {
@@ -1519,7 +1519,7 @@ pub(crate) async fn claim_once_for_worker_locked(
                             reg.telemetry
                                 .record_claim(&request.request_id, crate::telemetry::now_ms());
                             if let Some(w) = reg.workers.get_mut(wid) {
-                                w.record_grant(trusted_budget.as_ref(), lease);
+                                w.record_grant(trusted_budget.as_ref(), lease, resource_mode);
                                 if generation.is_none_or(|g| w.capacity_generation == g) {
                                     w.touch_active_capacity(now(), RESOURCE_CAPACITY_TTL_SECS);
                                 }
@@ -1686,7 +1686,7 @@ pub(crate) async fn claim_once_for_worker_locked(
             reg.telemetry
                 .record_claim(&request.request_id, crate::telemetry::now_ms());
             if let Some(w) = reg.workers.get_mut(&wid) {
-                w.record_grant(budget.as_ref(), &lease);
+                w.record_grant(budget.as_ref(), &lease, resource_mode);
                 w.affinity.record(key, t);
                 if generation.is_none_or(|g| w.capacity_generation == g) {
                     w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
@@ -2005,6 +2005,8 @@ async fn start_execution(
         return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
     }
     let ack = dispatch_ack::start_key(&headers, &identity)?;
+    // Serialize the start transition with reports, claims and settlement.
+    let dispatch = lock_worker_dispatch(&cfg, &identity.worker_id).await;
     let t = now();
     {
         let mut reg = cfg.registry.lock().unwrap();
@@ -2023,6 +2025,7 @@ async fn start_execution(
                 }
                 s.started = true;
                 s.ack = ack;
+                w.unstarted_grants.remove(&r.lease_id);
                 w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
                 return Ok(Json(json!({"status":"started"})));
             }
@@ -2041,6 +2044,7 @@ async fn start_execution(
         if started_draft {
             let mut reg = cfg.registry.lock().unwrap();
             if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+                w.unstarted_grants.remove(&r.lease_id);
                 w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
             }
             return Ok(Json(json!({"status":"started"})));
@@ -2050,18 +2054,19 @@ async fn start_execution(
     let lease = r.lease_id;
     let worker = identity.worker_id.clone();
     run_blocking(cfg.clone(), move |c| {
+        // Keep the gate through commit even if the HTTP future is dropped.
+        let _dispatch = dispatch;
         c.queue.transact_maybe(|q| {
             let changed = q.start_execution_with_ack(&req, &lease, &worker, now(), ack)?;
             Ok(((), changed))
-        })
-    })
-    .await?;
-    {
-        let mut reg = cfg.registry.lock().unwrap();
-        if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+        })?;
+        if let Some(w) = c.registry.lock().unwrap().workers.get_mut(&worker) {
+            w.unstarted_grants.remove(&lease);
             w.touch_active_capacity(now(), RESOURCE_CAPACITY_TTL_SECS);
         }
-    }
+        Ok(())
+    })
+    .await?;
     Ok(Json(json!({"status":"started"})))
 }
 
@@ -2117,6 +2122,7 @@ async fn decline_resources(
                 let was_canary = matches!(s.kind, SyntheticKind::Canary { .. });
                 let config_id = s.config_id.clone().unwrap();
                 w.synthetic = None;
+                w.forget_grant(&r.lease_id);
                 if was_canary {
                     w.next_canary_idx = w.next_canary_idx.saturating_sub(1);
                 }
@@ -2153,6 +2159,15 @@ async fn decline_resources(
                 t,
                 permanent,
             )?;
+            if let Some(w) = cfg
+                .registry
+                .lock()
+                .unwrap()
+                .workers
+                .get_mut(&identity.worker_id)
+            {
+                w.forget_grant(&r.lease_id);
+            }
             cfg.notify_draft.notify_waiters();
             return Ok(Json(json!({"status":"declined"})));
         }
@@ -2179,6 +2194,7 @@ async fn decline_resources(
         if let Some(epoch) = declined_epoch {
             let mut reg = c.registry.lock().unwrap();
             if let Some(w) = reg.workers.get_mut(&worker) {
+                w.forget_grant(&lease);
                 if w.first_trusted_epoch_since_canary
                     .is_some_and(|first| epoch >= first)
                 {

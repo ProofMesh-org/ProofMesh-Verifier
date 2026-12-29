@@ -776,6 +776,62 @@ fn draining_during_in_flight_keepalive_error_or_disconnect_reasserts_zero_slots_
 }
 
 #[test]
+fn first_claim_waits_for_negotiated_tres_acknowledgement() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_cfg(dir.path().to_owned(), None, None, None);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    cfg.base = format!("http://{}/", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let server = thread::spawn(move || {
+        let deadline = Instant::now() + TEST_SERVER_ACCEPT_LIMIT;
+        let next =
+            || accept_test_request_headers_until(&listener, deadline, "initial TRES negotiation");
+        let (path, bytes, headers, mut stream) = next();
+        assert_eq!(path, "/v1/capacity");
+        let scalar: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(scalar.get("tres").is_none());
+        let (boot, seq) = parse_seq_header(&headers[CAPACITY_SEQ_HEADER]);
+        let mut reply = resource_ack();
+        reply["tres_supported"] = json!(true);
+        write_http_json(&mut stream, "200 OK", &reply);
+
+        let (path, bytes, headers, mut stream) = next();
+        assert_eq!(path, "/v1/capacity");
+        assert_eq!(
+            parse_seq_header(&headers[CAPACITY_SEQ_HEADER]),
+            (boot, seq + 1)
+        );
+        let mut vector: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(vector["tres"]["cpu_millis_available"], 4000);
+        vector.as_object_mut().unwrap().remove("tres");
+        assert_eq!(vector, scalar);
+        // Only the second acknowledgement enables dispatch IDs.
+        reply["dispatch_ack"] = json!(true);
+        write_http_json(&mut stream, "200 OK", &reply);
+
+        let (path, _, headers, mut stream) = next();
+        assert_eq!(path, "/v1/resource-claim");
+        assert!(headers.contains_key("x-pm-dispatch-id"));
+        write_http_json(&mut stream, "200 OK", &json!(null));
+    });
+    let client = loopback_test_client(Duration::from_secs(3));
+    let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
+    assert_eq!(
+        tick(&client, &client, &cfg, &shutdown, false),
+        Ok(TickOutcome::Idle)
+    );
+    join_test_http(server);
+    assert!(cfg
+        .capacity_tracker
+        .positive_snapshot()
+        .unwrap()
+        .body
+        .get("tres")
+        .is_some());
+}
+
+#[test]
 fn scalar_server_without_tres_support_keeps_worker_polling() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_cfg(dir.path().to_owned(), None, None, None);
@@ -831,7 +887,7 @@ fn tres_requires_positive_negotiation_and_resets_on_config_change_or_rollback() 
     let server = thread::spawn(move || {
         let deadline = Instant::now() + TEST_SERVER_ACCEPT_LIMIT;
         let mut seqs = vec![];
-        for (i, vector) in [false, true, false, true, false, false]
+        for (i, vector) in [false, true, true, false, true, false, false]
             .into_iter()
             .enumerate()
         {
@@ -845,10 +901,10 @@ fn tres_requires_positive_negotiation_and_resets_on_config_change_or_rollback() 
             }
             seqs.push(parse_seq_header(&headers[CAPACITY_SEQ_HEADER]).1);
             let mut reply = resource_ack();
-            if i < 3 {
+            if i < 4 {
                 reply["tres_supported"] = json!(true);
             }
-            if i == 3 {
+            if i == 4 {
                 write_http_json(&mut stream, "422 Unprocessable Entity", &json!({}));
             } else {
                 write_http_json(&mut stream, "200 OK", &reply);
@@ -858,7 +914,7 @@ fn tres_requires_positive_negotiation_and_resets_on_config_change_or_rollback() 
     });
     let client = loopback_test_client(Duration::from_secs(3));
     let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
-    for i in 0..5 {
+    for i in 0..4 {
         if i == 2 {
             cfg.config_id = "changed-config".into();
         }
@@ -866,7 +922,7 @@ fn tres_requires_positive_negotiation_and_resets_on_config_change_or_rollback() 
             .unwrap()
             .unwrap();
     }
-    assert_eq!(join_test_http(server), [1, 2, 3, 4, 4, 5]);
+    assert_eq!(join_test_http(server), [1, 2, 3, 4, 5, 5, 6]);
     assert!(cfg
         .capacity_tracker
         .positive_snapshot()
@@ -905,12 +961,10 @@ fn tres_disconnect_renegotiates_and_scalar_rejection_is_terminal() {
     let client = loopback_test_client(Duration::from_secs(3));
     let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
     let report = || announce_capacity(&client, &cfg, 1, "ready", &shutdown, &Default::default());
-    report().unwrap().unwrap();
     assert!(matches!(
         report(),
         Err(ServiceError::Transport | ServiceError::Disconnected)
     ));
-    report().unwrap().unwrap();
     assert!(matches!(report(), Err(ServiceError::HttpStatus(422))));
     join_test_http(server);
 }

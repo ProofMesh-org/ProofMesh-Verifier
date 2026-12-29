@@ -107,9 +107,10 @@ may be zero and cannot exceed its total. An explicit `null` or incomplete
 object is rejected. Omitting `tres` restores scalar slot admission. Expiry
 clears the vector and stops new admissions until the worker reports again.
 
-Workers begin with a scalar v1 report. Only a response containing
-`"tres_supported": true` enables vectors on subsequent reports for that
-configuration. Changing configuration or losing the connection resets
+Workers begin with a scalar v1 report. When the server replies with
+`"tres_supported": true`, the worker sends a fresh vector report with the
+next sequence and waits for its acknowledgement before the first claim.
+Changing configuration or losing the connection resets
 negotiation. If a server rollback causes HTTP 422 on a vector report, the
 worker retries once without the vector, preserving the report sequence.
 Older servers can continue to serve scalar workers throughout a rollout.
@@ -120,7 +121,12 @@ resources remain available to that poll. For each dimension the server
 takes the smaller of two balances, flooring each at zero.
 
 - Total capacity minus all live lease demand.
-- Reported availability minus demand from live leases granted since the report.
+- Reported availability minus demand from live leases still awaiting
+  `/v1/start` or started since the report.
+
+A report from another slot cannot erase an in-flight grant. Only a new
+sample after start can cover that lease. Declined or expired leases stop
+counting immediately.
 
 Replaying the same boot ID and sequence as a keepalive cannot replenish
 either balance. Slot limits, mandatory challenges, and local execution

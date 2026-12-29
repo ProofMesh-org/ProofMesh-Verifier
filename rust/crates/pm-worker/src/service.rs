@@ -2050,6 +2050,7 @@ fn tick_with_retry(
                     retry,
                 )?
                 .is_none()
+                    && shutdown.phase() != ShutdownPhase::Running
                 {
                     return Ok(TickOutcome::Stopped);
                 }
@@ -2100,6 +2101,7 @@ fn tick_with_retry(
                             retry,
                         )?
                         .is_none()
+                            && shutdown.phase() != ShutdownPhase::Running
                         {
                             return Ok(TickOutcome::Stopped);
                         }
@@ -2143,7 +2145,13 @@ fn tick_with_retry(
         retry,
     )?
     else {
-        return Ok(TickOutcome::Stopped);
+        // A competing slot can supersede the scalar handshake. Retry on
+        // the next tick without claiming against unconfirmed capacity.
+        return Ok(if shutdown.phase() == ShutdownPhase::Running {
+            TickOutcome::Paused
+        } else {
+            TickOutcome::Stopped
+        });
     };
     let negotiated_decline = capacity_reply.resource_decline;
     if shutdown.phase() != ShutdownPhase::Running {
@@ -2499,6 +2507,7 @@ fn tick_with_retry(
             retry,
         )?
         .is_none()
+            && shutdown.phase() != ShutdownPhase::Running
         {
             return Ok(TickOutcome::Stopped);
         }

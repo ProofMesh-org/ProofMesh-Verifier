@@ -362,9 +362,22 @@ async fn grants_after_report_spend_reported_free_once_even_across_keepalives() {
         assert!(claim(&router).await.is_null());
         sequenced_report(&router, &report, "boot:2").await;
         assert!(claim(&router).await.is_null());
+        // A different slot can send a fresh sample before receiving "one".
+        sequenced_report(&router, &report, "boot:3").await;
+        let (a, b) = tokio::join!(claim(&router), claim(&router));
+        assert!(a.is_null() && b.is_null());
         start(&router, WORKER_TOKEN, &one).await;
-        complete(&router, WORKER_TOKEN, &one, false).await;
+        assert!(claim(&router).await.is_null());
+        sequenced_report(&router, &report, "boot:3").await;
+        assert!(claim(&router).await.is_null());
+
+        // Init now uses its estimated 1,000m and the worker has reserved
+        // 2,500m for "one". Only this new sample covers both running jobs.
+        report["tres"]["cpu_millis_available"] = json!(2500);
+        report["tres"]["mem_mib_available"] = json!(21504);
+        sequenced_report(&router, &report, "boot:4").await;
         assert_eq!(claim(&router).await["request"]["request_id"], "two");
+        complete(&router, WORKER_TOKEN, &one, false).await;
     }
 }
 
@@ -379,10 +392,15 @@ async fn draft_local_reservation_cannot_push_back_a_trusted_start() {
     let early = claim(&router).await;
     let deadline = early["lease"]["acquired_at"].as_u64().unwrap() + 90;
     submit(&router, sized("b", "lean4:l1", 2000, 1024, 120)).await;
-    assert_eq!(claim(&router).await["request"]["request_id"], "b");
+    let late = claim(&router).await;
+    assert_eq!(late["request"]["request_id"], "b");
     submit(&router, sized("head", "lean4:l1", 6000, 12288, 120)).await;
     submit(&router, sized("short", "lean4:l1-draft", 1000, 1024, 30)).await;
-    assert_eq!(claim(&router).await["request"]["request_id"], "short");
+    let short = claim(&router).await;
+    assert_eq!(short["request"]["request_id"], "short");
+    for lease in [&early, &late, &short] {
+        start(&router, WORKER_TOKEN, lease).await;
+    }
     let reservation = || {
         cfg.registry.lock().unwrap().workers["worker-1"]
             .trusted_reservation

@@ -179,12 +179,13 @@ pub(super) async fn capacity(
         w.capacity_generation = w.capacity_generation.wrapping_add(1);
     }
     // Equal boot/sequence denotes a keepalive replay of the same sample.
-    // Only a new sample can account for grants made since the last one.
+    // A fresh sample can cover only leases started before this report.
+    // In-flight grants stay debited until a fresh report after /start.
     let replay = capacity_seq.as_ref().is_some_and(|(boot, seq)| {
         w.capacity_report_boot_id.as_ref() == Some(boot) && *seq == w.capacity_report_seq
     });
     if !replay {
-        w.grants_since_report.clear();
+        w.grants_since_report.clone_from(&w.unstarted_grants);
     }
     if report.tres.is_none() {
         w.trusted_reservation = None;

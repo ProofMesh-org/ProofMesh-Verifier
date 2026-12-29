@@ -95,11 +95,6 @@ impl CapacityTracker {
                 remove_tres(report);
             }
         }
-        let seq = guard
-            .next_seq
-            .checked_add(1)
-            .expect("capacity seq overflow");
-        guard.next_seq = seq;
         if available_slots == 0
             || guard.last.as_ref().is_some_and(|last| {
                 available_slots < last.available_slots
@@ -108,6 +103,28 @@ impl CapacityTracker {
         {
             guard.last = None;
         }
+        Self::next(&mut guard)
+    }
+
+    // Never let a delayed scalar reply overwrite a newer sample or drain.
+    fn begin_upgrade(&self, seq: u64, body: &serde_json::Value) -> Option<CapacityAnnouncement> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.next_seq != seq
+            || body.get("tres").is_none()
+            || guard.tres_config.as_deref() != body["config_id"].as_str()
+        {
+            return None;
+        }
+        guard.last = None;
+        Some(Self::next(&mut guard))
+    }
+
+    fn next(guard: &mut CapacityTrackerState) -> CapacityAnnouncement {
+        let seq = guard
+            .next_seq
+            .checked_add(1)
+            .expect("capacity seq overflow");
+        guard.next_seq = seq;
         let header_value = format!("{}:{seq}", guard.boot_id);
         CapacityAnnouncement { seq, header_value }
     }
@@ -300,29 +317,38 @@ pub(super) fn announce_capacity(
 ) -> Result<Option<CapacityReply>, ServiceError> {
     let mut body = capacity_payload(cfg, available_slots, reason);
     let clamped_slots = body["available_slots"].as_u64().unwrap_or(0) as u8;
-    let announcement = cfg
+    let had_vector = body.get("tres").is_some();
+    let mut announcement = cfg
         .capacity_tracker
         .begin_announcement(clamped_slots, Some(&mut body));
-    let req = scoped_request(client.post(capacity_url(cfg)?), cfg)
-        .header(CAPACITY_SEQ_HEADER, &announcement.header_value)
-        .bearer_auth(&cfg.token);
-    let req = retry.request(req)?;
-    let tracker = cfg.capacity_tracker.clone();
-    match run_until_force_stop(shutdown, move || {
-        send_capacity(req, body, tracker, announcement.seq)
-    }) {
-        InterruptibleOp::Completed(Ok((reply, body))) => {
-            cfg.capacity_tracker.record_announced(
-                &announcement,
-                body,
-                clamped_slots,
-                Instant::now(),
-            );
-            Ok(Some(reply))
+    // A rollback retry inside send_capacity is already a negotiated attempt.
+    // Only upgrade a report that was scalar before its first send.
+    let mut handshake = had_vector && body.get("tres").is_none();
+    loop {
+        let req = scoped_request(client.post(capacity_url(cfg)?), cfg)
+            .header(CAPACITY_SEQ_HEADER, &announcement.header_value)
+            .bearer_auth(&cfg.token);
+        let req = retry.request(req)?;
+        let tracker = cfg.capacity_tracker.clone();
+        let (reply, sent) = match run_until_force_stop(shutdown, move || {
+            send_capacity(req, body, tracker, announcement.seq)
+        }) {
+            InterruptibleOp::Completed(result) => result?,
+            InterruptibleOp::ForceStopped => return Ok(None),
+            InterruptibleOp::Disconnected => return Err(ServiceError::Transport),
+        };
+        if handshake && reply.tres_supported && shutdown.phase() == ShutdownPhase::Running {
+            body = capacity_payload(cfg, available_slots, reason);
+            let Some(upgrade) = cfg.capacity_tracker.begin_upgrade(announcement.seq, &body) else {
+                return Ok(None);
+            };
+            announcement = upgrade;
+            handshake = false;
+            continue;
         }
-        InterruptibleOp::Completed(Err(err)) => Err(err),
-        InterruptibleOp::ForceStopped => Ok(None),
-        InterruptibleOp::Disconnected => Err(ServiceError::Transport),
+        cfg.capacity_tracker
+            .record_announced(&announcement, sent, clamped_slots, Instant::now());
+        return Ok(Some(reply));
     }
 }
 

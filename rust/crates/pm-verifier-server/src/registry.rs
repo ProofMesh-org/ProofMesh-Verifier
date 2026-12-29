@@ -161,6 +161,8 @@ pub struct WorkerState {
     pub capacity_tres: Option<WorkerTres>,
     /// Lease IDs in the current report generation, including pre-start grants.
     pub grants_since_report: BTreeSet<String>,
+    /// A poll on another slot can report before these leases reach the worker.
+    pub unstarted_grants: BTreeSet<String>,
     pub trusted_reservation: Option<TrustedReservation>,
     pub capacity_available_slots: u8,
     pub capacity_max_slots: u8,
@@ -271,11 +273,28 @@ impl WorkerState {
         self.last_seen > 0 && now.saturating_sub(self.last_seen) < WORKER_ONLINE_WINDOW_SECS
     }
 
-    pub fn record_grant(&mut self, budget: Option<&TresBudget>, lease: &ExecutionLease) {
+    pub fn record_grant(
+        &mut self,
+        budget: Option<&TresBudget>,
+        lease: &ExecutionLease,
+        awaits_start: bool,
+    ) {
         if let Some(budget) = budget {
+            // The admission scan charges only live leases. Drop settled or
+            // expired IDs before adding another grant to either bounded set.
+            self.unstarted_grants
+                .retain(|id| budget.live_grants.contains(id));
             self.grants_since_report.clone_from(&budget.live_grants);
             self.grants_since_report.insert(lease.lease_id.clone());
+            if awaits_start {
+                self.unstarted_grants.insert(lease.lease_id.clone());
+            }
         }
+    }
+
+    pub fn forget_grant(&mut self, lease_id: &str) {
+        self.unstarted_grants.remove(lease_id);
+        self.grants_since_report.remove(lease_id);
     }
 
     fn expire_tres(&mut self, now: u64) {
@@ -452,6 +471,7 @@ impl WorkerRegistry {
                 .is_some_and(|s| s.lease.expires_at <= now)
             {
                 let expired = w.synthetic.take().unwrap();
+                w.forget_grant(&expired.lease.lease_id);
                 if !expired.started {
                     if matches!(expired.kind, SyntheticKind::Canary { .. }) {
                         w.next_canary_idx = w.next_canary_idx.saturating_sub(1);
