@@ -201,6 +201,11 @@ claim attempts blocked by reservation), `affinity_hits` (Trusted leases with
 a warm match), and `fairshare_tracked_submitters`. Counters, dispatch usage
 and worker cache history reset on server restart.
 
+For `queue_wait_ms` and `queued.max_wait_ms`, each confirmed requeue
+starts a new wait interval. Worker execution time stays in `worker_attempt_ms`.
+If no enqueue timestamp was observed for a claim, the tracker omits that
+sample. The scheduler still uses the original age when ordering work.
+
 Within each queue, wait time earns 10 points per second. FairShare adds
 `2000 / (1 + live leases + recent dispatches)` across both queues, with a
 five-minute dispatch half-life. Missing member IDs share the anonymous

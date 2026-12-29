@@ -122,7 +122,9 @@ impl TelemetryTracker {
     }
 
     pub fn record_claim(&mut self, request_id: &str, ts_ms: u64) {
-        if let Some(enqueued) = self.enqueued_at_ms.get(request_id).copied() {
+        // A claim consumes this queue interval. Do not reuse it if a lease
+        // expires or is declined without a new observed enqueue timestamp.
+        if let Some(enqueued) = self.enqueued_at_ms.remove(request_id) {
             push_bounded(&mut self.queue_wait_ms, ts_ms.saturating_sub(enqueued));
         }
         if self.claimed_at_ms.len() >= MAX_TRACKED_TIMESTAMPS
@@ -154,10 +156,14 @@ impl TelemetryTracker {
         ts_ms: u64,
     ) {
         let claimed = self.claimed_at_ms.remove(request_id);
+        // Discard duplicate submissions observed during execution. A
+        // committed retry starts a fresh wait, even after a server restart.
+        self.enqueued_at_ms.remove(request_id);
         if terminal {
-            self.enqueued_at_ms.remove(request_id);
             let status = job_status_label(outcome, failure_class);
             *self.jobs_by_status.entry(status.to_owned()).or_insert(0) += 1;
+        } else {
+            self.record_enqueue(request_id, ts_ms);
         }
         let duration_ms = elapsed_ms.or_else(|| claimed.map(|c| ts_ms.saturating_sub(c)));
         if let Some(ms) = duration_ms {
@@ -311,6 +317,54 @@ mod tests {
         assert_eq!(stats["attempt_classes"]["passed"], 1);
         assert_eq!(stats["jobs"]["DONE"], 1);
         assert_eq!(stats["jobs"]["FAILED_ENV"], 0);
+    }
+
+    #[test]
+    fn retry_wait_excludes_execution_and_preserves_attempt_duration() {
+        let mut tracker = TelemetryTracker::default();
+        let ids = ["job".to_owned()];
+        tracker.record_enqueue("job", 100);
+        tracker.record_claim("job", 110);
+        tracker.record_enqueue("job", 200); // duplicate while the worker runs
+        tracker.record_completion(
+            "job",
+            "first",
+            None,
+            Outcome::InfraFault,
+            Some(FailureClass::Timeout),
+            None,
+            None,
+            false,
+            180_110,
+        );
+        tracker.record_enqueue("job", 180_112); // duplicate while queued
+        assert_eq!(tracker.max_queued_wait_ms(&ids, 180_115), Some(5));
+        tracker.record_claim("job", 180_130);
+        let mut stats = json!({});
+        tracker.merge_into_stats(&mut stats, 0, 1, None);
+        assert_eq!(stats["queue_wait_ms"]["max"], 20);
+        assert_eq!(stats["worker_attempt_ms"]["p95"], 180_000);
+        assert_eq!(tracker.max_queued_wait_ms(&ids, 180_140), None);
+    }
+
+    #[test]
+    fn retry_after_restart_uses_the_new_enqueue_and_never_reuses_a_past_wait() {
+        let mut tracker = TelemetryTracker::default();
+        tracker.record_completion(
+            "job",
+            "first",
+            None,
+            Outcome::InfraFault,
+            Some(FailureClass::Environment),
+            None,
+            None,
+            false,
+            50,
+        );
+        tracker.record_claim("job", 60);
+        // No completion or requeue timestamp was observed for the expired lease.
+        tracker.record_claim("job", 90_000);
+        assert_eq!(tracker.queue_wait_ms, [10]);
     }
 
     #[test]
