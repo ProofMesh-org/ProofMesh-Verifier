@@ -21,6 +21,15 @@ use std::{
 const HEADER: &[u8] = b"import Mathlib\n";
 const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
 
+fn is_exact_mathlib_header(module: &Module<'_>, header: &ImportHeader) -> bool {
+    module.target_module.is_none()
+        && module.allowed_imports.len() == 1
+        && module.allowed_imports.contains("Mathlib")
+        && module.source.starts_with("import Mathlib\n")
+        && header.imports.as_slice() == ["Mathlib"]
+        && header.errors.is_empty()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ArtifactIdentity {
     dev: u64,
@@ -318,13 +327,8 @@ impl MathlibHeaderSnapshot {
     ) -> bool {
         strict
             && !prewarm_active
-            && module.target_module.is_none()
             && matches!(verifier.sandbox, SandboxPolicy::Bubblewrap { .. })
-            && module.allowed_imports.len() == 1
-            && module.allowed_imports.contains("Mathlib")
-            && module.source.starts_with("import Mathlib\n")
-            && header.imports.as_slice() == ["Mathlib"]
-            && header.errors.is_empty()
+            && is_exact_mathlib_header(module, header)
             && self.matches(verifier, effective_lean_path)
     }
 }
@@ -347,136 +351,70 @@ fn remaining_limits(limits: Limits, start: Instant) -> Result<Limits, ExecutionC
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::BTreeSet, fs, os::unix::fs::PermissionsExt};
+    use std::collections::BTreeSet;
 
-    fn snapshot_fixture(verifier: &Verifier<'_>) -> MathlibHeaderSnapshot {
-        let snapshot_dir = tempfile::Builder::new()
-            .prefix("pm57-selection-test-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
-        let snapshot_file = snapshot_dir.path().join("header.snapshot");
-        let deps_file = snapshot_dir.path().join("header.snapshot.deps");
-        fs::write(&snapshot_file, b"header snapshot").unwrap();
-        fs::write(&deps_file, b"dependency paths").unwrap();
-        MathlibHeaderSnapshot {
-            snapshot_identity: ArtifactIdentity::read(&snapshot_file).unwrap(),
-            deps_identity: ArtifactIdentity::read(&deps_file).unwrap(),
-            lean_identity: ArtifactIdentity::read_executable(verifier.lean).unwrap(),
-            lake_identity: ArtifactIdentity::read_executable(verifier.lake.unwrap()).unwrap(),
-            snapshot: snapshot_file,
-            deps: deps_file,
-            directory: snapshot_dir,
-            lean: verifier.lean.to_path_buf(),
-            lake: verifier.lake.unwrap().to_path_buf(),
-            workspace: verifier.directory.to_path_buf(),
-            workspace_lock: verifier.workspace_lock.to_path_buf(),
-            lean_path: OsString::from(
-                "/workspace/.lake/packages/mathlib/Mathlib:/workspace/.lake/build/lib/lean",
-            ),
-            memory_mb: verifier.memory_mb,
-            threads: verifier.threads,
-            toolchain: verifier.baseline.lean_toolchain.to_owned(),
-            manifest_sha256: verifier.baseline.lake_manifest_sha256.to_owned(),
-            project_revision: verifier.baseline.project_revision.to_owned(),
-            _workspace_reader: fs::File::open(verifier.workspace_lock).unwrap(),
+    fn imports(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    fn module<'a>(source: &'a str, allowed_imports: &'a BTreeSet<String>) -> Module<'a> {
+        Module {
+            source,
+            signatures: &["theorem demo : True"],
+            allowed_imports,
+            target_module: None,
         }
     }
 
     #[test]
-    fn only_exact_mathlib_header_uses_snapshot() {
-        let root = tempfile::tempdir().unwrap();
-        let workspace = root.path().join("workspace");
-        fs::create_dir_all(&workspace).unwrap();
-        let lean = root.path().join("lean");
-        let lake = root.path().join("lake");
-        fs::write(&lean, b"lean fixture").unwrap();
-        fs::write(&lake, b"lake fixture").unwrap();
-        for executable in [&lean, &lake] {
-            fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let lock = workspace.join(".workspace.lock");
-        fs::write(&lock, b"lock").unwrap();
-        let verifier = Verifier {
-            lean: &lean,
-            lake: Some(&lake),
-            directory: &workspace,
-            workspace_lock: &lock,
-            baseline: crate::TrustedBaseline {
-                lean_toolchain: TOOLCHAIN,
-                lake_manifest_sha256: "manifest-fixture",
-                project_revision: "revision-fixture",
-            },
-            memory_mb: 8192,
-            threads: 1,
-            limits: Limits {
-                timeout: std::time::Duration::from_secs(30),
-                output_bytes: 65536,
-                address_space_bytes: crate::UNLIMITED_ADDRESS_SPACE,
-            },
-            sandbox: SandboxPolicy::Bubblewrap {
-                bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
-                readonly_stdin: true,
-            },
-        };
-        let snapshot = snapshot_fixture(&verifier);
-        let exact_allowed = BTreeSet::from(["Mathlib".to_owned()]);
+    fn exact_header_is_selected_from_real_guard_parse_only() {
         let exact_source = "import Mathlib\ntheorem demo : True := by trivial\n";
-        let exact = Module {
-            source: exact_source,
-            signatures: &["theorem demo : True"],
-            allowed_imports: &exact_allowed,
-            target_module: None,
-        };
-        let exact_header = ImportHeader {
-            imports: vec!["Mathlib".into()],
-            errors: vec![],
-        };
-        assert!(snapshot.matches_module(
-            &verifier,
-            &exact,
-            &exact_header,
-            Some(snapshot.lean_path.as_os_str()),
-            true,
-            false,
-        ));
+        let exact_allowed = imports(&["Mathlib"]);
+        let exact = module(exact_source, &exact_allowed);
+        let exact_header = crate::guard::check_import_header(
+            exact.source,
+            Some(exact.allowed_imports),
+            exact.target_module,
+            crate::guard::MAX_COMMUNITY_IMPORTS,
+        )
+        .unwrap();
+        assert!(is_exact_mathlib_header(&exact, &exact_header));
 
-        let multiple_allowed = BTreeSet::from(["Mathlib".to_owned(), "Lean".to_owned()]);
-        let multiple = Module {
-            source: "import Mathlib\nimport Lean\ntheorem demo : True := by trivial\n",
-            signatures: &["theorem demo : True"],
-            allowed_imports: &multiple_allowed,
-            target_module: None,
-        };
-        assert!(!snapshot.matches_module(
-            &verifier,
-            &multiple,
-            &ImportHeader {
-                imports: vec!["Mathlib".into(), "Lean".into()],
-                errors: vec![],
-            },
-            Some(snapshot.lean_path.as_os_str()),
-            true,
-            false,
-        ));
+        let repeated_source = "import Mathlib\nimport Mathlib\ntheorem demo : True := by trivial\n";
+        let repeated_allowed = imports(&["Mathlib"]);
+        let repeated = module(repeated_source, &repeated_allowed);
+        let repeated_header = crate::guard::check_import_header(
+            repeated.source,
+            Some(repeated.allowed_imports),
+            repeated.target_module,
+            crate::guard::MAX_COMMUNITY_IMPORTS,
+        )
+        .unwrap();
+        assert!(!is_exact_mathlib_header(&repeated, &repeated_header));
 
-        let submodule_allowed = BTreeSet::from(["Mathlib.Data.Nat.Prime.Defs".to_owned()]);
-        let submodule = Module {
-            source: "import Mathlib.Data.Nat.Prime.Defs\ntheorem demo : True := by trivial\n",
-            signatures: &["theorem demo : True"],
-            allowed_imports: &submodule_allowed,
-            target_module: None,
-        };
-        assert!(!snapshot.matches_module(
-            &verifier,
-            &submodule,
-            &ImportHeader {
-                imports: vec!["Mathlib.Data.Nat.Prime.Defs".into()],
-                errors: vec![],
-            },
-            Some(snapshot.lean_path.as_os_str()),
-            true,
-            false,
-        ));
+        let extra_source = "import Mathlib\nimport Lean\ntheorem demo : True := by trivial\n";
+        let extra_allowed = imports(&["Mathlib", "Lean"]);
+        let extra = module(extra_source, &extra_allowed);
+        let extra_header = crate::guard::check_import_header(
+            extra.source,
+            Some(extra.allowed_imports),
+            extra.target_module,
+            crate::guard::MAX_COMMUNITY_IMPORTS,
+        )
+        .unwrap();
+        assert!(!is_exact_mathlib_header(&extra, &extra_header));
+
+        let submodule_source =
+            "import Mathlib.Data.Nat.Prime.Defs\ntheorem demo : True := by trivial\n";
+        let submodule_allowed = imports(&["Mathlib"]);
+        let submodule = module(submodule_source, &submodule_allowed);
+        let submodule_header = crate::guard::check_import_header(
+            submodule.source,
+            Some(submodule.allowed_imports),
+            submodule.target_module,
+            crate::guard::MAX_COMMUNITY_IMPORTS,
+        )
+        .unwrap();
+        assert!(!is_exact_mathlib_header(&submodule, &submodule_header));
     }
 }
