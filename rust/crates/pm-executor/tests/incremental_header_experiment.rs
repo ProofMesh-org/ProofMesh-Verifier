@@ -56,7 +56,7 @@ fn median_u128(values: &[u128]) -> f64 {
     let mut values = values.to_vec();
     values.sort_unstable();
     let middle = values.len() / 2;
-    if values.len() % 2 == 0 {
+    if values.len().is_multiple_of(2) {
         (values[middle - 1] as f64 + values[middle] as f64) / 2.0
     } else {
         values[middle] as f64
@@ -67,7 +67,7 @@ fn median_u64(values: &[u64]) -> f64 {
     let mut values = values.to_vec();
     values.sort_unstable();
     let middle = values.len() / 2;
-    if values.len() % 2 == 0 {
+    if values.len().is_multiple_of(2) {
         (values[middle - 1] as f64 + values[middle] as f64) / 2.0
     } else {
         values[middle] as f64
@@ -78,7 +78,7 @@ fn median_i128(values: &[i128]) -> f64 {
     let mut values = values.to_vec();
     values.sort_unstable();
     let middle = values.len() / 2;
-    if values.len() % 2 == 0 {
+    if values.len().is_multiple_of(2) {
         (values[middle - 1] as f64 + values[middle] as f64) / 2.0
     } else {
         values[middle] as f64
