@@ -62,7 +62,68 @@ async fn burst_yields_to_quiet_submitter_and_fills_all_remaining_slots() {
 }
 
 #[tokio::test]
-async fn headroom_defers_only_eligible_drafts_and_releases_when_queue_empties() {
+async fn unrunnable_formal_work_leaves_both_slots_available_to_drafts() {
+    for mathlib in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let router = build_router(static_test_app(dir.path(), KEY_V1, None));
+        let capacity = json!({
+            "protocol": 1, "config_id": "config-1", "mathlib": mathlib, "reason": "ready",
+            "max_slots": 2, "available_slots": 2,
+        });
+        post_ok(&router, WORKER_TOKEN, "/v1/capacity", Some(capacity)).await;
+        // Isolate missing module advertisement from disabled Mathlib support.
+        submit(
+            &router,
+            "formal",
+            "lean4:l1",
+            "alice",
+            mathlib.then_some("Mathlib"),
+        )
+        .await;
+        for id in ["d1", "d2"] {
+            let mut draft = sample_lean_payload(
+                id,
+                "lean4:l1-draft",
+                "theorem goal : True := by trivial\n",
+                false,
+                Some("alice"),
+            );
+            draft["allowed_imports"] = json!(["Init"]);
+            post_ok(&router, HOST_TOKEN, "/v1/enqueue-lean", Some(draft)).await;
+            let job = post_ok(&router, WORKER_TOKEN, "/v1/resource-claim", None).await;
+            assert_eq!(job["request"]["request_id"], id);
+            start(&router, WORKER_TOKEN, &job).await;
+        }
+        let state = stats(&router, 2, 2, 0, 0).await;
+        assert_eq!(state["queued_trusted_jobs"], 1);
+        assert_eq!(state["scheduler"]["draft_headroom_deferrals"], 0);
+    }
+}
+
+#[tokio::test]
+async fn self_submissions_and_declined_jobs_do_not_reserve_draft_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, router) = ready_pat(dir.path()).await;
+    report(&router, RACE_TOKEN, 2, 2).await;
+    let claim = || post_ok(&router, RACE_TOKEN, "/v1/resource-claim", None);
+    let pending = claim().await;
+    assert_eq!(pending["request"]["request_id"], "pending");
+    let mut decline = binding(&pending);
+    decline["reason"] = json!("permanent");
+    post_ok(&router, RACE_TOKEN, "/v1/decline", Some(decline)).await;
+    submit(&router, "self", "lean4:l1", "BOB", None).await;
+    for id in ["d1", "d2"] {
+        enqueue(&router, id, "lean4:l1-draft").await;
+        assert_eq!(claim().await["request"]["request_id"], id);
+    }
+    let state = stats(&router, 2, 2, 0, 0).await;
+    assert_eq!(state["queued_trusted_jobs"], 2);
+    assert_eq!(state["scheduler"]["draft_headroom_deferrals"], 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn eligible_arrival_between_scans_reserves_headroom_in_a_mixed_queue() {
     for reserved in [1, 0] {
         let dir = tempfile::tempdir().unwrap();
         let cfg = static_test_app(dir.path(), KEY_V1, None);
@@ -73,18 +134,50 @@ async fn headroom_defers_only_eligible_drafts_and_releases_when_queue_empties() 
                 .scheduler
                 .trusted_reserved_slots = 0;
         }
-        let router = build_router(cfg);
+        let router = build_router(cfg.clone());
         report(&router, WORKER_TOKEN, 2, 2).await;
         let claim = || post_ok(&router, WORKER_TOKEN, "/v1/resource-claim", None);
         enqueue(&router, "d1", "lean4:l1-draft").await;
         let first = claim().await;
         start(&router, WORKER_TOKEN, &first).await;
-        submit(&router, "formal", "lean4:l1", "alice", Some("Mathlib")).await;
-        // The formal job is waiting for a module declaration. An empty poll
-        // cannot count as a deferral until a compatible draft is queued.
-        assert!(claim().await.is_null());
+        submit(&router, "a-blocked", "lean4:l1", "alice", Some("Mathlib")).await;
         enqueue(&router, "d2", "lean4:l1-draft").await;
-        let second = claim().await;
+
+        // Hold the formal transaction after the initial indexed lease count.
+        // Once its blocking permit returns, keep the HTTP future unpolled
+        // until a runnable job arrives. No sleeps or production hooks.
+        let permits = cfg.slots.available_permits();
+        std::fs::File::create_new(cfg.queue.lock_path()).unwrap();
+        let headers = module_headers("worker-1", "Init");
+        let request = send_req(
+            &router,
+            Method::POST,
+            "/v1/resource-claim",
+            Some(WORKER_TOKEN),
+            &headers,
+            None,
+        );
+        tokio::pin!(request);
+        let scanning = async {
+            loop {
+                let advertised = cfg.registry.lock().unwrap().workers["worker-1"]
+                    .verified_modules
+                    .contains("Init");
+                if advertised && cfg.slots.available_permits() < permits {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            result = &mut request => panic!("claim skipped the formal queue: {result:?}"),
+            result = timeout(Duration::from_secs(2), scanning) => result.unwrap(),
+        }
+        std::fs::remove_file(cfg.queue.lock_path()).unwrap();
+        drop(cfg.slots.acquire_many(permits as u32).await.unwrap());
+        submit(&router, "z-runnable", "lean4:l1", "alice", Some("Init")).await;
+        let (code, _, second) = request.await;
+        assert_eq!(code, Code::OK);
         if reserved == 0 {
             assert_eq!(second["request"]["request_id"], "d2");
             let state = stats(&router, 2, 2, 0, 0).await;
@@ -93,10 +186,20 @@ async fn headroom_defers_only_eligible_drafts_and_releases_when_queue_empties() 
         }
         assert!(second.is_null());
         let state = stats(&router, 2, 1, 1, 1).await;
+        assert_eq!(state["queued_trusted_jobs"], 2);
         assert_eq!(state["scheduler"]["draft_headroom_deferrals"], 1);
         assert_eq!(state["scheduler"]["trusted_reserved_slots"], 1);
-        let formal = claim_modules(&router, WORKER_TOKEN, "worker-1").await;
-        assert_eq!(formal["request"]["request_id"], "formal");
+        let (code, _, formal) = send_req(
+            &router,
+            Method::POST,
+            "/v1/resource-claim",
+            Some(WORKER_TOKEN),
+            &headers,
+            None,
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(formal["request"]["request_id"], "z-runnable");
         start(&router, WORKER_TOKEN, &formal).await;
         complete(&router, WORKER_TOKEN, &formal, false).await;
         assert_eq!(claim().await["request"]["request_id"], "d2");

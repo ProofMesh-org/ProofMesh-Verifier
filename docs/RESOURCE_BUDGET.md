@@ -82,13 +82,14 @@ requirements such as imports and submitter identity still apply at claim time.
 
 ### Queue priority and Trusted headroom
 
-In the shared L1 pool, eligible Trusted work gets first choice. While any
-formal job is queued, a Trusted worker with two or more slots limits concurrent
+In the shared L1 pool, eligible Trusted work gets first choice. Before
+admitting a draft, a Trusted worker with two or more slots checks again for
+queued formal jobs it can run. If any qualify, the worker limits concurrent
 drafts to its admission limit minus `PM_VERIFY_TRUSTED_RESERVED_SLOTS`
-(default 1, set to 0 to disable). The reservation always leaves room for
-at least one draft within the total limit. A waiting formal job can require
-an import the worker has yet to advertise. In that case the worker still
-reserves headroom. The reservation ends when the formal queue empties.
+(default 1, set to 0 to disable), leaving room for at least one draft.
+A job that requires a missing module, needs unavailable Mathlib support,
+or would violate the self-verification rule reserves no slots on that worker.
+When no eligible formal jobs remain, drafts can use all available slots.
 Existing leases keep their slots.
 
 `available_draft_slots` reports spare L1 capacity **before reservation** at
