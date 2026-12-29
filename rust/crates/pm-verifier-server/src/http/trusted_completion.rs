@@ -27,7 +27,7 @@ pub(super) fn settle(
                 }
             }
             let policy = TrustPolicy::with_trusted_executor(&worker.worker_id)?;
-            let result = q.complete_with_retry_hint(receipt, &policy, now(), retry_same_worker)?;
+            let result = q.complete_trusted(receipt, &policy, now(), retry_same_worker)?;
             // Recheck member-wide quarantine immediately before either a new
             // signature or a replay repair. An error discards the queue change.
             let sign = |receipt: &Receipt| {

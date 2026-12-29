@@ -280,6 +280,117 @@ fn max_len_ids_and_colon_separators_never_overflow_or_hijack_renew() {
 }
 
 #[test]
+fn trusted_timeouts_stop_after_one_retry_and_replay_after_restart() {
+    let dir = TempDir::new("trusted-timeouts");
+    let req = sample_request("timeout", "lean4:l1");
+    let policy = TrustPolicy::with_trusted_executor("worker").unwrap();
+    for attempt in 1..=2 {
+        let store = QueueStore::in_state_dir(&dir.path);
+        let receipt = store
+            .transact(|q| {
+                if attempt == 1 {
+                    q.enqueue(req.clone())?;
+                }
+                let lease = q.claim("worker", &[], 10 * attempt, 10)?.unwrap();
+                let receipt = Receipt::from_request_and_lease(
+                    &req,
+                    &lease,
+                    Outcome::InfraFault,
+                    Some(FailureClass::Timeout),
+                    false,
+                    None,
+                );
+                let result =
+                    q.complete_trusted(receipt.clone(), &policy, 10 * attempt + 1, false)?;
+                if attempt == 1 {
+                    assert!(matches!(result, CompleteResult::Requeued { .. }));
+                } else {
+                    assert_eq!(
+                        result,
+                        CompleteResult::Completed {
+                            receipt: receipt.clone()
+                        }
+                    );
+                }
+                Ok(receipt)
+            })
+            .unwrap();
+        if attempt == 2 {
+            QueueStore::in_state_dir(&dir.path)
+                .transact(|q| {
+                    assert_eq!(
+                        q.complete_trusted(receipt.clone(), &policy, 22, false)?,
+                        CompleteResult::Replayed { receipt }
+                    );
+                    assert_eq!(q.status("timeout")?.attempt_history.len(), 2);
+                    assert!(q.claim("worker", &[], 23, 10)?.is_none());
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn only_consecutive_trusted_execution_timeouts_shorten_the_retry_budget() {
+    let req = sample_request("timeout", "lean4:l1");
+    let policy = TrustPolicy::with_trusted_executor("worker").unwrap();
+    for (trusted, faults) in [
+        (true, vec![Some(FailureClass::Timeout)]),
+        (
+            true,
+            vec![
+                Some(FailureClass::Timeout),
+                None,
+                Some(FailureClass::Timeout),
+            ],
+        ),
+        (
+            true,
+            vec![
+                Some(FailureClass::Timeout),
+                Some(FailureClass::ResourceLimit),
+                Some(FailureClass::Timeout),
+            ],
+        ),
+        (false, vec![Some(FailureClass::Timeout); 2]),
+    ] {
+        let mut q = QueueState::new(4).unwrap();
+        q.enqueue(req.clone()).unwrap();
+        for (i, fault) in faults.into_iter().enumerate() {
+            let t = 10 * (i as u64 + 1);
+            let lease = q.claim("worker", &[], t, 5).unwrap().unwrap();
+            if fault.is_none() {
+                q.reap_expired(t + 5).unwrap();
+                continue;
+            }
+            let receipt = Receipt::from_request_and_lease(
+                &req,
+                &lease,
+                Outcome::InfraFault,
+                fault,
+                false,
+                None,
+            );
+            let result = if trusted {
+                q.complete_trusted(receipt, &policy, t + 1, false)
+            } else {
+                q.complete(receipt, &policy, t + 1)
+            }
+            .unwrap();
+            assert!(matches!(result, CompleteResult::Requeued { .. }));
+        }
+        let lease = q.claim("worker", &[], 40, 5).unwrap().unwrap();
+        let receipt =
+            Receipt::from_request_and_lease(&req, &lease, Outcome::Passed, None, true, None);
+        assert!(matches!(
+            q.complete_trusted(receipt, &policy, 41, false).unwrap(),
+            CompleteResult::Completed { .. }
+        ));
+    }
+}
+
+#[test]
 fn infra_fault_requeues_until_max_attempts_then_completes() {
     let mut queue = QueueState::new(3).unwrap();
     let req = sample_request("req-infra", "lab725:holdout-check");

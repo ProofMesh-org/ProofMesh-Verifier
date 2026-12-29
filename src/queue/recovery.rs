@@ -113,7 +113,7 @@ impl QueueState {
                     worker_id: lease.worker_id,
                     outcome: Outcome::InfraFault,
                     failure_class: Some(FailureClass::Timeout),
-                    detail: Some("lease_expired".to_string()),
+                    detail: Some(super::LEASE_EXPIRED.to_string()),
                     retry_same_worker: false,
                     recorded_at: now,
                 });
