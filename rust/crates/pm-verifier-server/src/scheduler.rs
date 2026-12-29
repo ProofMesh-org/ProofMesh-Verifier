@@ -1,5 +1,10 @@
 //! Process-local scheduling hints. Eligibility and admission remain queue/worker decisions.
 use crate::payload::LeanPayload;
+use pm_verifier_contract::{
+    protocol::{ExecutionLease, FailureClass, WorkerTres},
+    queue::JobRecord,
+};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -10,6 +15,195 @@ const MAX_AGE: u64 = 600;
 pub const SATURATED_SCORE: i64 = MAX_AGE as i64 * 10 + 2000 + 800 + 500;
 const AFFINITY_TTL: u64 = 600;
 const CACHE_SIZE: usize = 16;
+
+/// Only omission opts out. A present vector must be a complete object,
+/// so malformed reports cannot silently downgrade to scalar admission.
+pub fn deserialize_vector<'de, D, T>(input: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(input).map(Some)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobTresDemand {
+    pub cpu_millis: u64,
+    pub mem_mib: u64,
+    pub est_duration_secs: u64,
+}
+
+impl JobTresDemand {
+    pub fn is_valid(self) -> bool {
+        (1..=64_000).contains(&self.cpu_millis)
+            && (1..=1_048_576).contains(&self.mem_mib)
+            && (1..=3600).contains(&self.est_duration_secs)
+    }
+
+    pub fn estimate(
+        cap: &str,
+        mathlib_or_modules: bool,
+        resource_retry: bool,
+        ttl: u64,
+        hint: Option<Self>,
+    ) -> Self {
+        let (cpu_millis, mem_mib, seconds) =
+            if resource_retry || matches!(cap, "lean4:l2" | "lean4:l1-glue") {
+                (2000, 12288, 300)
+            } else if mathlib_or_modules {
+                (2000, 6144, 180)
+            } else {
+                (1000, 1024, 60)
+            };
+        let mut demand = hint.unwrap_or(Self {
+            cpu_millis,
+            mem_mib,
+            est_duration_secs: seconds,
+        });
+        if resource_retry {
+            // A failed estimate must not keep sending the same undersized retry.
+            demand.cpu_millis = demand.cpu_millis.max(cpu_millis);
+            demand.mem_mib = demand.mem_mib.max(mem_mib);
+            demand.est_duration_secs = demand.est_duration_secs.max(seconds);
+        }
+        demand.est_duration_secs = demand.est_duration_secs.min(ttl);
+        demand
+    }
+
+    pub fn trusted(job: &JobRecord, hints: Option<&JobHints>, ttl: u64) -> Self {
+        Self::estimate(
+            &job.request.capability,
+            !job.required_modules.is_empty() || hints.is_some_and(|h| h.affinity.mathlib),
+            job.attempt_history
+                .iter()
+                .any(|a| a.failure_class == Some(FailureClass::ResourceLimit)),
+            ttl,
+            hints.and_then(|h| h.resource_hint),
+        )
+    }
+}
+
+#[derive(Clone)]
+pub struct JobHints {
+    pub affinity: Arc<AffinityKey>,
+    resource_hint: Option<JobTresDemand>,
+}
+
+impl JobHints {
+    pub fn from_payload(payload: &LeanPayload) -> Self {
+        Self {
+            affinity: AffinityKey::from_payload(payload),
+            resource_hint: payload.resource_hint,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct TresBudget {
+    report: WorkerTres,
+    free_cpu: u64,
+    free_mem: u64,
+    releases: Vec<(u64, JobTresDemand)>,
+}
+
+impl TresBudget {
+    pub fn new(report: WorkerTres) -> Self {
+        Self {
+            report,
+            free_cpu: report.cpu_millis_total,
+            free_mem: report.mem_mib_total,
+            releases: vec![],
+        }
+    }
+
+    /// Charge dispatches immediately, including leases awaiting /start. Renewals
+    /// extend expiry but never move the estimate relative to acquisition.
+    pub fn charge(&mut self, lease: &ExecutionLease, demand: JobTresDemand) {
+        self.free_cpu = self.free_cpu.saturating_sub(demand.cpu_millis);
+        self.free_mem = self.free_mem.saturating_sub(demand.mem_mib);
+        let finish = lease
+            .acquired_at
+            .saturating_add(demand.est_duration_secs)
+            .min(lease.expires_at);
+        self.releases.push((finish, demand));
+    }
+
+    pub fn fits_total(&self, d: JobTresDemand) -> bool {
+        d.cpu_millis <= self.report.cpu_millis_total && d.mem_mib <= self.report.mem_mib_total
+    }
+
+    fn free(&self) -> (u64, u64) {
+        (
+            self.free_cpu.min(self.report.cpu_millis_available),
+            self.free_mem.min(self.report.mem_mib_available),
+        )
+    }
+
+    pub fn fits_free(&self, d: JobTresDemand) -> bool {
+        let (cpu, mem) = self.free();
+        d.cpu_millis <= cpu && d.mem_mib <= mem
+    }
+
+    fn reserve(&self, head: JobTresDemand) -> u64 {
+        let (mut cpu, mut mem) = self.free();
+        let mut releases = self.releases.clone();
+        releases.sort_unstable_by_key(|&(finish, _)| finish);
+        for (finish, d) in releases {
+            cpu = cpu.saturating_add(d.cpu_millis);
+            mem = mem.saturating_add(d.mem_mib);
+            if cpu >= head.cpu_millis && mem >= head.mem_mib {
+                return finish;
+            }
+        }
+        // Reported pressure has no known release time. Wait for a fresh report.
+        0
+    }
+
+    /// Lower rank wins. Only eligible jobs enter this scan. A Trusted
+    /// reservation, when present, bounds every Draft candidate.
+    pub fn select<T, R: Ord>(
+        &self,
+        now: u64,
+        reserved: Option<u64>,
+        candidates: impl Iterator<Item = (R, T, JobTresDemand)>,
+    ) -> Decision<T> {
+        let mut jobs: Vec<_> = candidates.filter(|(_, _, d)| self.fits_total(*d)).collect();
+        jobs.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut jobs = jobs.into_iter();
+        let horizon = match reserved {
+            Some(deadline) => deadline,
+            None => match jobs.next() {
+                None => return Decision::direct(None),
+                Some((_, id, d)) if self.fits_free(d) => return Decision::direct(Some(id)),
+                Some((_, _, d)) => self.reserve(d),
+            },
+        };
+        let selected = jobs
+            .find(|(_, _, d)| {
+                self.fits_free(*d) && now.saturating_add(d.est_duration_secs) <= horizon
+            })
+            .map(|(_, id, _)| id);
+        Decision {
+            selected,
+            reserved: Some(horizon),
+        }
+    }
+}
+
+pub struct Decision<T> {
+    pub selected: Option<T>,
+    pub reserved: Option<u64>,
+}
+
+impl<T> Decision<T> {
+    pub fn direct(selected: Option<T>) -> Self {
+        Self {
+            selected,
+            reserved: None,
+        }
+    }
+}
 
 fn member(id: Option<&str>) -> String {
     id.unwrap_or("anonymous").to_ascii_lowercase()
@@ -58,6 +252,8 @@ pub struct Scheduler {
     pub trusted_reserved_slots: u64,
     usage: BTreeMap<String, Usage>,
     pub affinity_hits: u64,
+    pub backfill_dispatches: u64,
+    pub backfill_reservations: u64,
     pub draft_headroom_deferrals: u64,
 }
 
@@ -66,6 +262,8 @@ impl Default for Scheduler {
         Self {
             usage: BTreeMap::new(),
             affinity_hits: 0,
+            backfill_dispatches: 0,
+            backfill_reservations: 0,
             draft_headroom_deferrals: 0,
             trusted_reserved_slots: 1,
         }
@@ -73,6 +271,15 @@ impl Default for Scheduler {
 }
 
 impl Scheduler {
+    pub fn record_backfill(&mut self, dispatched: bool) {
+        let count = if dispatched {
+            &mut self.backfill_dispatches
+        } else {
+            &mut self.backfill_reservations
+        };
+        *count = count.saturating_add(1);
+    }
+
     pub fn tracked_submitters(&self) -> usize {
         self.usage.len()
     }
@@ -178,6 +385,105 @@ pub fn draft_cap(cap: u64, reserved: u64, trusted_waiting: bool) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn demand(cpu_millis: u64, mem_mib: u64, est_duration_secs: u64) -> JobTresDemand {
+        JobTresDemand {
+            cpu_millis,
+            mem_mib,
+            est_duration_secs,
+        }
+    }
+
+    #[test]
+    fn estimates_distinguish_modules_heavy_lanes_and_resource_retries() {
+        for cap in ["lean4:l1", "lean4:l1-draft"] {
+            assert_eq!(
+                JobTresDemand::estimate(cap, false, false, 600, None),
+                demand(1000, 1024, 60)
+            );
+            assert_eq!(
+                JobTresDemand::estimate(cap, true, false, 600, None),
+                demand(2000, 6144, 180)
+            );
+            assert_eq!(
+                JobTresDemand::estimate(cap, false, true, 600, Some(demand(1000, 1024, 60))),
+                demand(2000, 12288, 300)
+            );
+        }
+        for cap in ["lean4:l2", "lean4:l1-glue"] {
+            assert_eq!(
+                JobTresDemand::estimate(cap, false, false, 120, None),
+                demand(2000, 12288, 120)
+            );
+        }
+    }
+
+    fn lease(acquired_at: u64, expires_at: u64) -> ExecutionLease {
+        ExecutionLease {
+            lease_id: "lease-0000000000000001".into(),
+            worker_id: "w".into(),
+            request_id: "r".into(),
+            epoch: 1,
+            attempt: 1,
+            acquired_at,
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn backfill_respects_acquisition_time_after_renewal_and_inclusive_boundary() {
+        for expiry in [400, 900] {
+            let mut budget = TresBudget::new(WorkerTres {
+                cpu_millis_total: 4000,
+                cpu_millis_available: 3000,
+                mem_mib_total: 16384,
+                mem_mib_available: 8192,
+            });
+            budget.charge(&lease(100, expiry), demand(2000, 8192, 180));
+            assert_eq!(budget.free(), (2000, 8192));
+            let jobs = [
+                (1, "long", demand(1000, 1024, 180)),
+                (0, "head", demand(2000, 12288, 300)),
+                (2, "short", demand(1000, 1024, 30)),
+            ];
+            for (now, expected) in [
+                (190, Some("short")),
+                (250, Some("short")),
+                (251, None),
+                (300, None),
+            ] {
+                let choice = budget.select(now, None, jobs.into_iter());
+                assert_eq!(choice.reserved, Some(280));
+                assert_eq!(choice.selected, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn reserve_waits_for_both_dimensions_and_skips_impossible_heads() {
+        let mut budget = TresBudget::new(WorkerTres {
+            cpu_millis_total: 4000,
+            cpu_millis_available: 1000,
+            mem_mib_total: 8192,
+            mem_mib_available: 4096,
+        });
+        budget.charge(&lease(100, 300), demand(2000, 1024, 180));
+        budget.charge(&lease(100, 160), demand(1000, 3072, 120));
+        assert_eq!(budget.reserve(demand(2000, 6144, 120)), 160);
+        assert_eq!(budget.reserve(demand(3000, 6144, 120)), 280);
+        let choice = budget.select(
+            100,
+            None,
+            [
+                (0, "ram", demand(2000, 12288, 300)),
+                (1, "cpu", demand(5000, 1024, 30)),
+                (2, "init", demand(1000, 1024, 60)),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(choice.selected, Some("init"));
+        assert_eq!(choice.reserved, None);
+    }
 
     #[test]
     fn usage_halves_and_live_slots_are_counted_separately() {

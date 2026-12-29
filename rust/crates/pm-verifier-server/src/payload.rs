@@ -44,6 +44,12 @@ pub struct LeanPayload {
     pub allow_sorry: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submitter_member_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::scheduler::deserialize_vector",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resource_hint: Option<crate::scheduler::JobTresDemand>,
 }
 
 impl LeanPayload {
@@ -61,6 +67,9 @@ impl LeanPayload {
             .ok_or("unsupported capability for lean payload")?;
         if self.allow_sorry && !lane.is_draft() {
             return Err("allow_sorry is only permitted for lean4:l1-draft");
+        }
+        if self.resource_hint.is_some_and(|hint| !hint.is_valid()) {
+            return Err("invalid resource_hint");
         }
         if let Some(member) = &self.submitter_member_id {
             let trimmed = member.trim();
@@ -116,11 +125,12 @@ impl LeanPayload {
         Ok(())
     }
 
-    /// Strips host-only scheduling metadata (`submitter_member_id`) before
+    /// Strips host-only scheduling metadata before
     /// sending the data-only payload across the worker boundary.
     pub fn for_worker(&self) -> Self {
         let mut out = self.clone();
         out.submitter_member_id = None;
+        out.resource_hint = None;
         out
     }
 }
@@ -419,6 +429,7 @@ mod tests {
             required_modules: Default::default(),
             target_module: None,
             allow_sorry: false,
+            resource_hint: None,
             submitter_member_id: None,
         }
     }

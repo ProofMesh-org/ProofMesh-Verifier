@@ -10,14 +10,14 @@ use crate::{
     canary::{CanaryEngine, CanaryKind},
     payload::LeanPayload,
     quarantine::QuarantineStore,
-    scheduler::{Affinity, AffinityKey, Scheduler},
+    scheduler::{Affinity, JobHints, Scheduler},
     telemetry::{
         kb_to_mb, TelemetryTracker, CHRONIC_RECENT_MIN_ENV_FAULTS, CHRONIC_RECENT_MIN_SAMPLES,
         CHRONIC_RECENT_WINDOW, CHRONIC_ZERO_PASS_ENV_FAULTS,
     },
 };
 use pm_verifier_contract::protocol::{
-    format_lease_id, ExecutionLease, FailureClass, Outcome, Request,
+    format_lease_id, ExecutionLease, FailureClass, Outcome, Request, WorkerTres,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -158,6 +158,7 @@ pub struct WorkerState {
     /// Latest authenticated native capacity report. Expired reports fail closed.
     pub capacity_config_id: Option<String>,
     pub capacity_mathlib: bool,
+    pub capacity_tres: Option<WorkerTres>,
     pub capacity_available_slots: u8,
     pub capacity_max_slots: u8,
     pub capacity_generation: u64,
@@ -267,9 +268,17 @@ impl WorkerState {
         self.last_seen > 0 && now.saturating_sub(self.last_seen) < WORKER_ONLINE_WINDOW_SECS
     }
 
+    fn expire_tres(&mut self, now: u64) {
+        if self.capacity_expires_at <= now && self.capacity_tres.take().is_some() {
+            // A late lease renewal must not resurrect this report as scalar capacity.
+            self.capacity_available_slots = 0;
+        }
+    }
+
     /// Keep active capacity alive while a worker is executing/renewing a leased job.
     pub fn touch_active_capacity(&mut self, now: u64, ttl_secs: u64) {
         self.last_seen = now;
+        self.expire_tres(now);
         if self.capacity_config_id.is_some() && self.capacity_available_slots > 0 {
             self.capacity_expires_at = self.capacity_expires_at.max(now.saturating_add(ttl_secs));
         }
@@ -398,7 +407,7 @@ pub struct WorkerRegistry {
     pub telemetry: TelemetryTracker,
     pub scheduler: Scheduler,
     /// Lean sidecar hints share the lifetime and bound of the durable job map.
-    pub affinity_keys: HashMap<String, Arc<AffinityKey>>,
+    pub job_hints: HashMap<String, JobHints>,
 }
 
 impl WorkerRegistry {
@@ -420,6 +429,7 @@ impl WorkerRegistry {
     pub fn reap(&mut self, now: u64) {
         self.declined_synthetic.retain(|_, expires| *expires > now);
         for w in self.workers.values_mut() {
+            w.expire_tres(now);
             if w.synthetic
                 .as_ref()
                 .is_some_and(|s| s.lease.expires_at <= now)
@@ -563,6 +573,7 @@ impl WorkerRegistry {
             required_modules: Default::default(),
             target_module: None,
             allow_sorry: false,
+            resource_hint: None,
             submitter_member_id: None,
         };
         SyntheticJob {
@@ -625,7 +636,7 @@ impl WorkerRegistry {
 
     pub fn remove_submitter(&mut self, request_id: &str) {
         self.submitters.remove(request_id);
-        self.affinity_keys.remove(request_id);
+        self.job_hints.remove(request_id);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -800,6 +811,9 @@ impl WorkerRegistry {
                 "quarantine_reason": q_rec.as_ref().map(|r| r.reason.as_str()),
                 "last_seen": w.last_seen,
             });
+            if let Some(tres) = w.capacity_tres.filter(|_| w.has_live_capacity(now)) {
+                row["tres"] = json!(tres);
+            }
             if !effective_kinds.is_empty() {
                 row["effective_kinds"] = json!(effective_kinds);
             }
@@ -857,6 +871,8 @@ impl WorkerRegistry {
         let mut payload = json!({
             "scheduler": {
                 "fairshare_tracked_submitters": self.scheduler.tracked_submitters(),
+                "backfill_dispatches": self.scheduler.backfill_dispatches,
+                "backfill_reservations": self.scheduler.backfill_reservations,
                 "affinity_hits": self.scheduler.affinity_hits,
                 "draft_headroom_deferrals": self.scheduler.draft_headroom_deferrals,
                 "trusted_reserved_slots": self.scheduler.trusted_reserved_slots,

@@ -13,7 +13,7 @@ mod history;
 use crate::{
     http::ApiError,
     payload::LeanPayload,
-    scheduler::{Active, SATURATED_SCORE},
+    scheduler::{Active, Decision, JobTresDemand, TresBudget, SATURATED_SCORE},
 };
 use axum::http::StatusCode as Code;
 use history::{payload_digest, DraftHistory};
@@ -66,6 +66,7 @@ struct DraftJob {
     payload: LeanPayload,
     payload_digest: [u8; 32],
     requires_mathlib: bool,
+    resource_retry: bool,
     created_at: u64,
     attempts: u32,
     failed_workers: HashMap<String, u64>,
@@ -73,6 +74,18 @@ struct DraftJob {
     retry_after: HashMap<String, u64>,
     decline_counts: HashMap<String, u32>,
     temporary_declines: u32,
+}
+
+impl DraftJob {
+    fn demand(&self, ttl: u64) -> JobTresDemand {
+        JobTresDemand::estimate(
+            &self.payload.request.capability,
+            self.requires_mathlib,
+            self.resource_retry,
+            ttl,
+            self.payload.resource_hint,
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -102,6 +115,16 @@ pub struct DraftQueue {
 pub struct HeadroomDeferred;
 
 impl DraftQueue {
+    pub fn charge_active(&self, budget: &mut TresBudget, worker: &str, now: u64, ttl: u64) {
+        for a in self
+            .active
+            .values()
+            .filter(|a| a.lease.worker_id == worker && a.lease.expires_at > now)
+        {
+            budget.charge(&a.lease, a.job.demand(ttl));
+        }
+    }
+
     pub fn count_active_submitters(&self, active: &mut Active, now: u64) {
         for a in self.active.values().filter(|a| a.lease.expires_at > now) {
             active.add(a.job.payload.submitter_member_id.as_deref());
@@ -177,6 +200,7 @@ impl DraftQueue {
             ));
         }
         self.pending.push_back(DraftJob {
+            resource_retry: false,
             payload_digest: payload_digest(&payload),
             requires_mathlib: payload.requires_mathlib(),
             payload,
@@ -253,9 +277,12 @@ impl DraftQueue {
             max_active,
             ack,
             max_active,
+            None,
+            None,
             |_, _, _| None,
         )
         .expect("no reserved slots")
+        .selected
     }
 
     /// None scores preserve FIFO within each failed-worker preference group.
@@ -271,13 +298,18 @@ impl DraftQueue {
         max_active: u64,
         ack: Option<[u8; 32]>,
         draft_cap: u64,
+        budget: Option<&TresBudget>,
+        reserved: Option<u64>,
         score: impl Fn(&LeanPayload, u64, bool) -> Option<i64>,
-    ) -> Result<Option<(Request, ExecutionLease, LeanPayload)>, HeadroomDeferred> {
+    ) -> Result<Decision<(Request, ExecutionLease, LeanPayload)>, HeadroomDeferred> {
         self.reap(now);
         // Hard cap: bounded by the worker's reported admission slots (default 1).
         let active = self.active_count_for_worker(worker_id, now);
         if active >= max_active {
-            return Ok(None);
+            return Ok(Decision {
+                selected: None,
+                reserved,
+            });
         }
         let sorry_compatible = |j: &DraftJob| {
             supports_allow_sorry
@@ -295,7 +327,7 @@ impl DraftQueue {
         };
         // Always enforce the failed-worker backoff. Prefer fresh pairings
         // until the age cap, when all eligible jobs compete by time and ID.
-        let pos = self
+        let candidates = self
             .pending
             .iter()
             .enumerate()
@@ -305,7 +337,7 @@ impl DraftQueue {
                         now.saturating_sub(failed_at) >= FAILED_WORKER_BACKOFF_SECS
                     })
             })
-            .min_by_key(|(_, j)| {
+            .map(|(index, j)| {
                 let points = score(&j.payload, j.created_at, !j.failed_workers.is_empty());
                 let fallback =
                     j.failed_workers.contains_key(worker_id) && points != Some(SATURATED_SCORE);
@@ -316,10 +348,27 @@ impl DraftQueue {
                         j.payload.request.request_id.as_str(),
                     )
                 });
-                (fallback, rank)
-            })
-            .map(|(i, _)| i);
-        let Some(pos) = pos else { return Ok(None) };
+                ((fallback, rank), index, j)
+            });
+        let choice = if let Some(budget) = budget {
+            budget.select(
+                now,
+                reserved,
+                candidates.map(|(rank, index, j)| (rank, index, j.demand(lease_ttl_secs))),
+            )
+        } else {
+            Decision::direct(
+                candidates
+                    .min_by_key(|(rank, _, _)| *rank)
+                    .map(|(_, i, _)| i),
+            )
+        };
+        let Some(pos) = choice.selected else {
+            return Ok(Decision {
+                selected: None,
+                reserved: choice.reserved,
+            });
+        };
         if active >= draft_cap {
             return Err(HeadroomDeferred);
         }
@@ -346,7 +395,10 @@ impl DraftQueue {
                 config_id: config_id.map(str::to_owned),
             },
         );
-        Ok(Some((request, lease, worker_payload)))
+        Ok(Decision {
+            selected: Some((request, lease, worker_payload)),
+            reserved: choice.reserved,
+        })
     }
 
     pub fn tracks_decline(&self, request: &str, lease: &str, worker: &str, now: u64) -> bool {
@@ -432,6 +484,7 @@ impl DraftQueue {
             && receipt.failure_class != Some(FailureClass::InvalidInput)
             && job.attempts < DRAFT_MAX_ATTEMPTS
         {
+            job.resource_retry |= receipt.failure_class == Some(FailureClass::ResourceLimit);
             job.temporary_declines = 0;
             insert_bounded(&mut job.failed_workers, worker_id.to_owned(), now);
             self.pending.push_back(job);
@@ -524,6 +577,7 @@ mod tests {
             required_modules: Default::default(),
             target_module: None,
             allow_sorry,
+            resource_hint: None,
             submitter_member_id: Some("alice".into()),
         }
     }

@@ -532,8 +532,8 @@ fn load_config() -> Result<LoadedServer, StartupError> {
                         let id = &job.request.request_id;
                         registry.record_submitter(id, payload.submitter_member_id.as_deref());
                         registry
-                            .affinity_keys
-                            .insert(id.clone(), scheduler::AffinityKey::from_payload(&payload));
+                            .job_hints
+                            .insert(id.clone(), scheduler::JobHints::from_payload(&payload));
                     }
                     let _ = runner_payloads.load(&job.request)?;
                 }

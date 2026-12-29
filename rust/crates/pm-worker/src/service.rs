@@ -39,7 +39,7 @@ use pm_executor::capacity::{
 };
 use pm_verifier_contract::protocol::{
     is_valid_identifier, is_valid_sha256_hex, ExecutionLease, FailureClass, Outcome, Receipt,
-    Request, ELAPSED_MS_HEADER, PEAK_RSS_KB_HEADER,
+    Request, WorkerTres, ELAPSED_MS_HEADER, PEAK_RSS_KB_HEADER,
 };
 use reqwest::blocking::Client;
 use serde::Deserialize;
@@ -1312,7 +1312,7 @@ fn scoped_request(
 }
 
 fn capacity_payload(cfg: &ServiceConfig, available_slots: u8, reason: &str) -> serde_json::Value {
-    let budget = cfg.ledger.budget();
+    let (budget, free) = cfg.ledger.dispatch_capacity();
     let config_id = hex::encode(Sha256::digest(format!(
         "{}:{}:{}:{}",
         cfg.config_id, budget.cpu_millis, budget.memory_bytes, budget.slots
@@ -1331,7 +1331,7 @@ fn capacity_payload(cfg: &ServiceConfig, available_slots: u8, reason: &str) -> s
         .memory_bytes
         .saturating_add(pm_executor::capacity::DEFAULT_SAFETY_MARGIN_BYTES)
             <= budget.memory_bytes;
-    json!({
+    let mut report = json!({
         "protocol": 1,
         "available_slots": available_slots.min(max_slots),
         "max_slots": max_slots,
@@ -1339,7 +1339,18 @@ fn capacity_payload(cfg: &ServiceConfig, available_slots: u8, reason: &str) -> s
         "reason": reason,
         "config_id": config_id,
         "mathlib": mathlib,
-    })
+    });
+    let tres = WorkerTres {
+        cpu_millis_total: budget.cpu_millis,
+        cpu_millis_available: free.cpu_millis,
+        mem_mib_total: budget.memory_bytes >> 20,
+        mem_mib_available: free.memory_bytes >> 20,
+    };
+    // A failed resource sample still needs to be able to announce a pause.
+    if tres.is_valid() {
+        report["tres"] = json!(tres);
+    }
+    report
 }
 
 fn active_announced_slots(cfg: &ServiceConfig) -> u8 {
@@ -2120,6 +2131,7 @@ fn tick_with_retry(
         touch_heartbeat(&cfg.heartbeat_file);
         measured = true;
     };
+    reservation.set_waiting_for_claim(true);
     let Some(capacity_reply) = announce_capacity(
         client,
         cfg,
@@ -2257,6 +2269,7 @@ fn tick_with_retry(
         }
         Err(err) => return Err(err),
     };
+    reservation.set_waiting_for_claim(false);
     let Claim { lease, request } = match claim_response {
         ClaimResponse::Claimed(claim) => {
             // A shared PAT must not reassert its name after a successful poll.

@@ -536,6 +536,7 @@ impl CanaryEngine {
             required_modules: Default::default(),
             target_module: None,
             allow_sorry: false,
+            resource_hint: None,
             submitter_member_id: None,
         };
         (request, lease, payload)
@@ -567,6 +568,7 @@ mod tests {
             required_modules: Default::default(),
             target_module: None,
             allow_sorry: false,
+            resource_hint: None,
             submitter_member_id: None,
         }
     }

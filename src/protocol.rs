@@ -7,6 +7,25 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// Consumable CPU and memory reported alongside the worker's slot limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerTres {
+    pub cpu_millis_total: u64,
+    pub cpu_millis_available: u64,
+    pub mem_mib_total: u64,
+    pub mem_mib_available: u64,
+}
+
+impl WorkerTres {
+    pub fn is_valid(self) -> bool {
+        self.cpu_millis_total > 0
+            && self.mem_mib_total > 0
+            && self.cpu_millis_available <= self.cpu_millis_total
+            && self.mem_mib_available <= self.mem_mib_total
+    }
+}
+
 /// Admission depends on permitted imports even when the submitted text does
 /// not currently use them. Callers with missing metadata must assume Mathlib.
 pub fn needs_mathlib<'a>(imports: impl IntoIterator<Item = &'a String>) -> bool {

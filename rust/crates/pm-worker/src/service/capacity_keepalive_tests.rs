@@ -500,6 +500,10 @@ fn stalled_capacity_keepalive_never_blocks_short_lease_renew() {
                 other => panic!("unexpected request: {other}"),
             }
         }
+        // Stop accepting connections once completion consumes the lease.
+        // Otherwise a racing renewal can sit unanswered in the listen backlog
+        // until the release timeout, stalling teardown for an unrelated reason.
+        drop(listener);
         // Keep stalled /v1/capacity stream open until tick() returns so teardown
         // is verified to detach within FORCE_STOP_JOIN_GRACE rather than waiting 10s.
         let _ = release_rx.recv_timeout(Duration::from_secs(5));

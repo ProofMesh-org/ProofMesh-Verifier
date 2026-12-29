@@ -171,6 +171,55 @@ fn test_cfg(
     }
 }
 
+#[test]
+fn capacity_reports_ledger_free_resources_without_charging_the_waiting_poll() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_cfg(dir.path().into(), None, None, None);
+    let mut reservation = cfg
+        .ledger
+        .try_reserve(
+            pm_executor::capacity::ResourceNeed {
+                cpu_millis: 4000,
+                memory_bytes: 8 << 30,
+            },
+            Some(24 << 30),
+        )
+        .unwrap();
+    let report = || {
+        let body = super::capacity_payload(&cfg, 1, "ready");
+        assert_eq!(body["max_slots"], 1);
+        assert_eq!(body["available_slots"], 1);
+        let tres: super::WorkerTres = serde_json::from_value(body["tres"].clone()).unwrap();
+        assert!(tres.is_valid());
+        tres
+    };
+    reservation.set_waiting_for_claim(true);
+    let ready = report();
+    assert_eq!((ready.cpu_millis_total, ready.mem_mib_total), (4000, 32768));
+    assert_eq!(
+        (ready.cpu_millis_available, ready.mem_mib_available),
+        (4000, 32768)
+    );
+    assert_eq!(cfg.ledger.available_slots(), 0);
+    reservation.set_waiting_for_claim(false);
+    let busy = report();
+    assert_eq!(
+        (busy.cpu_millis_available, busy.mem_mib_available),
+        (0, 24576)
+    );
+    cfg.ledger
+        .update_budget(pm_executor::capacity::ResourceBudget {
+            cpu_millis: 2000,
+            memory_bytes: 4 << 30,
+            slots: 1,
+        });
+    let reduced = report();
+    assert_eq!(
+        (reduced.cpu_millis_available, reduced.mem_mib_available),
+        (0, 0)
+    );
+}
+
 fn set_available(root: &std::path::Path, gib: u64) {
     fs::write(
         root.join("proc/meminfo"),

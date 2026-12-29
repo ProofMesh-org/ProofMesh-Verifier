@@ -37,6 +37,8 @@ pub(super) struct CapacityReport {
     reason: String,
     config_id: String,
     mathlib: bool,
+    #[serde(default, deserialize_with = "crate::scheduler::deserialize_vector")]
+    tres: Option<pm_verifier_contract::protocol::WorkerTres>,
 }
 
 pub(super) fn parse_capacity_seq(headers: &HeaderMap) -> Result<Option<(String, u64)>, ApiError> {
@@ -79,6 +81,7 @@ pub(super) fn check_capacity_shape(report: &CapacityReport) -> Result<u8, ApiErr
         (None, None) => 1,
     };
     if report.protocol != 1
+        || report.tres.is_some_and(|v| !v.is_valid())
         || report.available_slots > 64
         || !(1..=64).contains(&max_slots)
         || report.available_slots > max_slots
@@ -167,6 +170,7 @@ pub(super) async fn capacity(
         w.recent_outcomes.clear();
     }
     let changed = config_changed
+        || w.capacity_tres != report.tres
         || w.capacity_mathlib != report.mathlib
         || w.capacity_max_slots != max_slots
         || w.capacity_available_slots != report.available_slots;
@@ -176,6 +180,7 @@ pub(super) async fn capacity(
     w.capacity_claimed = false;
     w.capacity_config_id = Some(report.config_id);
     w.capacity_mathlib = report.mathlib;
+    w.capacity_tres = report.tres;
     w.capacity_available_slots = report.available_slots;
     w.capacity_max_slots = max_slots;
     w.capacity_reason = Some(report.reason);
@@ -222,6 +227,7 @@ mod tests {
             reason: "ready".into(),
             config_id: "config-123".into(),
             mathlib: true,
+            tres: None,
         }
     }
 

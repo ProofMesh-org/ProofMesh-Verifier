@@ -40,6 +40,7 @@ pub enum AdmissionError {
 
 #[derive(Clone, Copy)]
 struct Entry {
+    waiting_for_claim: bool,
     need: ResourceNeed,
     unfulfilled_memory_bytes: u64,
 }
@@ -92,6 +93,21 @@ impl ReservationLedger {
             .unwrap_or_else(|e| e.into_inner())
             .budget = budget;
     }
+    /// Atomic capacity snapshot. Polling holds are still enforced by check(),
+    /// but their resources are available to the very claims they protect.
+    pub fn dispatch_capacity(&self) -> (ResourceBudget, ResourceNeed) {
+        let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let budget = state.budget;
+        let mut free = ResourceNeed {
+            cpu_millis: budget.cpu_millis,
+            memory_bytes: budget.memory_bytes,
+        };
+        for entry in state.active.values().filter(|e| !e.waiting_for_claim) {
+            free.cpu_millis = free.cpu_millis.saturating_sub(entry.need.cpu_millis);
+            free.memory_bytes = free.memory_bytes.saturating_sub(entry.need.memory_bytes);
+        }
+        (budget, free)
+    }
     pub fn used(&self) -> (u64, u64, u16) {
         let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         state
@@ -131,6 +147,7 @@ impl ReservationLedger {
         state.active.insert(
             id,
             Entry {
+                waiting_for_claim: false,
                 need,
                 unfulfilled_memory_bytes: need.memory_bytes,
             },
@@ -198,6 +215,19 @@ impl ReservationLedger {
     }
 }
 impl Reservation {
+    /// Mark only the interval when this reservation backs an unassigned poll.
+    pub fn set_waiting_for_claim(&mut self, waiting: bool) {
+        let mut state = self
+            .ledger
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state.active.get_mut(&self.id) {
+            entry.waiting_for_claim = waiting;
+        }
+    }
+
     pub fn id(&self) -> ReservationId {
         self.id
     }
@@ -230,6 +260,7 @@ impl Reservation {
         state.active.insert(
             self.id,
             Entry {
+                waiting_for_claim: false,
                 need,
                 unfulfilled_memory_bytes,
             },

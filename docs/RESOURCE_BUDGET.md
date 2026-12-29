@@ -80,6 +80,85 @@ lease, a ready trusted L1 worker can take one more trusted job or one draft.
 A `lean4:l1-glue` worker can take one more trusted job. Job-specific
 requirements such as imports and submitter identity still apply at claim time.
 
+### CPU and memory admission (TRES)
+
+Service adds an optional `tres` object to `POST /v1/capacity`. For example,
+a worker with eight CPUs and 16 GiB of memory might report the following.
+
+```json
+{
+  "protocol": 1,
+  "config_id": "worker-123",
+  "reason": "ready",
+  "mathlib": true,
+  "max_slots": 4,
+  "available_slots": 4,
+  "tres": {
+    "cpu_millis_total": 8000,
+    "cpu_millis_available": 6000,
+    "mem_mib_total": 16384,
+    "mem_mib_available": 8192
+  }
+}
+```
+
+One CPU is 1,000 millicores. Both totals must be positive. Availability
+may be zero and cannot exceed its total. An explicit `null` or incomplete
+object is rejected. Omitting `tres` restores scalar
+slot admission. Expiry clears the vector and stops new admissions until
+the worker reports again. Upgrade the server before deploying workers
+that send this field, since older servers reject unknown fields.
+
+The worker uses its sampled budget and subtracts local reservations.
+A hold for an unanswered claim still limits local concurrency, but its
+resources remain available to that poll. For each dimension the server
+takes the smaller of the reported availability and the total minus active
+lease demand, floored at zero. This charges a burst of claims before the
+next report and avoids counting the same reservation twice. Slot limits,
+mandatory challenges, and local execution checks still apply.
+
+The server estimates demand from the Lean payload and attempt history.
+The heavy class takes precedence. Each duration is capped at the lease TTL.
+
+| Work | Millicores | MiB | Estimated seconds |
+| --- | ---: | ---: | ---: |
+| L1 or Draft with only Init and no required modules | 1,000 | 1,024 | 60 |
+| Mathlib or any required modules | 2,000 | 6,144 | 180 |
+| L2, L1 glue, or a retry after `resource_limit` | 2,000 | 12,288 | 300 |
+
+Hosts can supply `"resource_hint": {"cpu_millis": 2000, "mem_mib": 8192, "est_duration_secs": 90}`
+on `POST /v1/enqueue-lean`. All three fields must be positive integers.
+The respective maxima are 64,000 millicores, 1,048,576 MiB and 3,600 seconds.
+A hint replaces the defaults, subject to the TTL cap and a heavy minimum
+after a resource-limit failure. The server keeps the hint in the Lean
+sidecar for durable jobs and strips it from worker payloads.
+
+### Backfill reservations
+
+With TRES enabled, the scheduler skips jobs the worker cannot run even
+when idle. This includes jobs that fail identity, module, Mathlib or
+retry checks. The highest-ranked remaining job runs immediately if it fits.
+Otherwise, the scheduler orders active leases by expected finish and adds
+back their CPU and memory until both would suffice. The resulting time
+is the reserved start. Expected finish is the earlier of lease expiry and
+acquisition time plus the estimated duration. Renewing a lease does not
+restart the estimate.
+
+A lower-ranked job can use spare capacity only if it fits now and its
+estimated finish is at or before the reserved start. The same deadline
+applies to Draft fallback, even with Trusted slot headroom disabled.
+For example, if an 8 GiB lease on a 16 GiB worker should finish in 90
+seconds, a waiting 12 GiB job allows a 30-second, 1 GiB check to backfill.
+A 180-second check waits. If no release can cover the shortfall, the worker
+waits for a capacity update or a lease to settle. Estimates do not enforce
+execution timeouts. Overdue leases stay charged until settlement or expiry.
+
+`GET /v1/stats` includes the last live `tres` report on each reporting
+worker. Slot counts remain scalar. The `scheduler` counters
+`backfill_dispatches` and `backfill_reservations` count jobs dispatched
+under a reservation and scheduling attempts that left capacity idle for
+the waiting job, respectively. Both reset on server restart.
+
 ### Queue priority and Trusted headroom
 
 In the shared L1 pool, eligible Trusted work gets first choice. Before
