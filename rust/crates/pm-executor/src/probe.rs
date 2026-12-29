@@ -3,6 +3,11 @@ use crate::{run_with_lean_env, LeanEnv, Limits, RunOptions, SandboxPolicy, Termi
 use pm_verifier_domain::ExecutionClass;
 use std::{ffi::OsStr, path::Path, process::ExitStatus, sync::atomic::AtomicBool};
 
+#[cfg(target_os = "linux")]
+type IncrementalHeaderRef<'a> = &'a crate::incremental_header::MathlibHeaderSnapshot;
+#[cfg(not(target_os = "linux"))]
+type IncrementalHeaderRef<'a> = &'a ();
+
 /// A trusted local Lean probe. For untrusted submissions the Worker must first
 /// implement the existing guards, baseline checks and deployment sandbox policy.
 pub struct LeanProbe<'a> {
@@ -86,6 +91,7 @@ pub(crate) fn execute(
         None,
         &SandboxPolicy::default(),
         &[],
+        None,
     )
 }
 
@@ -371,6 +377,7 @@ pub(crate) fn execute_targets(
     lean_path: Option<&OsStr>,
     sandbox: &SandboxPolicy,
     ro_binds: &[&Path],
+    incremental_header: Option<IncrementalHeaderRef<'_>>,
 ) -> ProbeOutcome {
     let targets = match audit {
         Audit::Strict(names) => names,
@@ -428,6 +435,17 @@ pub(crate) fn execute_targets(
         "--stdin",
     ]
     .map(OsStr::new);
+    #[cfg(target_os = "linux")]
+    let incremental_arg = incremental_header
+        .map(|snapshot| format!("--incr-load={}", snapshot.snapshot_path().display()));
+    #[cfg(target_os = "linux")]
+    let args = if let Some(incremental_arg) = &incremental_arg {
+        let mut with_incremental = args.to_vec();
+        with_incremental.insert(with_incremental.len() - 1, OsStr::new(incremental_arg));
+        with_incremental
+    } else {
+        args.to_vec()
+    };
     let mut command = Vec::new();
     if lake.is_some() {
         command.extend([OsStr::new("env"), probe.lean.as_os_str()]);
@@ -436,6 +454,10 @@ pub(crate) fn execute_targets(
     let started = std::time::Instant::now();
     let readonly_stdin = lake.is_none() && sandbox.readonly_stdin();
     let mut ro_paths: Vec<&Path> = ro_binds.to_vec();
+    #[cfg(target_os = "linux")]
+    if let Some(snapshot) = incremental_header {
+        ro_paths.push(snapshot.bind_path());
+    }
     if lake.is_some() {
         ro_paths.push(probe.lean);
     }

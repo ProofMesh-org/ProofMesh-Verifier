@@ -91,6 +91,11 @@ pub(super) fn execute_lean(
     cfg: &ServiceConfig,
     cancel: &AtomicBool,
 ) -> DispatchOutcome {
+    let incremental_header = if plan.request.capability == "lean4:l1" {
+        cfg.incremental_header_snapshot()
+    } else {
+        None
+    };
     let lock_path = cfg
         .workspace_lock
         .clone()
@@ -186,7 +191,11 @@ pub(super) fn execute_lean(
         };
         out.with_metrics(result.elapsed, result.peak_rss_kb)
     } else {
-        let result = verifier.verify(&module, cancel);
+        let result = if let Some(snapshot) = incremental_header.as_deref() {
+            verifier.verify_with_incremental_header(&module, snapshot, cancel)
+        } else {
+            verifier.verify(&module, cancel)
+        };
         let detail = detail_from_diagnostic(&result.diagnostic);
         let out = if result.ok && result.guard_ok && result.compiler_checked {
             DispatchOutcome::new(Outcome::Passed, None, None)

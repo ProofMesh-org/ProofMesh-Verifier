@@ -347,6 +347,69 @@ struct ServiceConfig {
     max_concurrency: u16,
     pub(super) ledger: ReservationLedger,
     capacity_tracker: CapacityTracker,
+    incremental_header: Mutex<IncrementalHeaderState>,
+}
+
+enum IncrementalHeaderState {
+    Disabled,
+    Pending,
+    Seeding,
+    Ready(Arc<pm_executor::incremental_header::MathlibHeaderSnapshot>),
+    Failed,
+}
+
+impl ServiceConfig {
+    fn incremental_header_snapshot(
+        &self,
+    ) -> Option<Arc<pm_executor::incremental_header::MathlibHeaderSnapshot>> {
+        match &*self
+            .incremental_header
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            IncrementalHeaderState::Ready(snapshot) => Some(Arc::clone(snapshot)),
+            _ => None,
+        }
+    }
+
+    fn start_incremental_header_seed(&self) -> bool {
+        let mut state = self
+            .incremental_header
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, IncrementalHeaderState::Pending) {
+            *state = IncrementalHeaderState::Seeding;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish_incremental_header_seed(
+        &self,
+        result: Result<Arc<pm_executor::incremental_header::MathlibHeaderSnapshot>, ()>,
+    ) {
+        let mut state = self
+            .incremental_header
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, IncrementalHeaderState::Seeding) {
+            *state = result.map_or(
+                IncrementalHeaderState::Failed,
+                IncrementalHeaderState::Ready,
+            );
+        }
+    }
+
+    fn disable_incremental_header(&self) {
+        let mut state = self
+            .incremental_header
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, IncrementalHeaderState::Pending) {
+            *state = IncrementalHeaderState::Disabled;
+        }
+    }
 }
 
 impl ServiceConfig {
@@ -467,6 +530,32 @@ impl ServiceConfig {
         }
         let sandbox_mode = parse_sandbox_mode(optional_env_var("PM_VERIFY_SANDBOX")?.as_deref())?;
         let sandbox = resolve_sandbox_policy(sandbox_mode)?;
+        let incremental_header_enabled = match optional_env_var("PM_VERIFY_INCREMENTAL_HEADER")? {
+            None => false,
+            Some(value) if value == "mathlib" => true,
+            Some(_) => {
+                return Err(ServiceError::Config(
+                    "invalid PM_VERIFY_INCREMENTAL_HEADER (expected mathlib)",
+                ))
+            }
+        };
+        if incremental_header_enabled
+            && (capability.as_deref() != Some("lean4:l1")
+                || environment.is_none()
+                || plans.is_some()
+                || specialized.is_some()
+                || !matches!(&sandbox, pm_executor::SandboxPolicy::Bubblewrap { .. })
+                || local_lean.as_ref().is_none_or(|lean| {
+                    lean.lake.is_none()
+                        || lean.toolchain != "leanprover/lean4:v4.36.0"
+                        || (lean.memory_explicit && lean.memory_mb < plan::MATHLIB_LEAN_MEMORY_MB)
+                }))
+        {
+            return Err(ServiceError::Config(concat!(
+                "PM_VERIFY_INCREMENTAL_HEADER=mathlib requires a pinned local Lean 4.36 Lake baseline, ",
+                "lean4:l1 environment, no plans, and Bubblewrap isolation"
+            )));
+        }
         if plans.is_none() && local_lean.is_none() && local_runner.is_none() {
             return Err(ServiceError::Config(
                 "PM_VERIFY_PLANS, PM_VERIFY_LEAN_*, or PM_VERIFY_RUNNER_BIN baseline required",
@@ -541,6 +630,7 @@ impl ServiceConfig {
             &local_lean,
             &local_runner,
             runner_max_mem_bytes,
+            incremental_header_enabled,
         );
         let (budget, _memory_sample) = pm_executor::resources::sample_budget_with_limit(
             Path::new("/proc"),
@@ -608,6 +698,11 @@ impl ServiceConfig {
             pressure: Arc::new(Mutex::new(MemoryPressure::default())),
             ledger,
             capacity_tracker: CapacityTracker::default(),
+            incremental_header: Mutex::new(if incremental_header_enabled {
+                IncrementalHeaderState::Pending
+            } else {
+                IncrementalHeaderState::Disabled
+            }),
         })
     }
 }
@@ -655,6 +750,7 @@ fn service_config_id(
     lean: &Option<LocalLeanConfig>,
     runner: &Option<LocalRunnerConfig>,
     runner_max_mem_bytes: u64,
+    incremental_header_enabled: bool,
 ) -> String {
     let mut hash = Sha256::new();
     // Re-evaluate exclusions made before local-plan retries, comment-aware
@@ -669,6 +765,9 @@ fn service_config_id(
         hash.update(value.as_bytes());
     }
     hash.update(runner_max_mem_bytes.to_be_bytes());
+    if incremental_header_enabled {
+        hash.update(b"incremental-header-mathlib\0");
+    }
     if let Some(lean) = lean {
         hash.update([lean.memory_explicit as u8, lean.threads_explicit as u8]);
         hash.update(lean.memory_mb.to_be_bytes());
@@ -2120,6 +2219,87 @@ fn tick_with_retry(
         touch_heartbeat(&cfg.heartbeat_file);
         measured = true;
     };
+    if cfg.start_incremental_header_seed() {
+        let seed_started = Instant::now();
+        if shutdown.phase() != ShutdownPhase::Running {
+            cfg.finish_incremental_header_seed(Err(()));
+            drop(reservation);
+            return Ok(TickOutcome::Stopped);
+        }
+        let Some(local) = cfg.local_lean.as_ref() else {
+            cfg.finish_incremental_header_seed(Err(()));
+            drop(reservation);
+            return Err(ServiceError::Config("missing Lean baseline"));
+        };
+        let sample = match current_capacity(cfg) {
+            Ok(sample) => sample,
+            Err(reason) => {
+                cfg.finish_incremental_header_seed(Err(()));
+                drop(reservation);
+                eprintln!("verifier service: Mathlib snapshot skipped ({reason}); using cold Bubblewrap probes");
+                return Ok(TickOutcome::Paused);
+            }
+        };
+        let current_budget = cfg.ledger.budget();
+        let threads = match slot_lean_threads(
+            local.threads_explicit.then_some(local.threads),
+            current_budget,
+        ) {
+            Ok(threads) => threads,
+            Err(_) => {
+                cfg.finish_incremental_header_seed(Err(()));
+                drop(reservation);
+                return Ok(TickOutcome::Paused);
+            }
+        };
+        let memory_mb = local.memory_mb.max(plan::MATHLIB_LEAN_MEMORY_MB);
+        let need = pm_executor::resources::lean_need(threads, memory_mb, current_budget.cpu_millis);
+        if need
+            .memory_bytes
+            .saturating_add(pm_executor::capacity::DEFAULT_SAFETY_MARGIN_BYTES)
+            > current_budget.memory_bytes
+        {
+            cfg.finish_incremental_header_seed(Err(()));
+            drop(reservation);
+            eprintln!(
+                "verifier service: Mathlib snapshot skipped; memory need exceeds the static worker budget"
+            );
+            return Ok(TickOutcome::Paused);
+        }
+        if let Err(reason) = reservation.adjust(need, sample.available_bytes) {
+            cfg.finish_incremental_header_seed(Err(()));
+            drop(reservation);
+            eprintln!("verifier service: Mathlib snapshot skipped ({reason:?}); using cold Bubblewrap probes");
+            return Ok(TickOutcome::Paused);
+        }
+        match modules::seed_header_until_shutdown(
+            local,
+            cfg.workspace_lock.as_deref(),
+            &cfg.sandbox,
+            threads,
+            shutdown,
+            &cfg.heartbeat_file,
+        ) {
+            Ok(snapshot) => {
+                cfg.finish_incremental_header_seed(Ok(snapshot));
+                eprintln!(
+                    "verifier service: trusted Mathlib header snapshot ready (seed_ms={})",
+                    seed_started.elapsed().as_millis()
+                );
+            }
+            Err(class) => {
+                cfg.finish_incremental_header_seed(Err(()));
+                eprintln!(
+                    "verifier service: Mathlib header snapshot unavailable ({class:?}); using cold Bubblewrap probes"
+                );
+            }
+        }
+        drop(reservation);
+        if shutdown.phase() != ShutdownPhase::Running {
+            return Ok(TickOutcome::Stopped);
+        }
+        return Ok(TickOutcome::Paused);
+    }
     let Some(capacity_reply) = announce_capacity(
         client,
         cfg,
@@ -2724,6 +2904,7 @@ pub fn run(options: Options, continuous: bool) -> Result<(), ServiceError> {
     let shutdown = ShutdownControl::new(cfg.drain_timeout, true);
 
     if !continuous {
+        cfg.disable_incremental_header();
         return match tick(&client, &renew_client, &cfg, &shutdown, false)? {
             TickOutcome::Idle | TickOutcome::Processed => Ok(()),
             TickOutcome::Paused => Err(ServiceError::Unavailable(

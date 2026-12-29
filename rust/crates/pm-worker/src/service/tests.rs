@@ -11,8 +11,8 @@ use super::{
         DEFAULT_LEAN_TIMEOUT_SECS, MATHLIB_LEAN_MEMORY_MB,
     },
     plan_need, resolve_sandbox_policy_with, resolve_worker_id, run_loop, service_config_id, tick,
-    Options, SandboxMode, ServiceConfig, ServiceError, ShutdownControl, ShutdownPhase, TickOutcome,
-    DEFAULT_DRAIN_TIMEOUT_SECS, DEFAULT_RUNNER_MAX_MEM_BYTES,
+    IncrementalHeaderState, Options, SandboxMode, ServiceConfig, ServiceError, ShutdownControl,
+    ShutdownPhase, TickOutcome, DEFAULT_DRAIN_TIMEOUT_SECS, DEFAULT_RUNNER_MAX_MEM_BYTES,
 };
 use pm_verifier_contract::protocol::{ExecutionLease, FailureClass, Outcome, Receipt, Request};
 use pm_verifier_domain::ExecutionClass;
@@ -163,6 +163,7 @@ fn test_cfg(
             },
         ),
         capacity_tracker: Default::default(),
+        incremental_header: std::sync::Mutex::new(IncrementalHeaderState::Disabled),
         proc_path: root.join("proc"),
         cgroups_path: root.join("groups"),
         pressure: Default::default(),
@@ -2778,6 +2779,7 @@ fn local_runner_config_service_config_id_plan_need_and_l1_glue_isolation() {
         &None,
         &None,
         DEFAULT_RUNNER_MAX_MEM_BYTES,
+        false,
     );
     let id_a = service_config_id(
         "w1",
@@ -2786,6 +2788,7 @@ fn local_runner_config_service_config_id_plan_need_and_l1_glue_isolation() {
         &None,
         &Some(runner_cfg.clone()),
         DEFAULT_RUNNER_MAX_MEM_BYTES,
+        false,
     );
     let mut runner_cfg_b = runner_cfg.clone();
     runner_cfg_b.timeout_secs = 240;
@@ -2796,6 +2799,7 @@ fn local_runner_config_service_config_id_plan_need_and_l1_glue_isolation() {
         &None,
         &Some(runner_cfg_b),
         DEFAULT_RUNNER_MAX_MEM_BYTES,
+        false,
     );
     assert_ne!(id_none, id_a);
     assert_ne!(id_a, id_b);

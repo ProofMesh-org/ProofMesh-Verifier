@@ -243,6 +243,16 @@ impl Verifier<'_> {
         self.check(module, stop, Check::Strict, None)
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn verify_with_incremental_header(
+        &self,
+        module: &Module<'_>,
+        snapshot: &crate::incremental_header::MathlibHeaderSnapshot,
+        stop: &AtomicBool,
+    ) -> Verdict {
+        self.check_inner(module, stop, Check::Strict, None, Some(snapshot))
+    }
+
     /// Opt-in strict verification backed by an isolated single-threaded prewarm
     /// supervisor (`ProofMesh-Verifier#57` Plan C), with automatic fallback to
     /// cold `lean --stdin` for ineligible imports or supervisor anomalies.
@@ -310,6 +320,22 @@ impl Verifier<'_> {
         stop: &AtomicBool,
         mode: Check<'_>,
         prewarm: Option<&crate::prewarm::PrewarmPool>,
+    ) -> Verdict {
+        #[cfg(target_os = "linux")]
+        return self.check_inner(module, stop, mode, prewarm, None);
+        #[cfg(not(target_os = "linux"))]
+        return self.check_inner(module, stop, mode, prewarm);
+    }
+
+    fn check_inner(
+        &self,
+        module: &Module<'_>,
+        stop: &AtomicBool,
+        mode: Check<'_>,
+        prewarm: Option<&crate::prewarm::PrewarmPool>,
+        #[cfg(target_os = "linux")] incremental_header: Option<
+            &crate::incremental_header::MathlibHeaderSnapshot,
+        >,
     ) -> Verdict {
         let template = matches!(mode, Check::Template);
         use ExecutionClass::*;
@@ -565,6 +591,19 @@ impl Verifier<'_> {
         } else {
             self.lake
         };
+        #[cfg(target_os = "linux")]
+        let incremental_header = incremental_header.filter(|snapshot| {
+            snapshot.matches_module(
+                self,
+                module,
+                &header,
+                effective_lean_path,
+                matches!(mode, Check::Strict),
+                prewarm.is_some(),
+            )
+        });
+        #[cfg(not(target_os = "linux"))]
+        let incremental_header = None;
         let request = LeanProbe {
             lean: self.lean,
             directory: self.directory,
@@ -627,6 +666,7 @@ impl Verifier<'_> {
                     effective_lean_path,
                     &self.sandbox,
                     &ro_binds,
+                    incremental_header,
                 )
             }
         };

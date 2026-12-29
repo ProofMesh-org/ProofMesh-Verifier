@@ -5,6 +5,7 @@ use super::{
 };
 use pm_executor::{verification::Verifier, Limits, SandboxPolicy, TrustedBaseline};
 use pm_verifier_contract::lean::valid_module_name;
+use pm_verifier_domain::ExecutionClass;
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -143,10 +144,55 @@ pub(super) fn measure_until_shutdown(
     shutdown: &super::ShutdownControl,
     heartbeat: &std::path::Path,
 ) -> Measurement {
+    run_until_shutdown(shutdown, heartbeat, |stop| {
+        measure_with_options(local, configured, workspace_lock, sandbox, stop)
+    })
+}
+
+pub(super) fn seed_header_until_shutdown(
+    local: &LocalLeanConfig,
+    workspace_lock: Option<&Path>,
+    sandbox: &SandboxPolicy,
+    threads: u16,
+    shutdown: &super::ShutdownControl,
+    heartbeat: &std::path::Path,
+) -> Result<std::sync::Arc<pm_executor::incremental_header::MathlibHeaderSnapshot>, ExecutionClass>
+{
+    let default_lock = local.directory.join(".workspace.lock");
+    let lock = workspace_lock.unwrap_or(&default_lock);
+    run_until_shutdown(shutdown, heartbeat, |stop| {
+        let verifier = Verifier {
+            lean: &local.lean,
+            lake: local.lake.as_deref(),
+            directory: &local.directory,
+            workspace_lock: lock,
+            baseline: TrustedBaseline {
+                lean_toolchain: &local.toolchain,
+                lake_manifest_sha256: &local.manifest_sha256,
+                project_revision: &local.revision,
+            },
+            memory_mb: local.memory_mb.max(MATHLIB_LEAN_MEMORY_MB),
+            threads,
+            limits: Limits {
+                timeout: Duration::from_secs(local.timeout_secs),
+                output_bytes: 65_536,
+                address_space_bytes: pm_executor::UNLIMITED_ADDRESS_SPACE,
+            },
+            sandbox: sandbox.clone(),
+        };
+        pm_executor::incremental_header::MathlibHeaderSnapshot::seed(&verifier, stop)
+            .map(std::sync::Arc::new)
+    })
+}
+
+fn run_until_shutdown<T: Send>(
+    shutdown: &super::ShutdownControl,
+    heartbeat: &Path,
+    task: impl FnOnce(&AtomicBool) -> T + Send,
+) -> T {
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let task =
-            scope.spawn(|| measure_with_options(local, configured, workspace_lock, sandbox, &stop));
+        let task = scope.spawn(|| task(&stop));
         let mut last_heartbeat = Instant::now();
         while !task.is_finished() {
             if last_heartbeat.elapsed() >= Duration::from_secs(15) {

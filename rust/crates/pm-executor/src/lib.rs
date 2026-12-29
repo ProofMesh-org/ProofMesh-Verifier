@@ -16,6 +16,8 @@ pub mod certificate;
 #[cfg(target_os = "linux")]
 pub mod closure;
 pub mod guard;
+#[cfg(target_os = "linux")]
+pub mod incremental_header;
 mod lean_path;
 #[cfg(target_os = "linux")]
 mod linux;
