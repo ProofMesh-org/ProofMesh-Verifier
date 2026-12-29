@@ -74,7 +74,7 @@ pub async fn draft_plan(
     // Serialize the entire check -> claim -> `w.compat = Some(binding)` section
     // under per-worker `w.dispatch` so concurrent `/v1/draft/plan` requests can
     // never leak leases or overwrite an active compat binding.
-    let Some(dispatch_guard) = acquire_worker_dispatch(&cfg, &identity, None).await? else {
+    let Some(dispatch_guard) = acquire_worker_dispatch(&cfg, &identity, None).await else {
         return Err(ApiError::new(Code::CONFLICT, "active_plan_exists"));
     };
 

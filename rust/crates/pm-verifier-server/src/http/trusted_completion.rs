@@ -28,6 +28,13 @@ pub(super) fn settle(
             }
             let policy = TrustPolicy::with_trusted_executor(&worker.worker_id)?;
             let result = q.complete_with_retry_hint(receipt, &policy, now(), retry_same_worker)?;
+            // Recheck member-wide quarantine immediately before either a new
+            // signature or a replay repair. An error discards the queue change.
+            let sign = |receipt: &Receipt| {
+                cfg.check_trusted_quarantine(worker)?;
+                let signed = cfg.signer.sign(receipt)?;
+                cfg.signer.store_overwrite(&request_id, &signed)
+            };
             match &result {
                 CompleteResult::Completed { receipt } => {
                     if outcome == Outcome::Passed && cfg.is_l1_pool() && !declared_job {
@@ -37,13 +44,11 @@ pub(super) fn settle(
                             .ok()
                             .flatten();
                     }
-                    let signed = cfg.signer.sign(receipt)?;
-                    cfg.signer.store_overwrite(&request_id, &signed)?;
+                    sign(receipt)?;
                 }
                 CompleteResult::Replayed { receipt } => {
                     if cfg.signer.load(&request_id, receipt)?.is_none() {
-                        let signed = cfg.signer.sign(receipt)?;
-                        cfg.signer.store_overwrite(&request_id, &signed)?;
+                        sign(receipt)?;
                     }
                 }
                 CompleteResult::Requeued { .. } => {}

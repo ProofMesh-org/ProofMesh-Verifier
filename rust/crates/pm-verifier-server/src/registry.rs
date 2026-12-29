@@ -20,7 +20,11 @@ use pm_verifier_contract::protocol::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::{
+    collections::{BTreeSet, HashMap, VecDeque},
+    sync::{Arc, Weak},
+};
+use tokio::sync::Mutex as DispatchMutex;
 
 pub const MAX_WORKERS: usize = 2_048;
 pub const WORKER_ONLINE_WINDOW_SECS: u64 = 120;
@@ -156,9 +160,8 @@ pub struct WorkerState {
     pub capacity_max_slots: u8,
     pub capacity_generation: u64,
     pub capacity_notify: std::sync::Arc<tokio::sync::Notify>,
-    /// Short claim gate. It serializes the queue transaction only, so it does
-    /// not serialize active executions on a multi-slot Worker.
-    pub dispatch: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Serialize admission, capacity changes and settlement, never execution.
+    pub dispatch: Arc<DispatchMutex<()>>,
     /// Compatibility observation flag for older diagnostics. It no longer
     /// gates dispatch and therefore is not a capacity semaphore.
     pub capacity_claimed: bool,
@@ -231,10 +234,14 @@ impl WorkerState {
         interval > 0 && (!self.canary_verified || self.jobs_since_canary >= threshold)
     }
 
-    // A pending challenge or legacy binding blocks new business leases even
-    // if the resource report still admits more work.
+    // Recheck health and challenge eligibility at the point of dispatch.
+    // Draft-only identities do not need trusted readiness.
     pub fn dispatch_blocked(&self, now: u64, canary_interval: u64) -> bool {
-        self.compat.is_some()
+        self.is_cooling(now)
+            || self.is_chronically_degraded()
+            || !self.ready
+            || (self.trusted && !self.trusted_ready)
+            || self.compat.is_some()
             || self.synthetic.is_some()
             || self.synthetic_retry_until > now
             || self
@@ -379,6 +386,9 @@ impl WorkerState {
 #[derive(Default)]
 pub struct WorkerRegistry {
     pub workers: HashMap<String, WorkerState>,
+    // A completion can arrive before registration after a restart. A replay
+    // must share the gate with a first claim without creating an online worker.
+    pending_dispatch: HashMap<String, Weak<DispatchMutex<()>>>,
     pub canary: CanaryEngine,
     /// `request_id -> submitter_member_id` for anti-self-verification.
     pub submitters: HashMap<String, String>,
@@ -387,6 +397,21 @@ pub struct WorkerRegistry {
 }
 
 impl WorkerRegistry {
+    pub fn dispatch_gate(&mut self, worker_id: &str) -> Arc<DispatchMutex<()>> {
+        if let Some(w) = self.workers.get(worker_id) {
+            return Arc::clone(&w.dispatch);
+        }
+        if let Some(gate) = self.pending_dispatch.get(worker_id).and_then(Weak::upgrade) {
+            return gate;
+        }
+        self.pending_dispatch
+            .retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(DispatchMutex::new(()));
+        self.pending_dispatch
+            .insert(worker_id.to_owned(), Arc::downgrade(&gate));
+        gate
+    }
+
     pub fn reap(&mut self, now: u64) {
         self.declined_synthetic.retain(|_, expires| *expires > now);
         for w in self.workers.values_mut() {
@@ -426,7 +451,9 @@ impl WorkerRegistry {
             }
         }
         self.workers.retain(|_, w| {
-            w.is_static
+            // Do not replace a gate while it has a holder or waiters.
+            Arc::strong_count(&w.dispatch) > 1
+                || w.is_static
                 || w.synthetic.is_some()
                 || w.compat.is_some()
                 || now.saturating_sub(w.last_seen) < WORKER_RETAIN_SECS
@@ -441,6 +468,11 @@ impl WorkerRegistry {
             .workers
             .entry(identity.worker_id.clone())
             .or_insert_with(|| WorkerState {
+                dispatch: self
+                    .pending_dispatch
+                    .remove(&identity.worker_id)
+                    .and_then(|gate| gate.upgrade())
+                    .unwrap_or_default(),
                 is_static: identity.is_static,
                 ready: identity.is_static,
                 trusted_ready: identity.is_static,

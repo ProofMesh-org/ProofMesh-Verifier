@@ -115,6 +115,7 @@ pub(super) async fn capacity(
     }
     let worker_version = parse_worker_version(&headers)?;
     let capacity_seq = parse_capacity_seq(&headers)?;
+    let dispatch = super::lock_worker_dispatch(&cfg, &identity.worker_id).await;
     let t = now();
     let mut reg = cfg.registry.lock().unwrap();
     reg.reap(t);
@@ -198,6 +199,7 @@ pub(super) async fn capacity(
     }
     let notify = Arc::clone(&w.capacity_notify);
     drop(reg);
+    drop(dispatch);
     if changed {
         notify.notify_waiters();
     }

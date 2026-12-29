@@ -115,6 +115,18 @@ impl Config {
     pub fn supports_draft_queue(&self) -> bool {
         self.is_l1_pool()
     }
+
+    // A sibling PAT can quarantine this member independently of the worker
+    // gate. Fail the queue transaction so its speculative changes are discarded.
+    fn check_trusted_quarantine(&self, worker: &WorkerIdentity) -> Result<(), QueueError> {
+        if self
+            .quarantine
+            .is_identity_quarantined(&worker.worker_id, worker.member_id.as_deref())
+        {
+            return Err(QueueError::UntrustedVerdict("worker quarantined".into()));
+        }
+        Ok(())
+    }
 }
 
 pub type App = Arc<Config>;
@@ -808,6 +820,7 @@ pub async fn worker_enroll(
         .raw_pat_hash
         .clone()
         .unwrap_or_else(|| identity.worker_id.clone());
+    let _dispatch = lock_worker_dispatch(&cfg, &identity.worker_id).await;
     let quarantined = cfg
         .quarantine
         .is_identity_quarantined(&identity.worker_id, identity.member_id.as_deref());
@@ -847,33 +860,31 @@ pub async fn worker_enroll(
     })))
 }
 
+/// Look up the gate under a short registry lock, then release it before
+/// waiting. Mutations take dispatch -> queue (if needed) -> registry.
+async fn lock_worker_dispatch(cfg: &Config, worker_id: &str) -> OwnedMutexGuard<()> {
+    let gate = cfg.registry.lock().unwrap().dispatch_gate(worker_id);
+    gate.lock_owned().await
+}
+
 /// Serialize attempts to fill multiple slots. Single-slot and compatibility
 /// requests keep their immediate busy response.
-/// Creates the `WorkerState` entry via `reg.touch` for legacy `/v1/claim` and
-/// `/v1/draft/plan` callers so brand-new workers serialize cleanly.
 pub(crate) async fn acquire_worker_dispatch(
     cfg: &App,
     identity: &WorkerIdentity,
     generation: Option<u64>,
-) -> Result<Option<Arc<OwnedMutexGuard<()>>>, ApiError> {
+) -> Option<Arc<OwnedMutexGuard<()>>> {
     let t = now();
     let (gate, multi_slot) = {
         let mut reg = cfg.registry.lock().unwrap();
-        reg.reap(t);
         if let Some(gen) = generation {
-            let Some(w) = reg
+            let w = reg
                 .workers
                 .get(&identity.worker_id)
-                .filter(|w| w.accepts_generation(gen, t))
-            else {
-                return Ok(None);
-            };
+                .filter(|w| w.accepts_generation(gen, t))?;
             (w.dispatch.clone(), w.admission_slots(t) > 1)
         } else {
-            let Some(w) = reg.touch(identity, t) else {
-                return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_workers"));
-            };
-            (w.dispatch.clone(), false)
+            (reg.dispatch_gate(&identity.worker_id), false)
         }
     };
     let guard = if multi_slot {
@@ -881,7 +892,7 @@ pub(crate) async fn acquire_worker_dispatch(
     } else {
         gate.try_lock_owned().ok()
     };
-    Ok(guard.map(Arc::new))
+    guard.map(Arc::new)
 }
 
 /// Core single-shot scheduler shared between native `POST /v1/claim`,
@@ -895,7 +906,7 @@ pub(crate) async fn claim_once_for_worker(
     resource_config: Option<(String, bool, u64)>,
 ) -> Result<Option<ClaimedDispatch>, ApiError> {
     let generation = resource_config.as_ref().map(|(_, _, g)| *g);
-    let Some(dispatch_guard) = acquire_worker_dispatch(cfg, identity, generation).await? else {
+    let Some(dispatch_guard) = acquire_worker_dispatch(cfg, identity, generation).await else {
         return Ok(None);
     };
     let ack = metadata.ack;
@@ -960,8 +971,8 @@ pub(crate) async fn claim_once_for_worker_locked(
     let modules = worker_lean_modules(headers)?;
     let ack = metadata.ack;
     let generation = resource_config.as_ref().map(|(_, _, g)| *g);
-    // Under the dispatch gate no other claim can increase these counts.
-    // Completions and expiry can only make this initial check conservative.
+    // Dispatch serializes claims and settlements. Expiry can only make
+    // this initial check conservative.
     let wid = identity.worker_id.clone();
     let mut trusted_active = run_blocking(cfg.clone(), move |c| {
         c.queue.active_count_for_worker(&wid, now)
@@ -1168,6 +1179,7 @@ pub(crate) async fn claim_once_for_worker_locked(
                     if !q.claim_has_work_filtered(caps, t, allow_job) {
                         return Ok((None, false));
                     }
+                    c.check_trusted_quarantine(&fresh_id)?;
                     let Some(lease) =
                         q.claim_filtered(&wid, caps, t, c.lease_ttl_secs, allow_job)?
                     else {
@@ -1192,13 +1204,17 @@ pub(crate) async fn claim_once_for_worker_locked(
                     let Some(w) = reg.workers.get(&wid) else {
                         return Ok((None, false));
                     };
-                    if !w.accepts_claim_generation(generation, current)
+                    if !w.trusted
+                        || !w.accepts_claim_generation(generation, current)
                         || w.dispatch_blocked(current, c.canary_interval)
                         || w.active_jobs_for_worker(current_trusted, drafts)
                             >= admission_cap.min(u64::from(w.admission_slots(current)))
                     {
                         return Ok((None, false));
                     }
+                    drop(reg);
+                    // Payload reads can take time. Check again immediately before save.
+                    c.check_trusted_quarantine(&fresh_id)?;
                     Ok((Some((job, lease, payload)), true))
                 })?;
                 if let Some((request, lease, _)) = &claimed {
@@ -1436,6 +1452,8 @@ async fn claim_inner(
         }
         Some(poll)
     } else if wait_secs > 0 {
+        // touch can revoke trusted readiness. Release the gate before polling.
+        let _dispatch = lock_worker_dispatch(&cfg, &identity.worker_id).await;
         let mut registry = cfg.registry.lock().unwrap();
         let t = now();
         registry.reap(t);
@@ -1675,6 +1693,7 @@ async fn decline_resources(
         return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
     }
     let permanent = r.reason == "permanent";
+    let dispatch = lock_worker_dispatch(&cfg, &identity.worker_id).await;
     let t = now();
     {
         let mut reg = cfg.registry.lock().unwrap();
@@ -1746,8 +1765,9 @@ async fn decline_resources(
     let req = r.request_id;
     let lease = r.lease_id;
     let worker = identity.worker_id.clone();
-    let (declared_job, declined_epoch) = run_blocking(cfg.clone(), move |c| {
-        c.queue.transact_maybe(|q| {
+    let declared_job = run_blocking(cfg.clone(), move |c| {
+        let _dispatch = dispatch;
+        let (declared_job, declined_epoch) = c.queue.transact_maybe(|q| {
             let declared = q
                 .jobs
                 .get(&req)
@@ -1760,19 +1780,20 @@ async fn decline_resources(
                 .map(|l| l.epoch);
             q.decline_resources(&req, &lease, &worker, now(), permanent)?;
             Ok(((declared, epoch), epoch.is_some()))
-        })
-    })
-    .await?;
-    if let Some(epoch) = declined_epoch {
-        let mut reg = cfg.registry.lock().unwrap();
-        if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
-            if w.first_trusted_epoch_since_canary
-                .is_some_and(|first| epoch >= first)
-            {
-                w.jobs_since_canary = w.jobs_since_canary.saturating_sub(1);
+        })?;
+        if let Some(epoch) = declined_epoch {
+            let mut reg = c.registry.lock().unwrap();
+            if let Some(w) = reg.workers.get_mut(&worker) {
+                if w.first_trusted_epoch_since_canary
+                    .is_some_and(|first| epoch >= first)
+                {
+                    w.jobs_since_canary = w.jobs_since_canary.saturating_sub(1);
+                }
             }
         }
-    }
+        Ok(declared_job)
+    })
+    .await?;
     if declared_job {
         cfg.notify_trusted.notify_waiters();
     } else {
@@ -2101,6 +2122,9 @@ async fn complete(
         return Err(ApiError::new(Code::BAD_REQUEST, "invalid_receipt"));
     }
 
+    // Keep synthetic removal and its health transition together. Draft and
+    // durable settlements use this same gate through their accounting updates.
+    let dispatch = lock_worker_dispatch(&cfg, &identity.worker_id).await;
     let t = now();
     let mut was_compat = false;
     let mut compat_client_sets_memory = false;
@@ -2289,6 +2313,8 @@ async fn complete(
     let worker_id = fresh_id.worker_id.clone();
     let request_id = r.request_id.clone();
     run_blocking(cfg.clone(), move |c| {
+        // spawn_blocking can outlive the HTTP request.
+        let _dispatch = dispatch;
         trusted_completion::settle(c, &fresh_id, r, retry_same_worker, t)
     })
     .await
