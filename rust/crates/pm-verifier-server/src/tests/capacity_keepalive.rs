@@ -927,7 +927,7 @@ async fn stale_out_of_order_capacity_keepalive_never_overwrites_downgrade_or_dra
     assert_eq!(stale_code, Code::OK);
     assert_eq!(
         stale_reply,
-        json!({"protocol": 1, "resource_decline": true, "ttl_secs": 90, "stale": true})
+        json!({"protocol": 1, "resource_decline": true, "ttl_secs": 90, "stale": true, "tres_supported": true})
     );
     assert_snap(0, "draining", "seq-cfg-2", Some(boot_a), 3);
     {

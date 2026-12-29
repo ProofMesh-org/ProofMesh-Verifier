@@ -4,10 +4,23 @@ use super::*;
 /// intact and the next tick will retry. Wake waiters only after commit.
 pub async fn recover_stalled_jobs(cfg: &App) -> Result<(), ApiError> {
     let changed = run_blocking(cfg.clone(), |c| {
-        c.queue.transact_maybe(|q| {
-            let changed = q.recover_dispatch(now(), c.max_queue_wait_secs)?;
-            Ok((changed, changed))
-        })
+        let (changed, _) = c.queue.transact_maybe_then(
+            |q| {
+                let changed = q.recover_dispatch(now(), c.max_queue_wait_secs)?;
+                if !changed {
+                    return Ok(((false, vec![]), false));
+                }
+                let exhausted: Vec<_> = q
+                    .jobs
+                    .iter()
+                    .filter(|(_, j)| j.state == JobState::Exhausted)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                Ok(((changed, exhausted), changed))
+            },
+            |(_, exhausted)| c.registry.lock().unwrap().forget_exhausted(exhausted),
+        )?;
+        Ok(changed)
     })
     .await?;
     if changed {

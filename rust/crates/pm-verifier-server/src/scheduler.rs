@@ -48,14 +48,15 @@ impl JobTresDemand {
         ttl: u64,
         hint: Option<Self>,
     ) -> Self {
-        let (cpu_millis, mem_mib, seconds) =
-            if resource_retry || matches!(cap, "lean4:l2" | "lean4:l1-glue") {
-                (2000, 12288, 300)
-            } else if mathlib_or_modules {
-                (2000, 6144, 180)
-            } else {
-                (1000, 1024, 60)
-            };
+        // Even probes and heavy jobs can run with one Lean thread.
+        let cpu_millis = 1000;
+        let (mem_mib, seconds) = if resource_retry || matches!(cap, "lean4:l2" | "lean4:l1-glue") {
+            (12288, 300)
+        } else if mathlib_or_modules {
+            (6144, 180)
+        } else {
+            (1024, 60)
+        };
         let mut demand = hint.unwrap_or(Self {
             cpu_millis,
             mem_mib,
@@ -88,6 +89,7 @@ impl JobTresDemand {
 pub struct JobHints {
     pub affinity: Arc<AffinityKey>,
     resource_hint: Option<JobTresDemand>,
+    recovered: bool,
 }
 
 impl JobHints {
@@ -95,7 +97,34 @@ impl JobHints {
         Self {
             affinity: AffinityKey::from_payload(payload),
             resource_hint: payload.resource_hint,
+            recovered: false,
         }
+    }
+
+    pub fn from_sidecar(payload: &LeanPayload) -> Self {
+        Self {
+            affinity: AffinityKey::from_payload(payload),
+            resource_hint: None,
+            recovered: true,
+        }
+    }
+
+    pub fn conflicts_with(&self, other: &Self) -> bool {
+        !self.recovered && self.resource_hint != other.resource_hint
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedReservation {
+    pub request_id: String,
+    pub until: u64,
+}
+
+impl TrustedReservation {
+    pub fn deadline(previous: Option<&Self>, id: &str, now: u64, computed: u64) -> u64 {
+        previous
+            .filter(|r| r.request_id == id && r.until > now)
+            .map_or(computed, |r| r.until.min(computed))
     }
 }
 
@@ -105,6 +134,8 @@ pub struct TresBudget {
     free_cpu: u64,
     free_mem: u64,
     releases: Vec<(u64, JobTresDemand)>,
+    /// Only live grants survive each scan, bounding the set by the slot cap.
+    pub live_grants: BTreeSet<String>,
 }
 
 impl TresBudget {
@@ -114,12 +145,29 @@ impl TresBudget {
             free_cpu: report.cpu_millis_total,
             free_mem: report.mem_mib_total,
             releases: vec![],
+            live_grants: BTreeSet::new(),
         }
     }
 
     /// Charge dispatches immediately, including leases awaiting /start. Renewals
     /// extend expiry but never move the estimate relative to acquisition.
-    pub fn charge(&mut self, lease: &ExecutionLease, demand: JobTresDemand) {
+    pub fn charge(
+        &mut self,
+        lease: &ExecutionLease,
+        demand: JobTresDemand,
+        grants: &BTreeSet<String>,
+    ) {
+        if grants.contains(&lease.lease_id) {
+            // The last report cannot include this grant. Debit its available
+            // vector as well as the independent total-capacity ceiling.
+            self.report.cpu_millis_available = self
+                .report
+                .cpu_millis_available
+                .saturating_sub(demand.cpu_millis);
+            self.report.mem_mib_available =
+                self.report.mem_mib_available.saturating_sub(demand.mem_mib);
+            self.live_grants.insert(lease.lease_id.clone());
+        }
         self.free_cpu = self.free_cpu.saturating_sub(demand.cpu_millis);
         self.free_mem = self.free_mem.saturating_sub(demand.mem_mib);
         let finish = lease
@@ -167,6 +215,7 @@ impl TresBudget {
         now: u64,
         reserved: Option<u64>,
         candidates: impl Iterator<Item = (R, T, JobTresDemand)>,
+        reserve: impl FnOnce(&T, u64) -> u64,
     ) -> Decision<T> {
         let mut jobs: Vec<_> = candidates.filter(|(_, _, d)| self.fits_total(*d)).collect();
         jobs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -176,7 +225,7 @@ impl TresBudget {
             None => match jobs.next() {
                 None => return Decision::direct(None),
                 Some((_, id, d)) if self.fits_free(d) => return Decision::direct(Some(id)),
-                Some((_, _, d)) => self.reserve(d),
+                Some((_, id, d)) => reserve(&id, self.reserve(d)),
             },
         };
         let selected = jobs
@@ -403,17 +452,17 @@ mod tests {
             );
             assert_eq!(
                 JobTresDemand::estimate(cap, true, false, 600, None),
-                demand(2000, 6144, 180)
+                demand(1000, 6144, 180)
             );
             assert_eq!(
                 JobTresDemand::estimate(cap, false, true, 600, Some(demand(1000, 1024, 60))),
-                demand(2000, 12288, 300)
+                demand(1000, 12288, 300)
             );
         }
         for cap in ["lean4:l2", "lean4:l1-glue"] {
             assert_eq!(
                 JobTresDemand::estimate(cap, false, false, 120, None),
-                demand(2000, 12288, 120)
+                demand(1000, 12288, 120)
             );
         }
     }
@@ -439,11 +488,15 @@ mod tests {
                 mem_mib_total: 16384,
                 mem_mib_available: 8192,
             });
-            budget.charge(&lease(100, expiry), demand(2000, 8192, 180));
+            budget.charge(
+                &lease(100, expiry),
+                demand(2000, 8192, 180),
+                &BTreeSet::new(),
+            );
             assert_eq!(budget.free(), (2000, 8192));
             let jobs = [
                 (1, "long", demand(1000, 1024, 180)),
-                (0, "head", demand(2000, 12288, 300)),
+                (0, "head", demand(1000, 12288, 300)),
                 (2, "short", demand(1000, 1024, 30)),
             ];
             for (now, expected) in [
@@ -452,11 +505,71 @@ mod tests {
                 (251, None),
                 (300, None),
             ] {
-                let choice = budget.select(now, None, jobs.into_iter());
+                let choice = budget.select(now, None, jobs.into_iter(), |_, t| t);
                 assert_eq!(choice.reserved, Some(280));
                 assert_eq!(choice.selected, expected);
             }
         }
+    }
+
+    #[test]
+    fn post_report_grants_debit_both_reported_dimensions() {
+        let mut budget = TresBudget::new(WorkerTres {
+            cpu_millis_total: 6000,
+            cpu_millis_available: 4000,
+            mem_mib_total: 36864,
+            mem_mib_available: 27392,
+        });
+        let init = lease(0, 120);
+        let mut burst = lease(0, 120); // Same-second grants need distinct identities.
+        burst.lease_id = "lease-0000000000000002".into();
+        let grants = BTreeSet::from([burst.lease_id.clone()]);
+        budget.charge(&init, demand(1000, 1024, 60), &grants);
+        assert_eq!(budget.free(), (4000, 27392));
+        let task = demand(2500, 14336, 90);
+        budget.charge(&burst, task, &grants);
+        assert_eq!(budget.free(), (1500, 13056));
+        assert!(!budget.fits_free(task));
+        assert!(!budget.fits_free(demand(1000, 14336, 90)));
+        assert!(!budget.fits_free(demand(2500, 1024, 90)));
+    }
+
+    #[test]
+    fn trusted_deadline_stays_at_ninety_when_a_draft_changes_the_forecast() {
+        let mut budget = TresBudget::new(WorkerTres {
+            cpu_millis_total: 8000,
+            cpu_millis_available: 3000,
+            mem_mib_total: 16384,
+            mem_mib_available: 14336,
+        });
+        let head = demand(6000, 1024, 120);
+        let grants = BTreeSet::new();
+        budget.charge(&lease(0, 120), demand(3000, 1024, 90), &grants);
+        budget.charge(&lease(0, 120), demand(2000, 1024, 120), &grants);
+        let held = TrustedReservation {
+            request_id: "head".into(),
+            until: budget.reserve(head),
+        };
+        assert_eq!(held.until, 90);
+        budget.charge(&lease(1, 121), demand(1000, 1024, 30), &grants);
+        budget.report.cpu_millis_available = 1000;
+        assert_eq!(budget.reserve(head), 120);
+        let deadline =
+            |id, now, forecast| TrustedReservation::deadline(Some(&held), id, now, forecast);
+        let choice = budget.select(2, None, [(0, "head", head)].into_iter(), |id, t| {
+            deadline(id, 2, t)
+        });
+        assert_eq!(choice.reserved, Some(90));
+        let draft = budget.select(
+            2,
+            choice.reserved,
+            [(0, "long", demand(1000, 1024, 100))].into_iter(),
+            |_, t| t,
+        );
+        assert!(draft.selected.is_none());
+        assert_eq!(deadline("head", 2, 60), 60);
+        assert_eq!(deadline("new-head", 2, 120), 120);
+        assert_eq!(deadline("head", 90, 120), 120);
     }
 
     #[test]
@@ -467,19 +580,20 @@ mod tests {
             mem_mib_total: 8192,
             mem_mib_available: 4096,
         });
-        budget.charge(&lease(100, 300), demand(2000, 1024, 180));
-        budget.charge(&lease(100, 160), demand(1000, 3072, 120));
+        budget.charge(&lease(100, 300), demand(2000, 1024, 180), &BTreeSet::new());
+        budget.charge(&lease(100, 160), demand(1000, 3072, 120), &BTreeSet::new());
         assert_eq!(budget.reserve(demand(2000, 6144, 120)), 160);
         assert_eq!(budget.reserve(demand(3000, 6144, 120)), 280);
         let choice = budget.select(
             100,
             None,
             [
-                (0, "ram", demand(2000, 12288, 300)),
+                (0, "ram", demand(1000, 12288, 300)),
                 (1, "cpu", demand(5000, 1024, 30)),
                 (2, "init", demand(1000, 1024, 60)),
             ]
             .into_iter(),
+            |_, t| t,
         );
         assert_eq!(choice.selected, Some("init"));
         assert_eq!(choice.reserved, None);

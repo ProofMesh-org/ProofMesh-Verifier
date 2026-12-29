@@ -1187,6 +1187,8 @@ struct CapacityReply {
     resource_decline: bool,
     #[serde(default)]
     dispatch_ack: bool,
+    #[serde(default)]
+    tres_supported: bool,
     ttl_secs: u64,
 }
 
@@ -1347,7 +1349,7 @@ fn capacity_payload(cfg: &ServiceConfig, available_slots: u8, reason: &str) -> s
         mem_mib_available: free.memory_bytes >> 20,
     };
     // A failed resource sample still needs to be able to announce a pause.
-    if tres.is_valid() {
+    if available_slots > 0 && tres.is_valid() {
         report["tres"] = json!(tres);
     }
     report
@@ -2704,6 +2706,9 @@ fn run_loop(
                             retry = Retry::default();
                         }
                         Err(err) if err.is_transient() => {
+                            if matches!(err, ServiceError::Disconnected | ServiceError::Transport) {
+                                cfg.capacity_tracker.reset_negotiation();
+                            }
                             eprintln!("{err}");
                             if shutdown.phase() != ShutdownPhase::Running {
                                 break;

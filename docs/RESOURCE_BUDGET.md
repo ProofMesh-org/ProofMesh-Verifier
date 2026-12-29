@@ -104,18 +104,27 @@ a worker with eight CPUs and 16 GiB of memory might report the following.
 
 One CPU is 1,000 millicores. Both totals must be positive. Availability
 may be zero and cannot exceed its total. An explicit `null` or incomplete
-object is rejected. Omitting `tres` restores scalar
-slot admission. Expiry clears the vector and stops new admissions until
-the worker reports again. Upgrade the server before deploying workers
-that send this field, since older servers reject unknown fields.
+object is rejected. Omitting `tres` restores scalar slot admission. Expiry
+clears the vector and stops new admissions until the worker reports again.
+
+Workers begin with a scalar v1 report. Only a response containing
+`"tres_supported": true` enables vectors on subsequent reports for that
+configuration. Changing configuration or losing the connection resets
+negotiation. If a server rollback causes HTTP 422 on a vector report, the
+worker retries once without the vector, preserving the report sequence.
+Older servers can continue to serve scalar workers throughout a rollout.
 
 The worker uses its sampled budget and subtracts local reservations.
 A hold for an unanswered claim still limits local concurrency, but its
 resources remain available to that poll. For each dimension the server
-takes the smaller of the reported availability and the total minus active
-lease demand, floored at zero. This charges a burst of claims before the
-next report and avoids counting the same reservation twice. Slot limits,
-mandatory challenges, and local execution checks still apply.
+takes the smaller of two balances, flooring each at zero.
+
+- Total capacity minus all live lease demand.
+- Reported availability minus demand from live leases granted since the report.
+
+Replaying the same boot ID and sequence as a keepalive cannot replenish
+either balance. Slot limits, mandatory challenges, and local execution
+checks still apply.
 
 The server estimates demand from the Lean payload and attempt history.
 The heavy class takes precedence. Each duration is capped at the lease TTL.
@@ -123,15 +132,17 @@ The heavy class takes precedence. Each duration is capped at the lease TTL.
 | Work | Millicores | MiB | Estimated seconds |
 | --- | ---: | ---: | ---: |
 | L1 or Draft with only Init and no required modules | 1,000 | 1,024 | 60 |
-| Mathlib or any required modules | 2,000 | 6,144 | 180 |
-| L2, L1 glue, or a retry after `resource_limit` | 2,000 | 12,288 | 300 |
+| Mathlib or any required modules | 1,000 | 6,144 | 180 |
+| L2, L1 glue, or a retry after `resource_limit` | 1,000 | 12,288 | 300 |
 
 Hosts can supply `"resource_hint": {"cpu_millis": 2000, "mem_mib": 8192, "est_duration_secs": 90}`
 on `POST /v1/enqueue-lean`. All three fields must be positive integers.
 The respective maxima are 64,000 millicores, 1,048,576 MiB and 3,600 seconds.
 A hint replaces the defaults, subject to the TTL cap and a heavy minimum
-after a resource-limit failure. The server keeps the hint in the Lean
-sidecar for durable jobs and strips it from worker payloads.
+after a resource-limit failure. Only a hint can require more than one CPU.
+The server keeps hints in memory and rejects conflicting live replays.
+Worker payloads, Lean sidecars and `queue.json` retain their original formats.
+After restart, recovered jobs use the default estimates, even on replay.
 
 ### Backfill reservations
 
@@ -142,7 +153,11 @@ Otherwise, the scheduler orders active leases by expected finish and adds
 back their CPU and memory until both would suffice. The resulting time
 is the reserved start. Expected finish is the earlier of lease expiry and
 acquisition time plus the estimated duration. Renewing a lease does not
-restart the estimate.
+restart the estimate. While the same eligible Trusted job remains blocked,
+the worker keeps the earlier of its reserved start and the new forecast.
+A larger local reservation for a Draft cannot move that deadline later.
+The reservation ends when it expires, the head changes, or the job leaves
+the queue, becomes ineligible, or fits immediately.
 
 A lower-ranked job can use spare capacity only if it fits now and its
 estimated finish is at or before the reserved start. The same deadline

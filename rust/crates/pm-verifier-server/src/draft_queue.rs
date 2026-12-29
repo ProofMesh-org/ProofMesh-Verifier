@@ -22,7 +22,7 @@ use pm_verifier_contract::protocol::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     hash::Hash,
 };
 
@@ -115,13 +115,20 @@ pub struct DraftQueue {
 pub struct HeadroomDeferred;
 
 impl DraftQueue {
-    pub fn charge_active(&self, budget: &mut TresBudget, worker: &str, now: u64, ttl: u64) {
+    pub fn charge_active(
+        &self,
+        budget: &mut TresBudget,
+        worker: &str,
+        now: u64,
+        ttl: u64,
+        grants: &BTreeSet<String>,
+    ) {
         for a in self
             .active
             .values()
             .filter(|a| a.lease.worker_id == worker && a.lease.expires_at > now)
         {
-            budget.charge(&a.lease, a.job.demand(ttl));
+            budget.charge(&a.lease, a.job.demand(ttl), grants);
         }
     }
 
@@ -355,6 +362,7 @@ impl DraftQueue {
                 now,
                 reserved,
                 candidates.map(|(rank, index, j)| (rank, index, j.demand(lease_ttl_secs))),
+                |_, t| t,
             )
         } else {
             Decision::direct(

@@ -136,6 +136,7 @@ pub(super) async fn capacity(
                 "resource_decline": true,
                 "ttl_secs": RESOURCE_CAPACITY_TTL_SECS,
                 "stale": true,
+                "tres_supported": true,
             })));
         }
     }
@@ -177,6 +178,17 @@ pub(super) async fn capacity(
     if changed {
         w.capacity_generation = w.capacity_generation.wrapping_add(1);
     }
+    // Equal boot/sequence denotes a keepalive replay of the same sample.
+    // Only a new sample can account for grants made since the last one.
+    let replay = capacity_seq.as_ref().is_some_and(|(boot, seq)| {
+        w.capacity_report_boot_id.as_ref() == Some(boot) && *seq == w.capacity_report_seq
+    });
+    if !replay {
+        w.grants_since_report.clear();
+    }
+    if report.tres.is_none() {
+        w.trusted_reservation = None;
+    }
     w.capacity_claimed = false;
     w.capacity_config_id = Some(report.config_id);
     w.capacity_mathlib = report.mathlib;
@@ -209,7 +221,7 @@ pub(super) async fn capacity(
         notify.notify_waiters();
     }
     Ok(Json(
-        json!({"protocol":1,"resource_decline":true,"dispatch_ack":true,"ttl_secs":RESOURCE_CAPACITY_TTL_SECS}),
+        json!({"protocol":1,"resource_decline":true,"dispatch_ack":true,"tres_supported":true,"ttl_secs":RESOURCE_CAPACITY_TTL_SECS}),
     ))
 }
 

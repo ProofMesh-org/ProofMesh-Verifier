@@ -303,6 +303,11 @@ impl PayloadStore {
     }
 
     pub fn store(&self, payload: &LeanPayload) -> Result<(), QueueError> {
+        if payload.resource_hint.is_some() {
+            return Err(QueueError::Protocol(
+                "resource hints are memory-only".into(),
+            ));
+        }
         let mut bytes = serde_json::to_vec(payload)
             .map_err(|e| QueueError::Io(format!("serialize lean payload: {e}")))?;
         bytes.push(b'\n');

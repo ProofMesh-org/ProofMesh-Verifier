@@ -533,7 +533,7 @@ fn load_config() -> Result<LoadedServer, StartupError> {
                         registry.record_submitter(id, payload.submitter_member_id.as_deref());
                         registry
                             .job_hints
-                            .insert(id.clone(), scheduler::JobHints::from_payload(&payload));
+                            .insert(id.clone(), scheduler::JobHints::from_sidecar(&payload));
                     }
                     let _ = runner_payloads.load(&job.request)?;
                 }

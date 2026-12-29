@@ -95,7 +95,7 @@ async fn simultaneous_claims_charge_cpu_and_memory_before_start_or_heartbeat() {
     for (cap, cpu, expected) in [
         ("lean4:l1-glue", 8000, 1),
         ("lean4:l1", 8000, 2),
-        ("lean4:l1", 3000, 1),
+        ("lean4:l1", 1500, 1),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let router = build_router(static_scoped_test_app(dir.path(), cap, "lean436"));
@@ -295,7 +295,7 @@ async fn mandatory_probe_waits_for_resources_and_excludes_real_work() {
     submit(&router, hinted("light", "lean4:l1", 1024, 30)).await;
     let poll = || post_ok(&router, RACE_TOKEN, "/v1/resource-claim", None);
     let mut report = capacity(8000, 16384);
-    report["tres"]["cpu_millis_available"] = json!(1000);
+    report["tres"]["cpu_millis_available"] = json!(999);
     post_ok(&router, RACE_TOKEN, "/v1/capacity", Some(report)).await;
     assert!(poll().await.is_null());
     post_ok(
@@ -314,4 +314,231 @@ async fn mandatory_probe_waits_for_resources_and_excludes_real_work() {
     start(&router, RACE_TOKEN, &probe).await;
     complete(&router, RACE_TOKEN, &probe, false).await;
     assert_eq!(poll().await["request"]["request_id"], "light");
+}
+
+fn sized(id: &str, lane: &str, cpu: u64, mem: u64, duration: u64) -> Value {
+    let mut payload = hinted(id, lane, mem, duration);
+    payload["resource_hint"]["cpu_millis"] = json!(cpu);
+    payload
+}
+
+async fn sequenced_report(router: &Router, report: &Value, seq: &str) {
+    let (status, _, reply) = send_req(
+        router,
+        Method::POST,
+        "/v1/capacity",
+        Some(WORKER_TOKEN),
+        &[("x-pm-capacity-seq", seq)],
+        Some(report.clone()),
+    )
+    .await;
+    assert_eq!(status, Code::OK);
+    assert_eq!(reply["tres_supported"], true);
+}
+
+#[tokio::test]
+async fn grants_after_report_spend_reported_free_once_even_across_keepalives() {
+    for lane in ["lean4:l1", "lean4:l1-draft"] {
+        let dir = tempfile::tempdir().unwrap();
+        let router = build_router(static_test_app(dir.path(), KEY_V1, None));
+        let mut report = capacity(6000, 36864);
+        report["max_slots"] = json!(3);
+        report["available_slots"] = json!(3);
+        sequenced_report(&router, &report, "boot:1").await;
+        let mut init = hinted("init", "lean4:l1", 1024, 60);
+        init.as_object_mut().unwrap().remove("resource_hint");
+        submit(&router, init).await;
+        let first = claim(&router).await;
+        start(&router, WORKER_TOKEN, &first).await;
+
+        // This worker actually reserved 2,000m and 9,472 MiB for Init.
+        report["tres"]["cpu_millis_available"] = json!(4000);
+        report["tres"]["mem_mib_available"] = json!(27392);
+        sequenced_report(&router, &report, "boot:2").await;
+        submit(&router, sized("one", lane, 2500, 14336, 90)).await;
+        let one = claim(&router).await;
+        assert_eq!(one["request"]["request_id"], "one");
+        submit(&router, sized("two", "lean4:l1", 2500, 14336, 90)).await;
+        assert!(claim(&router).await.is_null());
+        sequenced_report(&router, &report, "boot:2").await;
+        assert!(claim(&router).await.is_null());
+        start(&router, WORKER_TOKEN, &one).await;
+        complete(&router, WORKER_TOKEN, &one, false).await;
+        assert_eq!(claim(&router).await["request"]["request_id"], "two");
+    }
+}
+
+#[tokio::test]
+async fn draft_local_reservation_cannot_push_back_a_trusted_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = static_test_app(dir.path(), KEY_V1, None);
+    let router = build_router(cfg.clone());
+    let mut report = capacity(8000, 16384);
+    sequenced_report(&router, &report, "boot:1").await;
+    submit(&router, sized("a", "lean4:l1", 3000, 1024, 90)).await;
+    let early = claim(&router).await;
+    let deadline = early["lease"]["acquired_at"].as_u64().unwrap() + 90;
+    submit(&router, sized("b", "lean4:l1", 2000, 1024, 120)).await;
+    assert_eq!(claim(&router).await["request"]["request_id"], "b");
+    submit(&router, sized("head", "lean4:l1", 6000, 12288, 120)).await;
+    submit(&router, sized("short", "lean4:l1-draft", 1000, 1024, 30)).await;
+    assert_eq!(claim(&router).await["request"]["request_id"], "short");
+    let reservation = || {
+        cfg.registry.lock().unwrap().workers["worker-1"]
+            .trusted_reservation
+            .clone()
+    };
+    assert_eq!(reservation().unwrap().until, deadline);
+
+    // The draft really consumes 2,000m. With 1,000m free, reclaiming
+    // 1,000m + 3,000m by 90s would now give only 5,000m. The naive
+    // forecast slides to 120s, incorrectly admitting the 100s draft.
+    report["tres"]["cpu_millis_available"] = json!(1000);
+    sequenced_report(&router, &report, "boot:2").await;
+    submit(&router, sized("long", "lean4:l1-draft", 1000, 1024, 100)).await;
+    assert!(claim(&router).await.is_null());
+    let sticky = reservation().unwrap();
+    assert_eq!(sticky.request_id, "head");
+    assert_eq!(sticky.until, deadline);
+    let counters = &snapshot(&router).await["scheduler"];
+    assert_eq!(counters["backfill_dispatches"], 1);
+    assert_eq!(counters["backfill_reservations"], 1);
+    // The same head becomes impossible, so the draft is free to run.
+    advertise(&router, 8000, 8192).await;
+    assert_eq!(claim(&router).await["request"]["request_id"], "long");
+    assert!(reservation().is_none());
+}
+
+#[tokio::test]
+async fn single_core_pat_passes_probe_and_runs_init_then_mathlib() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Mutex::new(MockHostState::default()));
+    host.lock().unwrap().tokens.insert(
+        RACE_TOKEN.into(),
+        ("bob".into(), vec!["trusted_verifier".into()]),
+    );
+    let router = build_router(unified_test_app(
+        dir.path(),
+        spawn_mock_host(host).await,
+        0,
+        false,
+    ));
+    let mut report = capacity(1000, 16384);
+    report["max_slots"] = json!(1);
+    report["available_slots"] = json!(1);
+    post_ok(&router, RACE_TOKEN, "/v1/capacity", Some(report)).await;
+    let poll = || post_ok(&router, RACE_TOKEN, "/v1/resource-claim", None);
+    let probe = poll().await;
+    assert!(probe["request"]["request_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("probe-"));
+    start(&router, RACE_TOKEN, &probe).await;
+    complete(&router, RACE_TOKEN, &probe, false).await;
+
+    submit(&router, sized("explicit", "lean4:l1", 1001, 1024, 60)).await;
+    for (id, import) in [("init", "Init"), ("math", "Mathlib")] {
+        let mut job = sample_lean_payload(
+            id,
+            "lean4:l1",
+            "theorem goal : True := by trivial\n",
+            false,
+            Some("alice"),
+        );
+        job["allowed_imports"] = json!([import]);
+        submit(&router, job).await;
+        let assigned = poll().await;
+        assert_eq!(assigned["request"]["request_id"], id);
+        start(&router, RACE_TOKEN, &assigned).await;
+        complete(&router, RACE_TOKEN, &assigned, false).await;
+    }
+    assert!(poll().await.is_null());
+}
+
+#[tokio::test]
+async fn hinted_replays_are_consistent_and_sidecars_have_legacy_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = static_test_app(dir.path(), KEY_V1, None);
+    let router = build_router(cfg.clone());
+    let job = sized("memory-only", "lean4:l1", 2500, 14336, 90);
+    submit(&router, job.clone()).await;
+    submit(&router, job.clone()).await;
+    let mut legacy = job.clone();
+    legacy.as_object_mut().unwrap().remove("resource_hint");
+    let mut different = job;
+    different["resource_hint"]["cpu_millis"] = json!(2400);
+    for conflict in [different, legacy.clone()] {
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/enqueue-lean",
+            Some(HOST_TOKEN),
+            Some(conflict),
+        )
+        .await;
+        assert_eq!(code, Code::CONFLICT);
+    }
+    let path = dir.path().join("lean_payloads").join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(b"memory-only"))
+    ));
+    let plain: crate::payload::LeanPayload = serde_json::from_value(legacy).unwrap();
+    let mut expected = serde_json::to_vec(&plain).unwrap();
+    expected.push(b'\n');
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
+    advertise(&router, 1000, 16384).await;
+    assert!(claim(&router).await.is_null());
+
+    // Rebuild the same process-local hints as server startup.
+    drop(router);
+    drop(cfg);
+    let cfg = static_test_app(dir.path(), KEY_V1, None);
+    let loaded = cfg.payloads.load(&plain.request).unwrap().unwrap();
+    cfg.registry.lock().unwrap().job_hints.insert(
+        "memory-only".into(),
+        crate::scheduler::JobHints::from_sidecar(&loaded),
+    );
+    let router = build_router(cfg.clone());
+    advertise(&router, 1000, 16384).await;
+    submit(&router, sized("memory-only", "lean4:l1", 2500, 14336, 90)).await;
+    let assigned = claim(&router).await;
+    assert_eq!(assigned["request"]["request_id"], "memory-only");
+    start(&router, WORKER_TOKEN, &assigned).await;
+    complete(&router, WORKER_TOKEN, &assigned, false).await;
+    assert!(!cfg
+        .registry
+        .lock()
+        .unwrap()
+        .job_hints
+        .contains_key("memory-only"));
+}
+
+#[tokio::test]
+async fn exhausted_jobs_forget_hints_on_maintenance_and_claim_reap() {
+    for maintenance in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = static_test_app(dir.path(), KEY_V1, None);
+        let payload: crate::payload::LeanPayload =
+            serde_json::from_value(hinted("timeout", "lean4:l1", 8192, 90)).unwrap();
+        cfg.registry.lock().unwrap().job_hints.insert(
+            "timeout".into(),
+            crate::scheduler::JobHints::from_payload(&payload),
+        );
+        cfg.queue
+            .transact(|q| q.enqueue_for_dispatch(payload.request, Default::default(), 100, 5))
+            .unwrap();
+        if maintenance {
+            crate::http::recover_stalled_jobs(&cfg).await.unwrap();
+        } else {
+            let router = build_router(cfg.clone());
+            advertise(&router, 8000, 16384).await;
+            assert!(claim(&router).await.is_null());
+        }
+        assert!(!cfg
+            .registry
+            .lock()
+            .unwrap()
+            .job_hints
+            .contains_key("timeout"));
+    }
 }

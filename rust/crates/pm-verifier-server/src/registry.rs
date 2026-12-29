@@ -10,7 +10,7 @@ use crate::{
     canary::{CanaryEngine, CanaryKind},
     payload::LeanPayload,
     quarantine::QuarantineStore,
-    scheduler::{Affinity, JobHints, Scheduler},
+    scheduler::{Affinity, JobHints, Scheduler, TresBudget, TrustedReservation},
     telemetry::{
         kb_to_mb, TelemetryTracker, CHRONIC_RECENT_MIN_ENV_FAULTS, CHRONIC_RECENT_MIN_SAMPLES,
         CHRONIC_RECENT_WINDOW, CHRONIC_ZERO_PASS_ENV_FAULTS,
@@ -159,6 +159,9 @@ pub struct WorkerState {
     pub capacity_config_id: Option<String>,
     pub capacity_mathlib: bool,
     pub capacity_tres: Option<WorkerTres>,
+    /// Lease IDs in the current report generation, including pre-start grants.
+    pub grants_since_report: BTreeSet<String>,
+    pub trusted_reservation: Option<TrustedReservation>,
     pub capacity_available_slots: u8,
     pub capacity_max_slots: u8,
     pub capacity_generation: u64,
@@ -268,10 +271,18 @@ impl WorkerState {
         self.last_seen > 0 && now.saturating_sub(self.last_seen) < WORKER_ONLINE_WINDOW_SECS
     }
 
+    pub fn record_grant(&mut self, budget: Option<&TresBudget>, lease: &ExecutionLease) {
+        if let Some(budget) = budget {
+            self.grants_since_report.clone_from(&budget.live_grants);
+            self.grants_since_report.insert(lease.lease_id.clone());
+        }
+    }
+
     fn expire_tres(&mut self, now: u64) {
         if self.capacity_expires_at <= now && self.capacity_tres.take().is_some() {
             // A late lease renewal must not resurrect this report as scalar capacity.
             self.capacity_available_slots = 0;
+            self.trusted_reservation = None;
         }
     }
 
@@ -430,6 +441,12 @@ impl WorkerRegistry {
         self.declined_synthetic.retain(|_, expires| *expires > now);
         for w in self.workers.values_mut() {
             w.expire_tres(now);
+            if w.trusted_reservation
+                .as_ref()
+                .is_some_and(|r| r.until <= now)
+            {
+                w.trusted_reservation = None;
+            }
             if w.synthetic
                 .as_ref()
                 .is_some_and(|s| s.lease.expires_at <= now)
@@ -502,6 +519,7 @@ impl WorkerRegistry {
         // Live demotion immediately revokes trusted readiness.
         if !identity.trusted {
             w.trusted_ready = false;
+            w.trusted_reservation = None;
         }
         w.trusted = identity.trusted;
         w.last_seen = now;
@@ -631,6 +649,35 @@ impl WorkerRegistry {
     pub fn record_submitter(&mut self, request_id: &str, member_id: Option<&str>) {
         if let Some(m) = member_id {
             self.submitters.insert(request_id.to_owned(), m.to_owned());
+        }
+    }
+
+    pub fn forget_exhausted(&mut self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.job_hints.remove(id);
+        }
+        // Both queue scans visit request IDs in BTreeMap order.
+        for w in self.workers.values_mut() {
+            if w.trusted_reservation
+                .as_ref()
+                .is_some_and(|r| ids.binary_search(&r.request_id).is_ok())
+            {
+                w.trusted_reservation = None;
+            }
+        }
+    }
+
+    pub fn clear_reservations_for(&mut self, request_id: &str) {
+        for w in self.workers.values_mut() {
+            if w.trusted_reservation
+                .as_ref()
+                .is_some_and(|r| r.request_id == request_id)
+            {
+                w.trusted_reservation = None;
+            }
         }
     }
 
