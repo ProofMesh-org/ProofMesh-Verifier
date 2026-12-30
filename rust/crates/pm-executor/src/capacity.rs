@@ -93,8 +93,7 @@ impl ReservationLedger {
             .unwrap_or_else(|e| e.into_inner())
             .budget = budget;
     }
-    /// Atomic capacity snapshot. Polling holds are still enforced by check(),
-    /// but their resources are available to the very claims they protect.
+    /// Polling holds gate new polls, but are reclaimable by incoming claims.
     pub fn dispatch_capacity(&self) -> (ResourceBudget, ResourceNeed) {
         let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         let budget = state.budget;
@@ -142,6 +141,7 @@ impl ReservationLedger {
             None,
             need,
             dynamic_available_bytes,
+            false,
         )?;
         let id = ReservationId(self.0.next.fetch_add(1, Ordering::Relaxed));
         state.active.insert(
@@ -164,6 +164,7 @@ impl ReservationLedger {
         replacing: Option<ReservationId>,
         need: ResourceNeed,
         dynamic: Option<u64>,
+        reclaim_poll_holds: bool,
     ) -> Result<(), AdmissionError> {
         let mut cpu = 0u64;
         let mut mem = 0u64;
@@ -171,10 +172,13 @@ impl ReservationLedger {
         let mut unfulfilled = 0u64;
         for (id, entry) in &state.active {
             if Some(*id) != replacing {
+                slots = slots.saturating_add(1);
+                if reclaim_poll_holds && entry.waiting_for_claim {
+                    continue;
+                }
                 cpu = cpu.saturating_add(entry.need.cpu_millis);
                 mem = mem.saturating_add(entry.need.memory_bytes);
                 unfulfilled = unfulfilled.saturating_add(entry.unfulfilled_memory_bytes);
-                slots = slots.saturating_add(1);
             }
         }
         if slots >= state.budget.slots {
@@ -216,6 +220,8 @@ impl ReservationLedger {
 }
 impl Reservation {
     /// Mark only the interval when this reservation backs an unassigned poll.
+    /// Ending the wait does not restore a reclaimed hold. The caller must
+    /// successfully adjust to the full job need before starting execution.
     pub fn set_waiting_for_claim(&mut self, waiting: bool) {
         let mut state = self
             .ledger
@@ -245,13 +251,28 @@ impl Reservation {
         let Some(old) = state.active.get(&self.id).copied() else {
             return Err(AdmissionError::UnknownReservation);
         };
-        ReservationLedger::check(
-            &state,
-            self.ledger.0.safety_margin,
-            Some(self.id),
-            need,
-            dynamic_available_bytes,
-        )?;
+        let check = |reclaim_poll_holds| {
+            ReservationLedger::check(
+                &state,
+                self.ledger.0.safety_margin,
+                Some(self.id),
+                need,
+                dynamic_available_bytes,
+                reclaim_poll_holds,
+            )
+        };
+        if check(false).is_err() {
+            // Commit the displacement and replacement under the same lock.
+            // Failed upgrades leave even the speculative holds untouched.
+            check(true)?;
+            for poll in state.active.values_mut().filter(|e| e.waiting_for_claim) {
+                poll.need = ResourceNeed {
+                    cpu_millis: 0,
+                    memory_bytes: 0,
+                };
+                poll.unfulfilled_memory_bytes = 0;
+            }
+        }
         let fulfilled = old
             .need
             .memory_bytes

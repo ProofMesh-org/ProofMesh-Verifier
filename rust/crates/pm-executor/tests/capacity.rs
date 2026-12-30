@@ -382,3 +382,39 @@ fn personal_slot_includes_resident_and_process_overhead() {
         }
     }
 }
+
+#[test]
+fn displaced_poll_keeps_its_slot_and_must_reacquire_before_start() {
+    let ledger = ReservationLedger::new(ResourceBudget {
+        cpu_millis: 2000,
+        memory_bytes: 8 * GIB,
+        slots: 2,
+    });
+    let minimum = ResourceNeed {
+        cpu_millis: 1000,
+        memory_bytes: GIB,
+    };
+    let full = ResourceNeed {
+        cpu_millis: 2000,
+        memory_bytes: 7 * GIB,
+    };
+    let mut job = ledger.try_reserve(minimum, Some(8 * GIB)).unwrap();
+    let mut peer = ledger.try_reserve(minimum, Some(8 * GIB)).unwrap();
+    peer.set_waiting_for_claim(true);
+    assert_eq!(
+        job.adjust(full, Some(7 * GIB)),
+        Err(AdmissionError::DynamicMemory)
+    );
+    assert_eq!(ledger.used(), (2000, 2 * GIB, 2));
+    job.adjust(full, Some(8 * GIB)).unwrap();
+    assert_eq!(ledger.used(), (2000, 7 * GIB, 2));
+    peer.set_waiting_for_claim(false);
+    assert_eq!(
+        peer.adjust(minimum, Some(8 * GIB)),
+        Err(AdmissionError::Cpu)
+    );
+    assert_eq!(ledger.used(), (2000, 7 * GIB, 2));
+    drop(job);
+    peer.adjust(minimum, Some(8 * GIB)).unwrap();
+    assert_eq!(ledger.used(), (1000, GIB, 1));
+}

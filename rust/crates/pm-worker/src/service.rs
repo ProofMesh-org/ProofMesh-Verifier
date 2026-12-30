@@ -2450,9 +2450,9 @@ fn tick_with_retry(
                     AdmissionError::Cpu if need.cpu_millis <= cfg.ledger.budget().cpu_millis => {
                         (false, "CPU budget temporarily occupied")
                     }
-                    AdmissionError::Cpu | AdmissionError::Memory => {
-                        (true, "task exceeds static budget")
-                    }
+                    AdmissionError::Cpu => (true, "task exceeds static budget"),
+                    // The job alone, including the safety margin, fit above.
+                    AdmissionError::Memory => (false, "memory budget temporarily occupied"),
                     _ => (false, "insufficient dynamic headroom"),
                 })
         });

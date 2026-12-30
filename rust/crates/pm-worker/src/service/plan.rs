@@ -429,10 +429,10 @@ fn detail_from_diagnostic(diag: &str) -> Option<String> {
 }
 
 mod lean;
-pub(super) use lean::closure_cache_path;
 use lean::execute_lean;
 #[cfg(test)]
-pub(super) use lean::{failure_class_for_closure, failure_class_for_non_diag};
+pub(super) use lean::failure_class_for_closure;
+pub(super) use lean::{closure_cache_path, failure_class_for_non_diag};
 
 fn read_verified_input_file(path: &Path, expected_sha256: &str) -> Option<String> {
     if !is_safe_abs_path(path) {

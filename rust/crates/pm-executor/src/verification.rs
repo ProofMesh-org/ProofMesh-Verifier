@@ -688,8 +688,10 @@ impl Verifier<'_> {
         let _writer = match crate::workspace_lock(self.workspace_lock, true, self.limits, stop) {
             Ok(Ok(lock)) => lock,
             Ok(Err(Termination::Cancelled)) => return fail(Transport, "build cancelled"),
-            Ok(Err(_)) => return fail(ResourceLimit, "workspace lock deadline exceeded"),
-            Err(_) => return fail(EnvFault, "workspace lock unavailable"),
+            Ok(Err(Termination::TimedOut)) => {
+                return fail(ResourceLimit, "workspace lock deadline exceeded")
+            }
+            Ok(Err(_)) | Err(_) => return fail(EnvFault, "workspace lock unavailable"),
         };
         let version = match self.baseline.checked_deployed_version(self.directory) {
             Ok(v) => v,
@@ -732,8 +734,11 @@ impl Verifier<'_> {
         let mut remaining = self.limits;
         for args in [vec!["--version"], vec!["build", &target]] {
             remaining.timeout = self.limits.timeout.saturating_sub(start.elapsed());
-            if remaining.timeout.is_zero() || remaining.output_bytes == 0 {
-                return fail(ResourceLimit, "module build budget exceeded");
+            if remaining.timeout.is_zero() {
+                return fail(ResourceLimit, "module build deadline exceeded");
+            }
+            if remaining.output_bytes == 0 {
+                return fail(ResourceLimit, "module build output limit exceeded");
             }
             let argv: Vec<_> = args.iter().map(OsStr::new).collect();
             let writable: &[&Path] = if args[0] == "build" {
@@ -760,11 +765,19 @@ impl Verifier<'_> {
             remaining.output_bytes -= out.diagnostic.len();
             match out.termination {
                 Termination::Cancelled => return fail(Transport, "build cancelled"),
-                Termination::TimedOut | Termination::OutputLimit => {
-                    return fail(ResourceLimit, "module build budget exceeded")
+                Termination::TimedOut => {
+                    return fail(ResourceLimit, "module build deadline exceeded")
+                }
+                Termination::OutputLimit => {
+                    return fail(ResourceLimit, "module build output limit exceeded")
                 }
                 Termination::Exited(status) if !status.success() => {
-                    return fail(EnvFault, "module build failed")
+                    if let Some(reason) =
+                        probe::resource_failure(&status, &String::from_utf8_lossy(&out.diagnostic))
+                    {
+                        return fail(ResourceLimit, reason);
+                    }
+                    return fail(EnvFault, "module build failed");
                 }
                 Termination::Exited(_) => {}
             }

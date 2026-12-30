@@ -1,7 +1,7 @@
 //! Explicitly configured, data-only Lean executors for the trusted service.
 //! No paths, allowlists or admission decisions come from a job.
 use super::{
-    plan::{is_safe_abs_path, LocalLeanConfig},
+    plan::{failure_class_for_non_diag, is_safe_abs_path, LocalLeanConfig},
     ServiceError,
 };
 use pm_executor::{
@@ -189,6 +189,14 @@ impl Specialized {
                 }
                 match verifier.build_bound_module(target, module.source.as_bytes(), stop) {
                     ProbeOutcome::Checked => PASSED,
+                    ProbeOutcome::Failed {
+                        class: class @ ExecutionClass::ResourceLimit,
+                        diagnostic,
+                    } => (
+                        Outcome::InfraFault,
+                        Some(failure_class_for_non_diag(Some(class), &diagnostic)),
+                        None,
+                    ),
                     ProbeOutcome::Failed { class, .. } => failure(class),
                 }
             }

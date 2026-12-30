@@ -52,7 +52,7 @@ pub(crate) fn has_source_error(diagnostic: &str) -> bool {
     })
 }
 
-fn resource_failure(status: &ExitStatus, diagnostic: &str) -> Option<&'static str> {
+pub(crate) fn resource_failure(status: &ExitStatus, diagnostic: &str) -> Option<&'static str> {
     #[cfg(target_os = "linux")]
     use std::os::unix::process::ExitStatusExt;
     let code = status.code();
