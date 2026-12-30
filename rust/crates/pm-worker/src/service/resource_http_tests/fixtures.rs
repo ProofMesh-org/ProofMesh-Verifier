@@ -254,3 +254,11 @@ echo 'ProofMeshSelfcheckLean:4.36.0'
         threads_explicit: false,
     }
 }
+
+fn hold_workspace_lock(root: &std::path::Path) -> fs::File {
+    use std::os::fd::AsRawFd;
+    let lock = fs::File::create(root.join(".workspace.lock")).unwrap();
+    // SAFETY: lock owns this descriptor until the caller drops it.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    lock
+}

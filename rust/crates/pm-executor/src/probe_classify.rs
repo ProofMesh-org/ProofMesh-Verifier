@@ -1,13 +1,14 @@
 //! Shared resource-limit and OOM/signal failure classification for both cold
 //! `lean --stdin` probes and prewarmed `fork()` children.
 
+pub(crate) const TIME_LIMIT: &str = "compiler process exceeded its sandbox time budget";
 pub(crate) const MEMORY_LIMIT: &str = "Lean reached its configured memory limit (-M)";
 
 // Match the verifier's direct process signals and the corresponding shell exit codes.
 pub(crate) fn resource_failure_code(code: Option<i32>, diagnostic: &str) -> Option<&'static str> {
     match code {
         Some(137) => return Some("compiler process killed by sandbox OOM or SIGKILL (exit 137)"),
-        Some(124 | 143) => return Some("compiler process exceeded its sandbox time budget"),
+        Some(124 | 143) => return Some(TIME_LIMIT),
         Some(134) if diagnostic.lines().any(lean_memory_abort) => return Some(MEMORY_LIMIT),
         Some(134) if diagnostic.lines().any(bad_alloc_abort) => {
             return Some("compiler aborted with std::bad_alloc (out of memory)");

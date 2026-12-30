@@ -951,12 +951,12 @@ pub(super) fn dispatch_plan(
     cfg: &ServiceConfig,
     control: &RenewControl,
 ) -> DispatchOutcome {
-    if plan.request() != request {
+    if plan.request() != request || control.cancelled() {
         return DispatchOutcome::env_fault(None);
     }
     match plan {
         Plan::Lean(p) if validate_lean_plan(&p, request, cfg) => {
-            execute_lean(&p, cfg, &control.cancel)
+            control.with_lease_watchdog(|cancel| execute_lean(&p, cfg, cancel))
         }
         Plan::Runner(p) => match validate_runner_plan(&p, request, cfg) {
             Some((program, job_json, parsed_job)) => {
@@ -969,7 +969,16 @@ pub(super) fn dispatch_plan(
                     cfg.runner_max_mem_bytes,
                     control,
                 );
-                DispatchOutcome::new(o, f, detail).with_metrics(started.elapsed(), None)
+                // Offline dry runs are valid Runner results, but cannot settle
+                // a service lease or produce a trusted receipt.
+                let result = if o == Outcome::NotRun {
+                    DispatchOutcome::env_fault(Some(
+                        "runner returned not_run without verifying the job".into(),
+                    ))
+                } else {
+                    DispatchOutcome::new(o, f, detail)
+                };
+                result.with_metrics(started.elapsed(), None)
             }
             None => DispatchOutcome::env_fault(Some("invalid runner plan or job_json".into())),
         },

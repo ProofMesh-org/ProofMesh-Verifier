@@ -87,7 +87,14 @@ pub(crate) fn execute(
         &SandboxPolicy::default(),
         &[],
     )
+    // Standalone probes expose only the shared execution-axis classes.
+    .unwrap_or_else(|TimedOut| ProbeOutcome::Failed {
+        class: ExecutionClass::ResourceLimit,
+        diagnostic: "probe exceeded its time budget".into(),
+    })
 }
+
+pub(crate) struct TimedOut;
 
 pub(crate) enum Audit<'a> {
     Strict(&'a [&'a str]),
@@ -371,12 +378,12 @@ pub(crate) fn execute_targets(
     lean_path: Option<&OsStr>,
     sandbox: &SandboxPolicy,
     ro_binds: &[&Path],
-) -> ProbeOutcome {
+) -> Result<ProbeOutcome, TimedOut> {
     let targets = match audit {
         Audit::Strict(names) => names,
         Audit::Template => &[],
     };
-    let fail = |class, diagnostic| ProbeOutcome::Failed { class, diagnostic };
+    let fail = |class, diagnostic| Ok(ProbeOutcome::Failed { class, diagnostic });
     if !probe.lean.is_absolute()
         || probe.memory_mb == 0
         || probe.threads == 0
@@ -474,7 +481,7 @@ pub(crate) fn execute_targets(
     let duplicate_version = version_measurements.next().is_some();
     let version_matches = expected_version
         .is_none_or(|expected| first_version == Some(expected) && !duplicate_version);
-    let verify_version_cli = |expected: &str| -> bool {
+    let verify_version_cli = |expected: &str| -> Result<bool, TimedOut> {
         let mut ver_cmd = Vec::new();
         if lake.is_some() {
             ver_cmd.extend([OsStr::new("env"), probe.lean.as_os_str()]);
@@ -485,7 +492,7 @@ pub(crate) fn execute_targets(
             .checked_sub(started.elapsed())
             .filter(|d| !d.is_zero())
         else {
-            return false;
+            return Err(TimedOut);
         };
         let ver_limits = Limits {
             timeout: remaining.min(std::time::Duration::from_secs(10)),
@@ -510,11 +517,16 @@ pub(crate) fn execute_targets(
                 sysroot: None,
             },
         ) else {
-            return false;
+            return Ok(false);
         };
-        matches!(out.termination, Termination::Exited(s) if s.success())
-            && String::from_utf8_lossy(&out.diagnostic)
-                .starts_with(&format!("Lean (version {expected},"))
+        if matches!(out.termination, Termination::TimedOut) {
+            return Err(TimedOut);
+        }
+        Ok(
+            matches!(out.termination, Termination::Exited(s) if s.success())
+                && String::from_utf8_lossy(&out.diagnostic)
+                    .starts_with(&format!("Lean (version {expected},")),
+        )
     };
     let wrong_compiler = || {
         fail(
@@ -524,16 +536,16 @@ pub(crate) fn execute_targets(
     };
     match output.termination {
         Termination::Cancelled => fail(ExecutionClass::Transport, "probe cancelled".into()),
-        Termination::TimedOut => fail(
-            ExecutionClass::ResourceLimit,
-            "probe exceeded its time budget".into(),
-        ),
+        Termination::TimedOut => Err(TimedOut),
         Termination::OutputLimit => fail(
             ExecutionClass::ResourceLimit,
             "probe exceeded its diagnostic budget".into(),
         ),
         Termination::Exited(status) if !status.success() => {
             if let Some(reason) = resource_failure(&status, &diagnostic) {
+                if reason == crate::probe_classify::TIME_LIMIT {
+                    return Err(TimedOut);
+                }
                 return fail(
                     ExecutionClass::ResourceLimit,
                     if diagnostic.is_empty() {
@@ -553,8 +565,11 @@ pub(crate) fn execute_targets(
             }
             let class = if status.code() == Some(1) && has_source_error(&diagnostic) {
                 if !version_matches {
-                    let verified_on_header_abort =
-                        first_version.is_none() && expected_version.is_some_and(verify_version_cli);
+                    let verified_on_header_abort = first_version.is_none()
+                        && expected_version
+                            .map(verify_version_cli)
+                            .transpose()?
+                            .unwrap_or(false);
                     if !verified_on_header_abort {
                         return wrong_compiler();
                     }
@@ -591,7 +606,7 @@ pub(crate) fn execute_targets(
                     .filter(|line| *line == "\"ProofMeshBenchmarkLeanStarted\" : String")
                     .count();
                 return if count == 1 {
-                    ProbeOutcome::Checked
+                    Ok(ProbeOutcome::Checked)
                 } else {
                     fail(
                         ExecutionClass::EnvFault,
@@ -605,7 +620,11 @@ pub(crate) fn execute_targets(
             }) {
                 return fail(ExecutionClass::LeanDiag, diagnostic);
             }
-            audit_axiom_reports(&diagnostic, targets, expected_version.is_some())
+            Ok(audit_axiom_reports(
+                &diagnostic,
+                targets,
+                expected_version.is_some(),
+            ))
         }
     }
 }

@@ -514,3 +514,102 @@ echo built > .lake/build/lib/lean/Fixture.olean
         fs::remove_file(root.join(marker)).unwrap();
     }
 }
+
+#[test]
+fn specialized_timeouts_requeue_while_memory_and_output_keep_resource_policy() {
+    use FailureClass::{ResourceLimit, Timeout};
+
+    for cap in ["lean4:axioms", "lean4:l2"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut local = setup_stub_lean_workspace(root);
+        local.timeout_secs = 1;
+        let toolkit = root.join("toolkit");
+        let script = |path: &Path, body: &str| {
+            fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        if cap == "lean4:l2" {
+            let lake = root.join("lake");
+            script(&lake, r#"shift; exec "$@""#);
+            local.lake = Some(lake);
+            script(&toolkit, "exit 0");
+        }
+        let source = "theorem Conjectures.Demo.Test : True := by trivial\n";
+        let mut request = sample_req(cap, source.as_bytes());
+        request.environment_id = "lean436".into();
+        let mut cfg = test_cfg(root.into(), Some(cap), Some("lean436"), None);
+        cfg.specialized = crate::service::lanes::Specialized::load(
+            Some(cap),
+            Some("lean436"),
+            Some(&local),
+            |key| {
+                let path = match key {
+                    "PM_VERIFY_TOOLKIT_BIN" => &toolkit,
+                    "PM_VERIFY_TOOLKIT_REPO" => root,
+                    _ => panic!("unexpected key {key}"),
+                };
+                Ok(Some(path.display().to_string()))
+            },
+        )
+        .unwrap();
+
+        let check = |expected| {
+            let plan = local.build_plan(RemoteLeanPayload {
+                request: request.clone(),
+                source: source.into(),
+                target_module: Some("Conjectures.Demo.Test".into()),
+                signatures: vec!["theorem Conjectures.Demo.Test : True".into()],
+                allowed_imports: Some(BTreeSet::new()),
+                required_modules: BTreeSet::new(),
+                allow_sorry: false,
+            });
+            let out = dispatch_plan(Plan::Lean(plan), &request, &cfg, &test_control());
+            assert_eq!(
+                (out.outcome, out.failure),
+                (Outcome::InfraFault, Some(expected)),
+                "{cap}"
+            );
+            if expected == Timeout {
+                let mut queue = QueueState::default();
+                queue.enqueue(request.clone()).unwrap();
+                let lease = queue.claim("worker-1", &[], 100, 120).unwrap().unwrap();
+                let receipt = Receipt::from_request_and_lease(
+                    &request,
+                    &lease,
+                    out.outcome,
+                    out.failure,
+                    false,
+                    out.detail,
+                );
+                let trust = TrustPolicy::with_trusted_executor("worker-1").unwrap();
+                let result = queue
+                    .complete_trusted_with_resource_retry(receipt, &trust, 101, false, |_| {
+                        ResourceRetry::Stop
+                    })
+                    .unwrap();
+                assert!(
+                    matches!(result, CompleteResult::Requeued { .. }),
+                    "{cap}: {result:?}"
+                );
+            }
+        };
+        let lock = hold_workspace_lock(root);
+        check(Timeout);
+        drop(lock);
+
+        for program in std::iter::once(&local.lean).chain(local.lake.as_ref().map(|_| &toolkit)) {
+            for (body, expected) in [
+                ("exec /bin/sleep 10", Timeout),
+                (
+                    "echo 'out of memory before time budget' >&2; exit 1",
+                    ResourceLimit,
+                ),
+                ("head -c 70000 /dev/zero", ResourceLimit),
+            ] {
+                script(program, body);
+                check(expected);
+            }
+        }
+    }
+}

@@ -62,6 +62,7 @@ fn toolkit_failure_never_falls_back_to_plain_l1() {
         v.limits.output_bytes = bytes;
         let result = v.preflight(&m, toolkit, &stop);
         assert_eq!(result.execution_class, Some(class));
+        assert_eq!(result.timed_out, mode == "busy");
         assert!(!result.ok && !result.compiler_checked && !result.counts_toward_job_outcome());
         let path = fs::read_to_string(dir.join("guard-called")).unwrap();
         assert!(!Path::new(path.trim()).exists());

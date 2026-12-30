@@ -40,12 +40,14 @@ fn executable(path: &Path) -> bool {
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-fn failure(class: ExecutionClass) -> ResultTuple {
+fn failure(class: ExecutionClass, diagnostic: &str) -> ResultTuple {
     match class {
         ExecutionClass::LeanDiag => (Outcome::Failed, Some(FailureClass::ProofRejected), None),
-        ExecutionClass::ResourceLimit => {
-            (Outcome::InfraFault, Some(FailureClass::ResourceLimit), None)
-        }
+        ExecutionClass::ResourceLimit => (
+            Outcome::InfraFault,
+            Some(failure_class_for_non_diag(Some(class), diagnostic)),
+            None,
+        ),
         ExecutionClass::EnvFault | ExecutionClass::Transport => UNAVAILABLE,
     }
 }
@@ -53,8 +55,13 @@ fn failure(class: ExecutionClass) -> ResultTuple {
 fn verdict(result: Verdict) -> ResultTuple {
     if result.ok && result.guard_ok && result.compiler_checked {
         PASSED
+    } else if result.timed_out {
+        (Outcome::InfraFault, Some(FailureClass::Timeout), None)
     } else {
-        failure(result.execution_class.unwrap_or(ExecutionClass::EnvFault))
+        failure(
+            result.execution_class.unwrap_or(ExecutionClass::EnvFault),
+            &result.diagnostic,
+        )
     }
 }
 
@@ -189,15 +196,7 @@ impl Specialized {
                 }
                 match verifier.build_bound_module(target, module.source.as_bytes(), stop) {
                     ProbeOutcome::Checked => PASSED,
-                    ProbeOutcome::Failed {
-                        class: class @ ExecutionClass::ResourceLimit,
-                        diagnostic,
-                    } => (
-                        Outcome::InfraFault,
-                        Some(failure_class_for_non_diag(Some(class), &diagnostic)),
-                        None,
-                    ),
-                    ProbeOutcome::Failed { class, .. } => failure(class),
+                    ProbeOutcome::Failed { class, diagnostic } => failure(class, &diagnostic),
                 }
             }
             LeanLane::Certificate => {
@@ -222,7 +221,7 @@ impl Specialized {
                         None,
                         Some(format!("sha256:{}", artifact.sha256)),
                     ),
-                    Err(class) => failure(class),
+                    Err(class) => failure(class, ""),
                 }
             }
             LeanLane::Closure => UNAVAILABLE,

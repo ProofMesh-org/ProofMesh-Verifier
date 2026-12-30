@@ -43,6 +43,7 @@ pub(crate) enum Resolution {
     /// returned invalid/unusable output; stop verification fail-closed.
     EnvFault(String),
     Cancelled,
+    TimedOut,
     ResourceLimit(&'static str),
 }
 
@@ -174,7 +175,7 @@ pub(crate) fn resolve(
         return Resolution::Cancelled;
     }
     if limits.timeout.is_zero() {
-        return Resolution::ResourceLimit("verification deadline exceeded");
+        return Resolution::TimedOut;
     }
     if limits.output_bytes == 0 {
         return Resolution::ResourceLimit("verification diagnostic budget exceeded");
@@ -220,7 +221,7 @@ pub(crate) fn resolve(
 
     match out.termination {
         Termination::Cancelled => Resolution::Cancelled,
-        Termination::TimedOut => Resolution::ResourceLimit("verification deadline exceeded"),
+        Termination::TimedOut => Resolution::TimedOut,
         Termination::OutputLimit => {
             if limits.output_bytes < MAX_PRINTENV_OUTPUT_BYTES {
                 Resolution::ResourceLimit("verification diagnostic budget exceeded")

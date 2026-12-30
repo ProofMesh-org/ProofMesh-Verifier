@@ -22,6 +22,12 @@ pub(crate) fn valid_target(name: &str) -> bool {
         && parts.next().is_none()
         && name.len() <= 512
 }
+
+pub(crate) enum ToolkitError {
+    TimedOut,
+    Failed(ExecutionClass),
+}
+
 impl Toolkit<'_> {
     pub(crate) fn check(
         &self,
@@ -30,14 +36,15 @@ impl Toolkit<'_> {
         mut limits: Limits,
         sandbox: &SandboxPolicy,
         stop: &AtomicBool,
-    ) -> Result<usize, ExecutionClass> {
+    ) -> Result<usize, ToolkitError> {
+        use ToolkitError::{Failed, TimedOut};
         if !valid_target(target)
             || !self.executable.is_absolute()
             || !self.executable.is_file()
             || !self.repository.is_absolute()
             || !self.repository.is_dir()
         {
-            return Err(EnvFault);
+            return Err(Failed(EnvFault));
         }
         let imports = module
             .allowed_imports
@@ -47,7 +54,7 @@ impl Toolkit<'_> {
         if imports.len() > crate::guard::MAX_COMMUNITY_IMPORTS
             || imports.iter().any(|s| !valid_target(s))
         {
-            return Err(EnvFault);
+            return Err(Failed(EnvFault));
         }
         let imports = imports
             .iter()
@@ -55,9 +62,9 @@ impl Toolkit<'_> {
             .collect::<Vec<_>>()
             .join(",");
         let relative = format!("lean/{}.lean", target.replace('.', "/"));
-        let tmp = tempfile::tempdir().map_err(|_| EnvFault)?;
+        let tmp = tempfile::tempdir().map_err(|_| Failed(EnvFault))?;
         let path = tmp.path().join("Proof.lean");
-        fs::write(&path, module.source).map_err(|_| EnvFault)?;
+        fs::write(&path, module.source).map_err(|_| Failed(EnvFault))?;
         let args = [
             path.as_os_str(),
             OsStr::new("--repo"),
@@ -71,7 +78,7 @@ impl Toolkit<'_> {
         ];
         limits.timeout = limits.timeout.min(Duration::from_secs(120));
         if limits.timeout.is_zero() {
-            return Err(ResourceLimit);
+            return Err(TimedOut);
         }
         let out = crate::run_with_options(
             self.executable,
@@ -87,12 +94,23 @@ impl Toolkit<'_> {
             },
             stop,
         )
-        .map_err(|_| EnvFault)?;
+        .map_err(|_| Failed(EnvFault))?;
         match out.termination {
-            Termination::Cancelled => Err(Transport),
-            Termination::TimedOut | Termination::OutputLimit => Err(ResourceLimit),
+            Termination::Cancelled => Err(Failed(Transport)),
+            Termination::TimedOut => Err(TimedOut),
+            Termination::OutputLimit => Err(Failed(ResourceLimit)),
             Termination::Exited(status) if status.success() => Ok(out.diagnostic.len()),
-            _ => Err(EnvFault),
+            Termination::Exited(status) => {
+                let reason = crate::probe::resource_failure(
+                    &status,
+                    &String::from_utf8_lossy(&out.diagnostic),
+                );
+                match reason {
+                    Some(crate::probe_classify::TIME_LIMIT) => Err(TimedOut),
+                    Some(_) => Err(Failed(ResourceLimit)),
+                    None => Err(Failed(EnvFault)),
+                }
+            }
         }
     }
 }

@@ -1583,6 +1583,32 @@ impl RenewControl {
         Instant::now() >= *deadline
     }
 
+    // Lean, Lake and workspace locks poll only the executor cancellation flag.
+    // Follow the same confirmed deadline as Runner even if renewal is blocked
+    // in HTTP or logging. Dropping the sender wakes the watchdog on scope exit.
+    fn with_lease_watchdog<T>(&self, run: impl FnOnce(&AtomicBool) -> T) -> T {
+        thread::scope(|scope| {
+            let (_done, finished) = mpsc::channel::<()>();
+            scope.spawn(move || loop {
+                let remaining = {
+                    let deadline = self.deadline.lock().unwrap();
+                    deadline.saturating_duration_since(Instant::now())
+                };
+                if remaining.is_zero() {
+                    self.cancel.store(true, Ordering::Release);
+                    return;
+                }
+                if !matches!(
+                    finished.recv_timeout(remaining.min(SHUTDOWN_POLL_STEP)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    return;
+                }
+            });
+            run(&self.cancel)
+        })
+    }
+
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire) || self.expired()
     }
@@ -1716,7 +1742,7 @@ fn spawn_lease_renewer(
                 }
                 match outcome {
                     Ok(fresh) => {
-                        // Serialize confirmation with the Runner's expiry check.
+                        // Serialize confirmation with local expiry checks.
                         // Never hold this lock while doing HTTP, logging or file I/O.
                         {
                             let mut confirmed = control.deadline.lock().unwrap();
@@ -1933,8 +1959,10 @@ fn fetch_remote_lean_payload(
             .take(MAX_REMOTE_PAYLOAD_BYTES + 1)
             .read_to_end(&mut raw)
             .is_err()
-            || raw.len() as u64 > MAX_REMOTE_PAYLOAD_BYTES
         {
+            return RemotePayloadRaw::Error(ServiceError::Transport);
+        }
+        if raw.len() as u64 > MAX_REMOTE_PAYLOAD_BYTES {
             return RemotePayloadRaw::MissingOrInvalid;
         }
         match serde_json::from_slice::<RemoteLeanPayload>(&raw) {
@@ -2001,8 +2029,10 @@ fn fetch_remote_runner_payload(
             .take(MAX_REMOTE_RUNNER_PAYLOAD_BYTES + 1)
             .read_to_end(&mut raw)
             .is_err()
-            || raw.len() as u64 > MAX_REMOTE_RUNNER_PAYLOAD_BYTES
         {
+            return RemoteRunnerRaw::Error(ServiceError::Transport);
+        }
+        if raw.len() as u64 > MAX_REMOTE_RUNNER_PAYLOAD_BYTES {
             return RemoteRunnerRaw::MissingOrInvalid;
         }
         match serde_json::from_slice::<RemoteRunnerPayload>(&raw) {
@@ -2533,19 +2563,27 @@ fn tick_with_retry(
         }
     };
 
-    if let Some(err) = fetch_error {
-        stop_job_background(&control, &mut renewer, &mut keepalive);
-        if !matches!(err, ServiceError::Unauthorized | ServiceError::Config(_))
-            && shutdown.phase() != ShutdownPhase::Running
-        {
-            eprintln!(
-                "verifier service warning: payload fetch aborted or outcome unknown during drain (request_id={}, lease_id={}): {err}; letting lease protocol reclaim",
-                lease.request_id, lease.lease_id
-            );
-            return Ok(TickOutcome::Stopped);
+    // A failed transfer says nothing about local modules or the Runner.
+    // Return the unstarted lease through the normal temporary decline path.
+    let payload_ready = match fetch_error {
+        None => Ok(()),
+        Some(ServiceError::Transport) if negotiated_decline => {
+            Err((false, "payload transfer failed"))
         }
-        return Err(err);
-    }
+        Some(err) => {
+            stop_job_background(&control, &mut renewer, &mut keepalive);
+            if !matches!(err, ServiceError::Unauthorized | ServiceError::Config(_))
+                && shutdown.phase() != ShutdownPhase::Running
+            {
+                eprintln!(
+                    "verifier service warning: payload fetch aborted or outcome unknown during drain (request_id={}, lease_id={}): {err}; letting lease protocol reclaim",
+                    lease.request_id, lease.lease_id
+                );
+                return Ok(TickOutcome::Stopped);
+            }
+            return Err(err);
+        }
+    };
     if shutdown.phase() != ShutdownPhase::Running
         && (negotiated_decline || shutdown.phase() == ShutdownPhase::ForceStop)
     {
@@ -2558,8 +2596,8 @@ fn tick_with_retry(
     }
     // The claim may have waited longer than a sampling interval. Even a
     // missing plan must not produce a health fault while admission is frozen.
-    let admission = current_capacity(cfg)
-        .map_err(|why| (false, why))
+    let admission = payload_ready
+        .and_then(|()| current_capacity(cfg).map_err(|why| (false, why)))
         .and_then(|fresh| {
             if control.cancelled() {
                 return Err((false, "cancelled before execution"));
@@ -2700,7 +2738,7 @@ fn tick_with_retry(
     }
     drop(reservation);
 
-    // The Runner may have observed expiry before a blocked renewer did.
+    // Dispatch may have observed expiry before a blocked renewer did.
     if control.expired() {
         stop_job_background(&control, &mut renewer, &mut keepalive);
         return Err(ServiceError::LeaseLost);

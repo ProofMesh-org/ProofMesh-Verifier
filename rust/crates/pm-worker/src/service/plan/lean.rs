@@ -10,7 +10,17 @@ pub(in crate::service) fn failure_class_for_non_diag(
         // a future caller reaches this non-diagnostic fallback.
         Some(ExecutionClass::LeanDiag) => FailureClass::ProofRejected,
         Some(ExecutionClass::ResourceLimit) => {
-            if diagnostic.contains("time budget") || diagnostic.contains("deadline exceeded") {
+            // Only executor-generated timeout messages count. Compiler output
+            // from an OOM may itself quote words such as "time budget".
+            if matches!(
+                diagnostic,
+                "workspace lock deadline exceeded"
+                    | "module build deadline exceeded"
+                    | "verification deadline exceeded"
+                    | "probe exceeded its time budget"
+                    | "compiler process exceeded its sandbox time budget"
+                    | "time budget exceeded"
+            ) {
                 FailureClass::Timeout
             } else {
                 FailureClass::ResourceLimit
