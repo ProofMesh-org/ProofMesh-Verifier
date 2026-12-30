@@ -1,12 +1,15 @@
-use super::protocol::{BaselinePin, VerifyRequest};
+use super::protocol::{BaselinePin, ResponseStatus, VerifyRequest};
 use super::supervisor::{DispatchResult, SessionKey};
 use super::{evaluate_prewarm_response, strip_exact_prewarm_imports, PrewarmPool};
 use crate::probe::{insert_frozen_bindings, valid_declaration, Audit};
+use crate::probe_classify::{resource_failure_code, TIME_LIMIT};
 use crate::{LeanProbe, Limits, ProbeOutcome, SandboxPolicy};
 use pm_verifier_domain::ExecutionClass;
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::sync::atomic::AtomicBool;
+
+type PrewarmExecution = Result<(ProbeOutcome, Option<u64>), (crate::probe::TimedOut, Option<u64>)>;
 
 impl PrewarmPool {
     #[allow(clippy::too_many_arguments)]
@@ -21,7 +24,7 @@ impl PrewarmPool {
         frozen_checks: &[(&str, String)],
         lean_path: Option<&OsStr>,
         sandbox: &SandboxPolicy,
-    ) -> Option<(ProbeOutcome, Option<u64>)> {
+    ) -> Option<PrewarmExecution> {
         let targets = match audit {
             Audit::Strict(names) => names,
             Audit::Template => &[],
@@ -32,13 +35,13 @@ impl PrewarmPool {
             || (matches!(audit, Audit::Strict(_)) && targets.is_empty())
             || targets.iter().any(|name| !valid_declaration(name))
         {
-            return Some((
+            return Some(Ok((
                 ProbeOutcome::Failed {
                     class: ExecutionClass::EnvFault,
                     diagnostic: "invalid probe configuration".into(),
                 },
                 None,
-            ));
+            )));
         }
 
         // Never downgrade a caller that requested Bubblewrap isolation: keep
@@ -121,35 +124,35 @@ impl PrewarmPool {
             limits.timeout,
             cancelled,
         ) {
-            DispatchResult::Cancelled => Some((
+            DispatchResult::Cancelled => Some(Ok((
                 ProbeOutcome::Failed {
                     class: ExecutionClass::Transport,
                     diagnostic: "probe cancelled".into(),
                 },
                 None,
-            )),
-            DispatchResult::TimedOut => Some((
-                ProbeOutcome::Failed {
-                    class: ExecutionClass::ResourceLimit,
-                    diagnostic: "probe exceeded its time budget".into(),
-                },
-                None,
-            )),
+            ))),
+            DispatchResult::TimedOut => Some(Err((crate::probe::TimedOut, None))),
             DispatchResult::FallbackToCold(reason) => {
                 if self.config().fallback_to_cold {
                     None
                 } else {
-                    Some((
+                    Some(Ok((
                         ProbeOutcome::Failed {
                             class: ExecutionClass::EnvFault,
                             diagnostic: reason,
                         },
                         None,
-                    ))
+                    )))
                 }
             }
             DispatchResult::Response(resp) => {
                 let peak_rss = resp.peak_rss_kb;
+                if resp.status == ResponseStatus::TimedOut
+                    || resource_failure_code(resp.effective_exit_code(), &resp.diagnostic)
+                        == Some(TIME_LIMIT)
+                {
+                    return Some(Err((crate::probe::TimedOut, peak_rss)));
+                }
                 let outcome = evaluate_prewarm_response(
                     &resp,
                     expected_version,
@@ -158,7 +161,7 @@ impl PrewarmPool {
                     injected_lines,
                     limits.output_bytes,
                 );
-                Some((outcome, peak_rss))
+                Some(Ok((outcome, peak_rss)))
             }
         }
     }

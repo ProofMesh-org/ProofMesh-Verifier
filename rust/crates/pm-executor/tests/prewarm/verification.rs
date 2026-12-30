@@ -174,3 +174,92 @@ pub(super) fn check_bubblewrap_bypass() {
     );
     assert_eq!(pool.stats().cold_fallbacks, 1);
 }
+
+pub(super) fn check_timeout_classification_and_peak_rss_parity() {
+    let fx = WorkspaceFixture::create("timeout-parity");
+    let terminated = Arc::new(AtomicUsize::new(0));
+    let replies = Arc::new(Mutex::new(VecDeque::from([
+        Err(SessionError::TimedOut),
+        Ok(VerifyResponse {
+            request_id: 0,
+            status: ResponseStatus::TimedOut,
+            exit_code: None,
+            signal: None,
+            diagnostic: "supervisor timeout output".into(),
+            elapsed_ms: 100,
+            peak_rss_kb: Some(41_000),
+            child_isolated: true,
+        }),
+        Ok(VerifyResponse {
+            request_id: 0,
+            status: ResponseStatus::Exited,
+            exit_code: Some(124),
+            signal: None,
+            diagnostic: "compiler emitted output before timeout".into(),
+            elapsed_ms: 100,
+            peak_rss_kb: Some(42_000),
+            child_isolated: true,
+        }),
+        Ok(VerifyResponse {
+            request_id: 0,
+            status: ResponseStatus::Exited,
+            exit_code: Some(143),
+            signal: None,
+            diagnostic: "compiler emitted output before SIGTERM timeout".into(),
+            elapsed_ms: 100,
+            peak_rss_kb: Some(43_000),
+            child_isolated: true,
+        }),
+    ])));
+    let factory = ScriptedFactory {
+        banners: Mutex::new(VecDeque::from([
+            Ok(fx.ready_banner(6001, 1)),
+            Ok(fx.ready_banner(6002, 1)),
+            Ok(fx.ready_banner(6003, 1)),
+            Ok(fx.ready_banner(6004, 1)),
+        ])),
+        replies,
+        seen_sources: Arc::new(Mutex::new(Vec::new())),
+        spawns: Arc::new(AtomicUsize::new(0)),
+        terminated: Arc::clone(&terminated),
+    };
+    let pool = PrewarmPool::with_factory(base_config(false, 100), Box::new(factory)).unwrap();
+    let verifier = fx.verifier();
+    let allowed = BTreeSet::from(["Mathlib".to_owned()]);
+    let stop = AtomicBool::new(false);
+    let module = Module {
+        source: "import Mathlib\ntheorem demo : 1 + 1 = 2 := by decide\n",
+        signatures: &["theorem demo : 1 + 1 = 2"],
+        allowed_imports: &allowed,
+        target_module: None,
+    };
+
+    let assert_timeout = |verdict: &pm_executor::verification::Verdict, peak_rss_kb| {
+        assert!(verdict.timed_out, "expected timeout verdict: {verdict:?}");
+        assert_eq!(
+            verdict.execution_class,
+            Some(ExecutionClass::ResourceLimit),
+            "expected resource-limit timeout: {verdict:?}"
+        );
+        assert_eq!(verdict.peak_rss_kb, peak_rss_kb);
+        assert_eq!(verdict.diagnostic, "probe exceeded its time budget");
+        assert_eq!(verdict.lean_error_digest, "probe exceeded its time budget");
+    };
+
+    assert_timeout(&verifier.verify_with_prewarm(&module, &pool, &stop), None);
+    assert_timeout(
+        &verifier.verify_with_prewarm(&module, &pool, &stop),
+        Some(41_000),
+    );
+    assert_timeout(
+        &verifier.verify_with_prewarm(&module, &pool, &stop),
+        Some(42_000),
+    );
+    assert_timeout(
+        &verifier.verify_with_prewarm(&module, &pool, &stop),
+        Some(43_000),
+    );
+
+    pool.shutdown();
+    assert_eq!(terminated.load(Ordering::SeqCst), 3);
+}

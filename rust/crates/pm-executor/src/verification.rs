@@ -600,9 +600,13 @@ impl Verifier<'_> {
             _ => None,
         };
         let result = match prewarm_outcome {
-            Some((outcome, peak_rss_kb)) => {
+            Some(Ok((outcome, peak_rss_kb))) => {
                 crate::record_thread_peak_rss_kb(peak_rss_kb);
                 outcome
+            }
+            Some(Err((_timed_out, peak_rss_kb))) => {
+                crate::record_thread_peak_rss_kb(peak_rss_kb);
+                return timeout("probe exceeded its time budget");
             }
             None => {
                 if stop.load(Ordering::Acquire) {

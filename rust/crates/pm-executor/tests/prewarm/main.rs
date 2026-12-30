@@ -52,6 +52,11 @@ fn bubblewrap_policy_bypasses_prewarm_and_never_spawns_supervisor() {
 }
 
 #[test]
+fn prewarm_timeout_paths_match_cold_timeout_verdict_and_preserve_peak_rss() {
+    verification::check_timeout_classification_and_peak_rss_parity();
+}
+
+#[test]
 fn protocol_timed_out_and_cancelled_responses_recycle_parent() {
     pool::check_timeout_and_cancellation_recycling();
 }
