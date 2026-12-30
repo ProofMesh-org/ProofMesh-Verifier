@@ -17,10 +17,13 @@
 
 mod ack;
 mod decline;
+mod error;
 mod index;
+mod job;
 mod lease;
 mod lock;
 mod recovery;
+mod results;
 mod retention;
 mod settlement;
 mod snapshot;
@@ -30,12 +33,17 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+pub use error::QueueError;
+pub use job::{AttemptRecord, JobRecord, JobState, ResourceLimitContext, ResourceRetry};
+pub use results::{CompleteResult, EnqueueResult, JobStatusView, ReapSummary};
+
 use crate::protocol::{
-    is_valid_identifier, parse_lease_id_seq, ExecutionLease, FailureClass, Outcome, ProtocolError,
-    Receipt, Request, DEFAULT_MAX_ATTEMPTS, MAX_ATTEMPTS_LIMIT, MAX_DETAIL_LEN,
-    MAX_QUEUE_FILE_BYTES, MAX_QUEUE_JOBS, MAX_QUEUE_RECEIPTS, SCHEMA_VERSION,
+    is_valid_identifier, parse_lease_id_seq, ExecutionLease, FailureClass, Outcome, Receipt,
+    Request, DEFAULT_MAX_ATTEMPTS, MAX_ATTEMPTS_LIMIT, MAX_DETAIL_LEN, MAX_QUEUE_FILE_BYTES,
+    MAX_QUEUE_JOBS, MAX_QUEUE_RECEIPTS, SCHEMA_VERSION,
 };
 use decline::Decline;
+use job::{ResourceLease, LEASE_EXPIRED};
 use lock::FileLockGuard;
 use recovery::Dispatch;
 use serde::{Deserialize, Serialize};
@@ -48,82 +56,6 @@ use std::time::Duration;
 
 /// Retained for callers of the legacy stale lock API. Kernel locks do not age.
 pub const DEFAULT_STALE_LOCK_AGE: Duration = Duration::from_secs(30);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum QueueError {
-    Protocol(String),
-    InvalidTtl,
-    InvalidMaxAttempts(u32),
-    MaxAttemptsMismatch { existing: u32, requested: u32 },
-    TimeOverflow,
-    CounterOverflow(&'static str),
-    ClockRollback { last: u64, provided: u64 },
-    CapacityExceeded(&'static str),
-    RequestConflict(String),
-    UnknownJob(String),
-    BindingMismatch(String),
-    StaleLease(String),
-    ReceiptConflict(String),
-    UntrustedVerdict(String),
-    CorruptState(String),
-    LockTimeout(String),
-    Io(String),
-}
-
-impl fmt::Display for QueueError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Protocol(msg) => write!(f, "protocol error: {msg}"),
-            Self::InvalidTtl => write!(f, "lease_ttl must be > 0"),
-            Self::InvalidMaxAttempts(n) => write!(
-                f,
-                "max_attempts must be in 1..={MAX_ATTEMPTS_LIMIT}, got {n}"
-            ),
-            Self::MaxAttemptsMismatch {
-                existing,
-                requested,
-            } => write!(
-                f,
-                "queue max_attempts mismatch: existing={existing}, requested={requested}"
-            ),
-            Self::TimeOverflow => write!(f, "lease expiry timestamp overflow"),
-            Self::CounterOverflow(name) => write!(f, "monotonic counter overflow: {name}"),
-            Self::ClockRollback { last, provided } => {
-                write!(
-                    f,
-                    "clock rollback rejected: last={last}, provided={provided}"
-                )
-            }
-            Self::CapacityExceeded(kind) => write!(f, "queue capacity exceeded for {kind}"),
-            Self::RequestConflict(id) => {
-                write!(
-                    f,
-                    "request_id '{id}' already exists with different bindings"
-                )
-            }
-            Self::UnknownJob(id) => write!(f, "unknown request_id '{id}'"),
-            Self::BindingMismatch(id) => {
-                write!(f, "receipt bindings do not match request '{id}'")
-            }
-            Self::StaleLease(msg) => write!(f, "stale or mismatched lease: {msg}"),
-            Self::ReceiptConflict(id) => {
-                write!(f, "conflicting receipt already recorded for '{id}'")
-            }
-            Self::UntrustedVerdict(msg) => write!(f, "untrusted verdict rejected: {msg}"),
-            Self::CorruptState(msg) => write!(f, "corrupt persisted queue state: {msg}"),
-            Self::LockTimeout(msg) => write!(f, "timed out acquiring queue lock: {msg}"),
-            Self::Io(msg) => write!(f, "queue I/O error: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for QueueError {}
-
-impl From<ProtocolError> for QueueError {
-    fn from(err: ProtocolError) -> Self {
-        Self::Protocol(err.message)
-    }
-}
 
 /// Process-local trust boundary. Never serialized to disk.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -154,185 +86,6 @@ impl TrustPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum JobState {
-    Queued,
-    Leased,
-    Completed,
-    Exhausted,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AttemptRecord {
-    pub attempt: u32,
-    pub epoch: u64,
-    pub lease_id: String,
-    pub worker_id: String,
-    pub outcome: Outcome,
-    #[serde(default)]
-    pub failure_class: Option<FailureClass>,
-    #[serde(default)]
-    pub detail: Option<String>,
-    /// Legacy workers did not distinguish module outages from source faults.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub retry_same_worker: bool,
-    pub recorded_at: u64,
-    /// Scheduling observations only. Older snapshot readers reject unknown fields.
-    #[serde(skip)]
-    pub resource_limit: Option<ResourceLimitContext>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResourceLimitContext {
-    pub retry: ResourceRetry,
-    pub worker_mem_mib: Option<u64>,
-    pub peak_rss_kb: Option<u64>,
-    pub config_id: Option<String>,
-}
-
-/// Live placement decision for the next Trusted attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResourceRetry {
-    Stop,
-    Recover,
-    Escalate,
-}
-
-// Recovery writes this small sentinel inline, even when diagnostics are externalized.
-const LEASE_EXPIRED: &str = "lease_expired";
-
-impl AttemptRecord {
-    pub fn was_resource_limit(&self) -> bool {
-        self.outcome == Outcome::InfraFault
-            && self.failure_class == Some(FailureClass::ResourceLimit)
-    }
-
-    fn was_execution_timeout(&self) -> bool {
-        self.outcome == Outcome::InfraFault
-            && self.failure_class == Some(FailureClass::Timeout)
-            && self.detail.as_deref() != Some(LEASE_EXPIRED)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResourceLease {
-    // Valid only on the live in-process snapshot. Never persist operation IDs.
-    #[serde(skip)]
-    ack: Option<[u8; 32]>,
-    // Capture the grant, not a later heartbeat or replacement configuration.
-    #[serde(skip)]
-    worker_mem_mib: Option<u64>,
-    config_id: String,
-    started: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct JobRecord {
-    pub enqueue_seq: u64,
-    pub request: Request,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub required_modules: BTreeSet<String>,
-    /// Validated Runner limit. Absent for Lean, offline and legacy jobs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runner_cpu_millis: Option<u64>,
-    /// Raw Runner limit in MiB. VM headroom depends on the selected worker.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runner_mem_mib: Option<u64>,
-    pub state: JobState,
-    pub attempts: u32,
-    #[serde(default)]
-    pub active_lease: Option<ExecutionLease>,
-    #[serde(default)]
-    pub attempt_history: Vec<AttemptRecord>,
-    /// Opaque lease ID -> SHA-256 of the exact UTF-8 diagnostic. Status and
-    /// replay hydrate these on demand. Empty for legacy inline records.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    diagnostics: BTreeMap<String, String>,
-    #[serde(skip)]
-    storage: snapshot::Storage,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    resource: Option<ResourceLease>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    declines: BTreeMap<String, Decline>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    dispatch: Option<Dispatch>,
-}
-
-impl JobRecord {
-    /// Bind limits from the validated, digest-matched Runner payload.
-    /// Returns whether a legacy or newly admitted record needs persisting.
-    pub fn bind_runner_limits(
-        &mut self,
-        job: &crate::runner::ParsedRunnerJob,
-    ) -> Result<bool, QueueError> {
-        let cpu = job.cpu_millis();
-        let mem = job.max_memory_mb;
-        if self.runner_cpu_millis.is_some_and(|v| v != cpu)
-            || self.runner_mem_mib.is_some_and(|v| v != mem)
-        {
-            return Err(QueueError::CorruptState(format!(
-                "runner limits disagree with sidecar for '{}'",
-                self.request.request_id
-            )));
-        }
-        let changed = self.runner_cpu_millis.is_none() || self.runner_mem_mib.is_none();
-        self.runner_cpu_millis = Some(cpu);
-        self.runner_mem_mib = Some(mem);
-        Ok(changed)
-    }
-
-    /// Original server dispatch deadline, preserved across retries and replays.
-    pub fn dispatch_deadline(&self) -> Option<u64> {
-        match self.dispatch {
-            Some(Dispatch::Deadline(t)) => Some(t),
-            _ => None,
-        }
-    }
-
-    fn settled_at(&self) -> Option<u64> {
-        match self.state {
-            JobState::Queued | JobState::Leased => None,
-            JobState::Completed | JobState::Exhausted => Some(
-                self.dispatch_timeout_at()
-                    .unwrap_or_else(|| self.attempt_history.last().map_or(0, |a| a.recorded_at)),
-            ),
-        }
-    }
-
-    pub fn resource_mem_mib(&self) -> Option<u64> {
-        self.resource.as_ref()?.worker_mem_mib
-    }
-
-    pub fn resource_config_id(&self) -> Option<&str> {
-        self.resource.as_ref().map(|lease| lease.config_id.as_str())
-    }
-
-    /// An unversioned retry cannot establish that an incompatible configuration changed.
-    pub fn resource_eligible(&self, worker: &str, config: Option<&str>, now: u64) -> bool {
-        self.declines
-            .get(worker)
-            .is_none_or(|d| d.eligible(config, now))
-    }
-
-    fn active_resource(
-        &mut self,
-        lease_id: &str,
-        worker: &str,
-        now: u64,
-    ) -> Result<&mut ResourceLease, QueueError> {
-        let stale = || QueueError::StaleLease(lease_id.into());
-        let lease = self.active_lease.as_ref().ok_or_else(stale)?;
-        if lease.lease_id != lease_id || lease.worker_id != worker || lease.expires_at <= now {
-            return Err(stale());
-        }
-        self.resource.as_mut().ok_or_else(stale)
-    }
-}
-
 /// On-disk state of the verification queue. Contains zero trust configuration
 /// and zero PM domain state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,57 +101,6 @@ pub struct QueueState {
     /// Snapshot metadata. Use [`QueueState::status`] for complete diagnostics
     /// when reading a durable queue with externalized attempt details.
     pub receipts: BTreeMap<String, Receipt>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum EnqueueResult {
-    Enqueued {
-        request_id: String,
-        enqueue_seq: u64,
-    },
-    Replayed {
-        request_id: String,
-        enqueue_seq: u64,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ReapSummary {
-    pub requeued: Vec<String>,
-    pub exhausted: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum CompleteResult {
-    Completed {
-        receipt: Receipt,
-    },
-    Replayed {
-        receipt: Receipt,
-    },
-    Requeued {
-        request_id: String,
-        attempt: u32,
-        remaining_attempts: u32,
-        failure_class: Option<FailureClass>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct JobStatusView {
-    pub request: Request,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub required_modules: BTreeSet<String>,
-    pub state: JobState,
-    pub attempts: u32,
-    pub max_attempts: u32,
-    pub active_lease: Option<ExecutionLease>,
-    pub attempt_history: Vec<AttemptRecord>,
-    pub receipt: Option<Receipt>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dispatch_timeout_at: Option<u64>,
 }
 
 impl QueueState {
