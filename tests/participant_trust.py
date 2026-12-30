@@ -28,7 +28,6 @@ def port():
 def post(addr, path, token, payload=None, expected=200):
     req = Request(addr + path, json.dumps(payload or {}).encode(), {
         "Authorization": "Bearer " + token, "Content-Type": "application/json",
-        "X-PM-Draft-Capabilities": "client-memory-mb",
     })
     try:
         with urlopen(req, timeout=20) as resp:
@@ -68,20 +67,15 @@ def start(binary, addr, **env):
     raise TimeoutError(binary)
 
 
-def legacy_probe_receipt(token):
-    # A pre-capacity worker binds the plan before claiming its probe.
-    plan = post(worker_url, "/v1/draft/plan", token)[0]
+def probe_receipt(token):
     bound = post(worker_url, "/v1/claim", token)[0]
-    assert bound["request"] == plan["request"]
-    assert plan["request"]["project_id"] == "probe"
+    assert bound["request"]["project_id"] == "probe"
     lease = bound["lease"]
-    assert lease["worker_id"] == hashlib.sha256(token.encode()).hexdigest()
-    return dict(plan["request"], **{k: lease[k] for k in ("worker_id", "lease_id", "epoch", "attempt")})
+    assert lease["worker_id"] == post(worker_url, "/v1/draft/enroll", token)[0]["worker_alias"]
+    return dict(bound["request"], **{k: lease[k] for k in ("worker_id", "lease_id", "epoch", "attempt")})
 
 
-def run_plan():
-    # Native Workers claim and fetch data directly. The explicit legacy
-    # draft/plan + claim flows below still exercise the compatibility adapter.
+def run_worker():
     alias = post(worker_url, "/v1/draft/enroll", pat)[0]["worker_alias"]
     manifest = hashlib.sha256((workspace / "lake-manifest.json").read_bytes()).hexdigest()
     revision = workspace / ".proofmesh-revision"
@@ -100,8 +94,8 @@ if __name__ == "__main__":
     bins, lean, workspace = [Path(arg).resolve() for arg in sys.argv[1:]]
     pat = "pmt_" + secrets.token_hex(32)
     peer = "pmt_" + secrets.token_hex(32)
-    legacy = "pmt_" + secrets.token_hex(32)
-    members = {"Bearer " + pat: "alice", "Bearer " + peer: "bob", "Bearer " + legacy: "carol"}
+    third = "pmt_" + secrets.token_hex(32)
+    members = {"Bearer " + pat: "alice", "Bearer " + peer: "bob", "Bearer " + third: "carol"}
     submit, executor, signing, quarantine = [secrets.token_hex(32) for _ in range(4)]
     internal_url = f"http://127.0.0.1:{port()}"
     worker_url = f"http://127.0.0.1:{port()}"
@@ -123,13 +117,15 @@ if __name__ == "__main__":
                   PM_VERIFY_WORKER_ID="queue",
                   PM_VERIFY_CAPABILITY="lean4:l1",
                   PM_VERIFY_ENVIRONMENT="lean436",
+                  PM_VERIFY_ENABLE_DRAFT_COMPAT="0",
                   PM_VERIFY_CANARY_INTERVAL="0")
-            probe = legacy_probe_receipt(legacy)
-            post(worker_url, "/v1/complete", legacy, dict(probe, outcome="passed", trusted=True))
+            post(worker_url, "/v1/draft/plan", pat, expected=404)
+            probe = probe_receipt(third)
+            post(worker_url, "/v1/complete", third, dict(probe, outcome="passed", trusted=True))
             enroll_native = post(worker_url, "/v1/enroll", pat)[0]
             worker_id = post(worker_url, "/v1/draft/enroll", pat)[0]["worker_id"]
-            assert enroll_native["worker_id"] == worker_id
-            run_plan()
+            assert enroll_native["worker_id"] == worker_id == hashlib.sha256(pat.encode()).hexdigest()
+            run_worker()
             assert post(worker_url, "/v1/draft/enroll", pat)[0]["ready"]
             print("draft probe passed")
             source = "theorem participant_example : True := by trivial\n"
@@ -138,19 +134,24 @@ if __name__ == "__main__":
                        request_id="one", environment_id="lean436", capability="lean4:l1",
                        content_sha256=hashlib.sha256(source.encode()).hexdigest())
             payload = dict(request=job, source=source, signatures=["theorem participant_example : True"])
+            draft = dict(job, capability="lean4:l1-draft", request_id="draft", delivery_id="draft")
+            post(internal_url, "/v1/enqueue-lean", submit, dict(payload, request=draft))
+            run_worker()
+            result = post(internal_url, "/v1/status", submit, {"request_id": "draft"})[0]
+            assert result["draft_result"]["outcome"] == "passed"
+            assert result["draft_result"]["trusted"] is False and result["signed"] is None
+            print("unsigned draft L1 passed")
             post(internal_url, "/v1/enqueue-lean", submit, payload)
-            post(worker_url, "/v1/draft/plan", legacy, expected=204)
-            post(worker_url, "/v1/draft/plan", pat, expected=409)
+            assert post(worker_url, "/v1/claim", third)[0] is None
             assert post(worker_url, "/v1/claim", pat)[0] is None
             Host.role = "trusted_verifier"
-            assert post(worker_url, "/v1/enroll", legacy)[0]["trusted"]
-            probe = legacy_probe_receipt(legacy)
-            post(worker_url, "/v1/complete", legacy,
+            assert post(worker_url, "/v1/enroll", third)[0]["trusted"]
+            probe = probe_receipt(third)
+            post(worker_url, "/v1/complete", third,
                  dict(probe, outcome="infra_fault", trusted=False, failure_class="environment"), 422)
-            post(worker_url, "/v1/draft/plan", legacy, expected=429)
-            run_plan()
+            assert post(worker_url, "/v1/claim", third)[0] is None
+            run_worker()
             assert post(worker_url, "/v1/draft/enroll", pat)[0]["ready"]
-            post(worker_url, "/v1/draft/plan", pat, expected=409)
             first = post(worker_url, "/v1/claim", pat)[0]["lease"]
             assert first["worker_id"] == enroll_native["worker_alias"]
             fault = dict(job, worker_id=first["worker_id"], lease_id=first["lease_id"], epoch=first["epoch"],
@@ -162,10 +163,10 @@ if __name__ == "__main__":
             pat, peer = peer, pat
             enroll_native = post(worker_url, "/v1/enroll", pat)[0]
             worker_id = post(worker_url, "/v1/draft/enroll", pat)[0]["worker_id"]
-            assert enroll_native["worker_id"] == worker_id
-            run_plan()
+            assert enroll_native["worker_id"] == worker_id == hashlib.sha256(pat.encode()).hexdigest()
+            run_worker()
             assert post(worker_url, "/v1/draft/enroll", pat)[0]["ready"]
-            run_plan()
+            run_worker()
             result = post(internal_url, "/v1/status", submit, {"request_id": "one"})[0]
             signed = result["signed"]
             assert hmac.compare_digest(signed["mac"], hmac.digest(signing.encode(), b"pm-verifier-v1\n" + signed["payload"].encode(), "sha256").hex())
@@ -176,7 +177,6 @@ if __name__ == "__main__":
             print("trusted probe, fault cooldown, peer retry and signed L1 passed")
             job.update(request_id="two", delivery_id="two")
             post(internal_url, "/v1/enqueue-lean", submit, payload)
-            post(worker_url, "/v1/draft/plan", pat, expected=409)
             assignment = post(worker_url, "/v1/claim", pat)[0]
             lease = assignment["lease"]
             assert lease["worker_id"] == enroll_native["worker_alias"]

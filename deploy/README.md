@@ -1,6 +1,6 @@
 # Unified Verifier Deployment (`pm-verifier-server`)
 
-`pm-verifier-server` unifies trusted formal L1 verification, transient in-memory `lean4:l1-draft` verification, live Host PAT authentication, anti-self-verification, negative-canary quarantine, long polling, and transitional `/v1/draft/*` compatibility in a single dual-listener binary.
+`pm-verifier-server` unifies trusted formal L1 verification, transient in-memory `lean4:l1-draft` verification, live Host PAT authentication, anti-self-verification, negative-canary quarantine, long polling, Client enrollment and optional legacy draft plans in a single dual-listener binary.
 
 The retired `pm-draft-server` and `pm-legacy-verifier-bridge` binaries have been removed. Dedicated heavy lanes (`AXIOMS`, `L2`, `BUILD_L1`, `BUILD_L2`, `CERTIFICATE`) continue running separate single-listener `pm-verifier-server` instances without `PM_VERIFY_HOST_URL`.
 
@@ -24,6 +24,7 @@ PM_VERIFY_QUARANTINE_TOKEN=<32+ random ASCII>
 # PM_VERIFY_HOST_CALLBACK_TOKEN=<32+ random ASCII>
 PM_VERIFY_ALLOW_SELF_VERIFY=0
 PM_VERIFY_CANARY_INTERVAL=10
+# On PAT-enabled L1 this flag controls only legacy plans.
 PM_VERIFY_ENABLE_DRAFT_COMPAT=1
 # Optional tuning:
 # PM_VERIFY_LEASE_TTL_SECS=120         # range [5, 3600]
@@ -46,7 +47,7 @@ All configured static secrets (`PM_VERIFY_SUBMIT_TOKEN`, `PM_VERIFY_RECEIPT_KEY`
 
 ## Reverse proxy boundary
 
-Expose **only** the Worker listener (`127.0.0.1:8792`) behind TLS on `POST /v1/enroll`, `POST /v1/capacity`, `POST /v1/resource-claim`, `POST /v1/dispatch-ack`, `POST /v1/start`, `POST /v1/decline`, `POST /v1/claim`, `POST /v1/payload`, `POST /v1/runner-payload`, `POST /v1/renew`, `POST /v1/complete` (plus transitional `POST /v1/draft/enroll` and `POST /v1/draft/plan` while older containers upgrade — 13 worker POST routes total). Never proxy `127.0.0.1:8791` or `/internal/*`.
+Expose **only** the Worker listener (`127.0.0.1:8792`) behind TLS on `POST /v1/enroll`, `POST /v1/capacity`, `POST /v1/resource-claim`, `POST /v1/dispatch-ack`, `POST /v1/start`, `POST /v1/decline`, `POST /v1/claim`, `POST /v1/payload`, `POST /v1/runner-payload`, `POST /v1/renew`, `POST /v1/complete` and the Client fallback `POST /v1/draft/enroll`. Allow `POST /v1/draft/plan` only during the legacy compatibility window. Never proxy `127.0.0.1:8791` or `/internal/*`.
 
 Configure the reverse proxy with a `64 KiB` request body limit on the Worker surface and an upstream read timeout of `>= 60s` (exceeding the `25s` long-poll window and `40s` server connection timeout). Ensure `LimitNOFILE=16384` (configured in `deploy/pm-verifier-server.service`) so `PM_VERIFY_MAX_CONNECTIONS` is not clamped by the default `1024` FD limit.
 
@@ -79,6 +80,54 @@ does not establish that a signed job can complete. If it fails, stop the
 rollout, check the Worker listener and active locations, and restore the
 backup with another config test and graceful reload if necessary. The
 Verifier deploy receiver does not install this site configuration.
+
+### Retiring participant v3.1/v3.2 plans ([#69](https://github.com/ProofMesh-org/ProofMesh-Verifier/issues/69))
+
+Keep both enrollment paths in the proxy. The Client tries `/v1/enroll` first
+and falls back to `/v1/draft/enroll` on 404 or 405. Both perform fresh PAT
+authentication and return the same `worker_id`, `worker_alias`, `trusted`,
+`ready` and `quarantined` fields. On PAT-enabled L1, this version keeps both
+routes when `PM_VERIFY_ENABLE_DRAFT_COMPAT=0`. **Older servers disable both
+draft routes with that setting.** Upgrade the binary before changing the flag.
+
+1. Inventory **staging and production separately** while compatibility is
+   enabled (the default with Host PAT auth). For every L1 instance, record
+   the release, time range, registered image versions and recent activity.
+   Compare authenticated internal `GET /v1/stats` samples using the following
+   filter on the trusted host. Keep raw worker and member details private.
+
+   ```sh
+   jq '{draft_plan_requests, queued_jobs, leased_jobs,
+        workers: [.workers[] | {worker_version, status, last_seen, active_jobs,
+                               last_draft_plan_at, draft_plan_active}]}' < stats.json
+   ```
+
+   `draft_plan_requests` counts authenticated attempts since process start,
+   including rejected retries. `last_draft_plan_at` is the Unix time of the
+   last plan attempt reaching worker registration. `draft_plan_active` covers
+   preclaims, probes and claimed bindings. Check ingress POST counts as well.
+   A restart resets counters and idle PAT rows can disappear after 24 hours.
+   Missing data, unknown versions or a single empty snapshot cannot establish
+   retirement. Reconcile with the deployment inventory, including offline
+   and pinned containers. Investigate `compat-v3`, v3.1/v3.2 and any plan use
+   regardless of the reported version.
+2. Drain affected workers, allow renewal and completion, then upgrade them
+   to the native `pm-worker --service` image. Check the Engine and Client
+   Compose pins, Daemon proxy and smoke tests, and Web and Engine ingress
+   lists together. Verify new installs and reinstalls in isolation. Wait for
+   zero legacy traffic across the fleet's reconnect and upgrade window and
+   no active bindings. Pause submissions and drain queued and leased jobs
+   before restarting the server, since drafts live in memory.
+3. After both inventories clear, switch staging first. Set
+   `PM_VERIFY_ENABLE_DRAFT_COMPAT=0`, restart, and drop only `draft/plan` from
+   the proxy allowlist. The unregistered route returns 404 without leasing
+   work. Verify anonymous POSTs on the Worker listener return 401 for
+   enrollment and 404 for plans. Check the public ingress with
+   `bash deploy/check-worker-ingress.sh https://worker.example.org --plan-retired`.
+   Confirm enrollment, trusted and draft L1, failure recovery and signed
+   receipts before repeating in production. If a legacy caller returns,
+   pause, drain and restore the previous flag and proxy configuration.
+   Record both outcomes on #69 before deleting the binding and wire translation.
 
 ## Security invariants
 

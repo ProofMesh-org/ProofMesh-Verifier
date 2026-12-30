@@ -186,6 +186,7 @@ pub struct WorkerState {
     pub synthetic_retry_until: u64,
     pub synthetic_excluded_config: Option<String>,
     pub synthetic_decline_count: u32,
+    pub last_draft_plan_at: Option<u64>,
     pub compat: Option<CompatBinding>,
     /// Verified Lean modules last advertised by this worker on `/v1/resource-claim`.
     pub verified_modules: BTreeSet<String>,
@@ -427,6 +428,7 @@ impl WorkerState {
 #[derive(Default)]
 pub struct WorkerRegistry {
     pub workers: HashMap<String, WorkerState>,
+    pub draft_plan_requests: u64,
     // A completion can arrive before registration after a restart. A replay
     // must share the gate with a first claim without creating an online worker.
     pending_dispatch: HashMap<String, Weak<DispatchMutex<()>>>,
@@ -878,6 +880,8 @@ impl WorkerRegistry {
                 "quarantine_reason": q_rec.as_ref().map(|r| r.reason.as_str()),
                 "last_seen": w.last_seen,
             });
+            row["last_draft_plan_at"] = json!(w.last_draft_plan_at);
+            row["draft_plan_active"] = json!(w.compat.is_some());
             if let Some(tres) = w.capacity_tres.filter(|_| w.has_live_capacity(now)) {
                 row["tres"] = json!(tres);
             }
@@ -899,6 +903,8 @@ impl WorkerRegistry {
                 "member_id": rec.member_id,
                 "display_name": Value::Null,
                 "worker_version": Value::Null,
+                "last_draft_plan_at": Value::Null,
+                "draft_plan_active": false,
                 "backend": backend,
                 "auth_kind": "pat",
                 "status": "QUARANTINED",
@@ -944,6 +950,7 @@ impl WorkerRegistry {
                 "draft_headroom_deferrals": self.scheduler.draft_headroom_deferrals,
                 "trusted_reserved_slots": self.scheduler.trusted_reserved_slots,
             },
+            "draft_plan_requests": self.draft_plan_requests,
             "online_workers": online_workers,
             "total_workers": workers_json.len() as u64,
             "trusted_workers": trusted_workers,

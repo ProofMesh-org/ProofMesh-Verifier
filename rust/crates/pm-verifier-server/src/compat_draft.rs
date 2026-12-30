@@ -1,4 +1,4 @@
-//! Transitional compatibility endpoints (`/v1/draft/enroll`, `/v1/draft/plan`)
+//! Transitional plan endpoint (`/v1/draft/plan`)
 //! allowing existing `participant-v3.1` / `participant-v3.2` Docker containers
 //! to run directly against the unified `pm-verifier-server` Worker listener
 //! without reinstalling.
@@ -9,8 +9,8 @@
 
 use crate::{
     http::{
-        acquire_worker_dispatch, claim_once_for_worker_locked, now, parse_worker_version,
-        worker_enroll, ApiError, App, ClaimMetadata, ClaimedDispatch, ClaimedKind,
+        acquire_worker_dispatch, claim_once_for_worker_locked, now, parse_worker_version, ApiError,
+        App, ClaimMetadata, ClaimedDispatch, ClaimedKind,
     },
     registry::{ClaimCapacityState, CompatBinding, CompatTarget},
 };
@@ -20,7 +20,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 fn parse_draft_capabilities(headers: &HeaderMap) -> (bool, bool) {
@@ -40,11 +40,6 @@ fn parse_draft_capabilities(headers: &HeaderMap) -> (bool, bool) {
     (allow_sorry, client_memory_mb)
 }
 
-/// Transitional alias delegating to the permanent native `POST /v1/enroll` handler.
-pub async fn draft_enroll(state: State<App>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
-    worker_enroll(state, headers).await
-}
-
 pub async fn draft_plan(
     State(cfg): State<App>,
     mut headers: HeaderMap,
@@ -57,6 +52,11 @@ pub async fn draft_plan(
         .authenticate_worker(&headers, false)
         .await
         .map_err(|status| ApiError::new(status, "unauthorized"))?;
+    // Count authenticated attempts even when dispatch is busy or denied.
+    {
+        let mut reg = cfg.registry.lock().unwrap();
+        reg.draft_plan_requests = reg.draft_plan_requests.saturating_add(1);
+    }
     if cfg
         .quarantine
         .is_identity_quarantined(&identity.worker_id, identity.member_id.as_deref())
@@ -85,6 +85,7 @@ pub async fn draft_plan(
         let Some(w) = reg.touch(&identity, t) else {
             return Err(ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_workers"));
         };
+        w.last_draft_plan_at = Some(t);
         match w.claim_capacity_state(t) {
             ClaimCapacityState::Legacy => {}
             ClaimCapacityState::Paused => {

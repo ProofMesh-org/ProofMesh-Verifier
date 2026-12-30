@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Anonymous status-only checks. No credentials or job payloads.
 set -euo pipefail
-if [[ $# -ne 1 ]]; then
-    echo "Usage: bash check-worker-ingress.sh https://worker.example.org" >&2
+if [[ $# -lt 1 || $# -gt 2 || ( $# -eq 2 && $2 != --plan-retired ) ]]; then
+    echo "Usage: bash check-worker-ingress.sh https://worker.example.org [--plan-retired]" >&2
     exit 2
 fi
 base=$1
@@ -29,6 +29,10 @@ check() {
 for op in enroll capacity resource-claim dispatch-ack start decline claim payload runner-payload renew complete; do
     check POST "/v1/$op" 401
 done
+if [[ ${2:-} == --plan-retired ]]; then
+    check POST /v1/draft/enroll 401
+    check POST /v1/draft/plan 404
+fi
 check GET /v1/dispatch-ack 405
 check POST /v1/dispatch-ack/extra 404
 check GET /v1/stats 404

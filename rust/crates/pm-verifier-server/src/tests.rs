@@ -562,10 +562,11 @@ async fn t1_dual_listener_routers_physically_isolate_internal_and_worker_surface
         let (code, _, _) = send_json(&worker, method, path, Some(HOST_TOKEN), None).await;
         assert_eq!(code, Code::NOT_FOUND, "worker router exposed {path}");
     }
-    // Internal router NEVER exposes any of the 12 worker routes.
+    // Internal router NEVER exposes any worker routes.
     for path in [
         "/v1/capacity",
         "/v1/resource-claim",
+        "/v1/dispatch-ack",
         "/v1/start",
         "/v1/decline",
         "/v1/claim",
@@ -1293,6 +1294,15 @@ async fn t7_t8_compat_draft_plan_and_queue_prune_completed() {
         .as_str()
         .unwrap()
         .starts_with("draft-"));
+
+    // Completion drains the binding without erasing evidence of plan use.
+    let (code, _, stats) =
+        send_json(&internal, Method::GET, "/v1/stats", Some(HOST_TOKEN), None).await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(stats["leased_jobs"], 0);
+    assert_eq!(stats["draft_plan_requests"], 3);
+    assert_eq!(stats["workers"][0]["draft_plan_active"], false);
+    assert!(stats["workers"][0]["last_draft_plan_at"].is_number());
 
     let mut q = pm_verifier_contract::queue::QueueState::default();
     let policy = pm_verifier_contract::queue::TrustPolicy::with_trusted_executor("w1").unwrap();
@@ -3863,7 +3873,10 @@ async fn worker_version_and_backend_surface_in_stats_with_validation() {
             .find(|w| w["member_id"] == member)
             .unwrap_or_else(|| panic!("missing worker for {member}: {workers:?}"))
     };
+    assert_eq!(stats["draft_plan_requests"], 3);
     let native_row = find_by_member("member-1");
+    assert!(native_row["last_draft_plan_at"].is_null());
+    assert_eq!(native_row["draft_plan_active"], false);
     assert_eq!(native_row["worker_version"], "4.3.1");
     assert_eq!(native_row["backend"], "lean");
 
@@ -3874,6 +3887,10 @@ async fn worker_version_and_backend_surface_in_stats_with_validation() {
     let compat_explicit_row = find_by_member("member-3");
     assert_eq!(compat_explicit_row["worker_version"], "participant-v3.2.0");
     assert_eq!(compat_explicit_row["backend"], "lean");
+    for row in [compat_row, compat_explicit_row] {
+        assert!(row["last_draft_plan_at"].as_u64().unwrap() > 0);
+        assert_eq!(row["draft_plan_active"], true);
+    }
 
     let static_row = workers
         .iter()
@@ -4027,7 +4044,7 @@ async fn draft_infra_fault_requeue_wakes_healthy_long_poll_worker_and_backs_off_
 }
 
 #[tokio::test]
-async fn permanent_enroll_works_when_draft_compat_is_disabled() {
+async fn plan_cutover_keeps_installer_identity_and_readiness() {
     let td = tempfile::tempdir().unwrap();
     let pat = "pmt_enroll_perm_0123456789abcdef012345";
     let host_state = Arc::new(Mutex::new(MockHostState::default()));
@@ -4038,18 +4055,58 @@ async fn permanent_enroll_works_when_draft_compat_is_disabled() {
     let host_url = spawn_mock_host(host_state).await;
     let mut cfg = unified_test_app(td.path(), host_url, 0, false);
     Arc::get_mut(&mut cfg).unwrap().enable_draft_compat = false;
-    let worker = build_worker_router(cfg);
+    let worker = build_worker_router(cfg.clone());
 
-    let (code, _, body) = send_req(&worker, Method::POST, "/v1/enroll", Some(pat), &[], None).await;
+    for token in [None, Some(pat)] {
+        let (code, headers, _) =
+            send_json(&worker, Method::POST, "/v1/draft/plan", token, None).await;
+        assert_eq!(code, Code::NOT_FOUND);
+        assert!(!headers.contains_key("x-plan-file"));
+    }
+    assert!(cfg.registry.lock().unwrap().workers.is_empty());
+
+    // The Client sends {} for anonymous preflight, enrollment and readiness polls.
+    let alias = "/v1/draft/enroll";
+    let (code, _, _) = send_json(&worker, Method::POST, alias, None, Some(json!({}))).await;
+    assert_eq!(code, Code::UNAUTHORIZED);
+    let check_enrollment = async |ready: bool| {
+        let expected = json!({
+            "worker_id": hex::encode(Sha256::digest(pat.as_bytes())),
+            "worker_alias": pat_worker_id(pat),
+            "trusted": true,
+            "quarantined": false,
+            "ready": ready,
+        });
+        for path in [alias, "/v1/enroll"] {
+            let (code, _, body) =
+                send_json(&worker, Method::POST, path, Some(pat), Some(json!({}))).await;
+            assert_eq!(code, Code::OK);
+            assert_eq!(body, expected);
+        }
+    };
+    check_enrollment(false).await;
+    let (code, _, probe) = send_json(&worker, Method::POST, "/v1/claim", Some(pat), None).await;
     assert_eq!(code, Code::OK);
-    assert_eq!(body["worker_alias"], pat_worker_id(pat));
-    assert_eq!(body["trusted"], true);
-    assert_eq!(body["ready"], false);
-    assert_eq!(body["quarantined"], false);
+    assert_eq!(probe["lease"]["worker_id"], pat_worker_id(pat));
+    let (code, _, _) = send_json(
+        &worker,
+        Method::POST,
+        "/v1/complete",
+        Some(pat),
+        Some(make_receipt(&probe, "passed", None)),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    check_enrollment(true).await;
+    assert_eq!(cfg.registry.lock().unwrap().draft_plan_requests, 0);
+}
 
-    // Transitional /v1/draft/* endpoints stay disabled when enable_draft_compat=false.
+#[tokio::test]
+async fn static_only_router_keeps_draft_routes_disabled_by_default() {
+    let td = tempfile::tempdir().unwrap();
+    let worker = build_worker_router(static_test_app(td.path(), KEY_V1, None));
     for path in ["/v1/draft/enroll", "/v1/draft/plan"] {
-        let (code, _, _) = send_req(&worker, Method::POST, path, Some(pat), &[], None).await;
+        let (code, _, _) = send_json(&worker, Method::POST, path, Some(WORKER_TOKEN), None).await;
         assert_eq!(code, Code::NOT_FOUND, "expected 404 on {path}");
     }
 }
@@ -4183,12 +4240,14 @@ async fn sibling_pat_quarantine_blocks_all_worker_routes_and_durable_callback_re
         assert_eq!(code, Code::FORBIDDEN, "sibling PAT not blocked on {path}");
         assert_eq!(err["error"], "worker_quarantined", "wrong error on {path}");
     }
-    let (code, _, enroll) =
-        send_req(&worker, Method::POST, "/v1/enroll", Some(pat_b), caps, None).await;
-    assert_eq!(code, Code::OK);
-    assert_eq!(enroll["quarantined"], true);
-    assert_eq!(enroll["trusted"], false);
-    assert_eq!(enroll["ready"], false);
+    for path in ["/v1/enroll", "/v1/draft/enroll"] {
+        let (code, _, enroll) =
+            send_req(&worker, Method::POST, path, Some(pat_b), caps, None).await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(enroll["quarantined"], true);
+        assert_eq!(enroll["trusted"], false);
+        assert_eq!(enroll["ready"], false);
+    }
 
     // Wait for the initial attempt to consume the 503 failure; outbox must retain pending callback.
     tokio::time::sleep(Duration::from_millis(150)).await;

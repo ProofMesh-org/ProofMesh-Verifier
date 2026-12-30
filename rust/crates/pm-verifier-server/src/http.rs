@@ -828,8 +828,8 @@ fn active_drafts_for_worker(cfg: &Config, worker_id: &str, t: u64) -> u64 {
 }
 
 /// Permanent native worker enrollment & status check (`POST /v1/enroll`),
-/// also backing the transitional `POST /v1/draft/enroll` compatibility alias.
-pub async fn worker_enroll(
+/// also backing the Client installer’s `POST /v1/draft/enroll` fallback.
+async fn worker_enroll(
     State(cfg): State<App>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
@@ -3163,10 +3163,12 @@ pub fn build_worker_router(cfg: App) -> Router {
         .route("/v1/renew", post(renew))
         .route("/v1/complete", post(complete))
         .route("/v1/enroll", post(worker_enroll));
+    // The installer still checks identity and readiness after plan cutover.
+    if cfg.enable_draft_compat || (cfg.is_l1_pool() && cfg.auth.pat_host().is_some()) {
+        router = router.route("/v1/draft/enroll", post(worker_enroll));
+    }
     if cfg.enable_draft_compat {
-        router = router
-            .route("/v1/draft/enroll", post(compat_draft::draft_enroll))
-            .route("/v1/draft/plan", post(compat_draft::draft_plan));
+        router = router.route("/v1/draft/plan", post(compat_draft::draft_plan));
     }
     router
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
