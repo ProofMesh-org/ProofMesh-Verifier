@@ -263,10 +263,9 @@ pub(super) async fn enqueue_runner(
     Json(payload): Json<RunnerPayload>,
 ) -> Result<Json<Value>, ApiError> {
     verify_host(&cfg, &headers)?;
-    let cpu_millis = payload
+    let limits = payload
         .validate()
-        .map_err(|_| ApiError::new(Code::BAD_REQUEST, "invalid_request"))?
-        .cpu_millis();
+        .map_err(|_| ApiError::new(Code::BAD_REQUEST, "invalid_request"))?;
     if cfg.cap.starts_with("lean4:")
         || payload.request.capability != cfg.cap
         || payload.request.environment_id != cfg.environment
@@ -280,52 +279,44 @@ pub(super) async fn enqueue_runner(
             |q| {
                 let cleanup = prune_for_enqueue(c, q, &payload.request.request_id)?;
                 let request_id = payload.request.request_id.clone();
-                let mut wrote_new_payload = false;
-                let val = match q.status(&request_id) {
+                let (result, write_payload) = match q.status(&request_id) {
                     Ok(existing) => {
                         if existing.request != payload.request
                             || !existing.required_modules.is_empty()
                         {
                             return Err(QueueError::RequestConflict(request_id));
                         }
-                        if let Some(stored) = c.runner_payloads.load(&existing.request)? {
-                            if stored != payload {
-                                return Err(QueueError::RequestConflict(request_id));
-                            }
-                        } else if matches!(existing.state, JobState::Queued | JobState::Leased) {
-                            c.runner_payloads.store(&payload)?;
-                            wrote_new_payload = true;
+                        let stored = c.runner_payloads.load(&existing.request)?;
+                        if stored.as_ref().is_some_and(|old| old != &payload) {
+                            return Err(QueueError::RequestConflict(request_id));
                         }
-                        serde_json::to_value(q.enqueue(payload.request)?)
-                            .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))?
+                        let restore = stored.is_none()
+                            && matches!(existing.state, JobState::Queued | JobState::Leased);
+                        (q.enqueue(payload.request.clone())?, restore)
                     }
-                    Err(QueueError::UnknownJob(_)) => {
-                        c.runner_payloads.store(&payload)?;
-                        wrote_new_payload = true;
-                        match q.enqueue_for_dispatch(
-                            payload.request,
+                    Err(QueueError::UnknownJob(_)) => (
+                        q.enqueue_for_dispatch(
+                            payload.request.clone(),
                             BTreeSet::new(),
                             now(),
                             c.max_queue_wait_secs,
-                        ) {
-                            Ok(result) => serde_json::to_value(result).map_err(|e| {
-                                QueueError::Io(format!("serialize enqueue result: {e}"))
-                            })?,
-                            Err(err) => {
-                                c.runner_payloads.remove(&request_id);
-                                return Err(err);
-                            }
-                        }
-                    }
+                        )?,
+                        true,
+                    ),
                     Err(err) => return Err(err),
                 };
                 // A matching replay can also populate a legacy record.
                 q.jobs
                     .get_mut(&request_id)
                     .expect("just enqueued")
-                    .runner_cpu_millis
-                    .get_or_insert(cpu_millis);
-                Ok(((val, cleanup, wrote_new_payload), true))
+                    .bind_runner_limits(&limits)?;
+                let val = serde_json::to_value(result)
+                    .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))?;
+                // Validate the queue binding before restoring a missing sidecar.
+                if write_payload {
+                    c.runner_payloads.store(&payload)?;
+                }
+                Ok(((val, cleanup, write_payload), true))
             },
             |(_, cleanup, _)| {
                 cleanup.commit(c, Some(&request_id_for_cleanup));

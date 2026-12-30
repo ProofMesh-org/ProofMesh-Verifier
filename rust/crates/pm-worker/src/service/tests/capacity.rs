@@ -48,6 +48,74 @@ fn capacity_reports_ledger_free_resources_without_charging_the_waiting_poll() {
 }
 
 #[test]
+fn runner_capacity_advertises_the_operator_memory_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_cfg(
+        dir.path().into(),
+        Some("lab725:holdout-check"),
+        Some("runner-v1"),
+        None,
+    );
+    cfg.runner_max_mem_bytes = 32 << 30;
+    cfg.local_runner = Some(LocalRunnerConfig {
+        program: dir.path().join("runner"),
+        args: vec![],
+        timeout_secs: 30,
+        max_output_bytes: 16384,
+    });
+    let client = loopback_test_client(Duration::from_secs(5));
+    let request = super::scoped_request(client.post(super::capacity_url(&cfg).unwrap()), &cfg)
+        .build()
+        .unwrap();
+    assert_eq!(
+        request.headers()["x-pm-runner-max-mem-bytes"],
+        cfg.runner_max_mem_bytes.to_string()
+    );
+}
+
+#[test]
+fn mathlib_probe_memory_dip_changes_slots_without_rotating_readiness() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut cfg = test_cfg(root.into(), Some("lean4:l1"), Some("lean436"), None);
+    cfg.mathlib = true;
+    cfg.max_concurrency = 3;
+    fs::write(root.join("proc/self/status"), "Cpus_allowed_list: 0-2\n").unwrap();
+    let report = |gib: u64| {
+        fs::write(
+            root.join("proc/meminfo"),
+            format!("MemTotal: 67108864 kB\nMemAvailable: {} kB\n", gib << 20),
+        )
+        .unwrap();
+        super::current_capacity(&cfg).unwrap();
+        super::capacity_payload(&cfg, 3, "ready")
+    };
+    let initial = report(34);
+    let probe = cfg
+        .ledger
+        .try_reserve(
+            pm_executor::resources::lean_need(1, 8192, 3000),
+            Some(34 << 30),
+        )
+        .unwrap();
+    let busy = report(31);
+    drop(probe);
+    let recovered = report(34);
+    for (body, slots) in [(&initial, 3), (&busy, 2), (&recovered, 3)] {
+        assert_eq!(body["available_slots"], slots);
+        assert_eq!(body["max_slots"], slots);
+        assert_eq!(body["mathlib"], true);
+        assert_eq!(body["config_id"], initial["config_id"]);
+    }
+    assert_eq!(busy["tres"]["cpu_millis_available"], 2000);
+    cfg.max_concurrency = 2;
+    assert_ne!(
+        super::capacity_payload(&cfg, 2, "ready")["config_id"],
+        initial["config_id"]
+    );
+}
+
+#[test]
 fn sampled_slots_recover_after_memory_dip_unless_serial_is_configured() {
     for (limit, expected) in [(2, [2, 1, 2]), (1, [1, 1, 1])] {
         let dir = tempfile::tempdir().unwrap();

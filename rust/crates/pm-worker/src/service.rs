@@ -1322,9 +1322,11 @@ fn capacity_payload(cfg: &ServiceConfig, available_slots: u8, reason: &str) -> s
     } else {
         ""
     };
+    // Sampled slots fluctuate with MemAvailable, including during a probe.
+    // Keep readiness tied to operator settings and stable resource ceilings.
     let config_id = hex::encode(Sha256::digest(format!(
         "{}:{}:{}:{}{policy}",
-        cfg.config_id, budget.cpu_millis, budget.memory_bytes, budget.slots
+        cfg.config_id, budget.cpu_millis, budget.memory_bytes, cfg.max_concurrency
     )));
     let max_slots = budget.slots.min(64) as u8;
     let mathlib = cfg.mathlib

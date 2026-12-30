@@ -650,14 +650,20 @@ async fn exhausted_jobs_forget_hints_on_maintenance_and_claim_reap() {
 
 mod resource_limit;
 
+mod runner;
+
 async fn submit_runner(router: &Router, id: &str, cpus: f64) {
+    submit_sized_runner(router, id, cpus, 256).await;
+}
+
+async fn submit_sized_runner(router: &Router, id: &str, cpus: f64, mem_mib: u64) {
     let mut request = sample_job(id, 'a');
     request["capability"] = json!("lab725:holdout-check");
     request["environment_id"] = json!("runner-v1");
     let job = json!({
         "schema_version":1, "job_id":id, "request_id":id, "runner_kind":"lab_probe",
         "params":{"n":10}, "timeout_secs":30,
-        "resource_limits":{"max_memory_mb":256, "max_cpus":cpus, "max_output_bytes":65536, "network":"none"}
+        "resource_limits":{"max_memory_mb":mem_mib, "max_cpus":cpus, "max_output_bytes":65536, "network":"none"}
     }).to_string();
     request["content_sha256"] = json!(hex::encode(Sha256::digest(&job)));
     post_ok(

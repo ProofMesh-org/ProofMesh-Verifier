@@ -71,6 +71,19 @@ pub(super) fn parse_capacity_seq(headers: &HeaderMap) -> Result<Option<(String, 
     Ok(Some((boot_id.to_owned(), seq)))
 }
 
+fn parse_runner_ceiling(headers: &HeaderMap) -> Result<Option<u64>, ApiError> {
+    let mut limits = headers.get_all("x-pm-runner-max-mem-bytes").iter();
+    let Some(value) = limits.next() else {
+        return Ok(None);
+    };
+    let bytes = value.to_str().ok().and_then(|v| v.parse::<u64>().ok());
+    // Match PM_VERIFY_RUNNER_MAX_MEM_BYTES, including non-MiB ceilings.
+    if limits.next().is_some() || !matches!(bytes, Some(n) if (64 << 20..=64 << 30).contains(&n)) {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_capacity"));
+    }
+    Ok(bytes)
+}
+
 pub(super) fn check_capacity_shape(report: &CapacityReport) -> Result<u8, ApiError> {
     let max_slots = match (report.max_slots, report.max_concurrency) {
         (Some(max), Some(concurrency)) if max != concurrency => {
@@ -118,6 +131,7 @@ pub(super) async fn capacity(
     }
     let worker_version = parse_worker_version(&headers)?;
     let capacity_seq = parse_capacity_seq(&headers)?;
+    let runner_max_mem_bytes = parse_runner_ceiling(&headers)?;
     let dispatch = super::lock_worker_dispatch(&cfg, &identity.worker_id).await;
     let t = now();
     let mut reg = cfg.registry.lock().unwrap();
@@ -172,6 +186,7 @@ pub(super) async fn capacity(
     }
     let changed = config_changed
         || w.capacity_tres != report.tres
+        || w.runner_max_mem_bytes != runner_max_mem_bytes
         || w.capacity_mathlib != report.mathlib
         || w.capacity_max_slots != max_slots
         || w.capacity_available_slots != report.available_slots;
@@ -194,6 +209,7 @@ pub(super) async fn capacity(
     w.capacity_config_id = Some(report.config_id);
     w.capacity_mathlib = report.mathlib;
     w.capacity_tres = report.tres;
+    w.runner_max_mem_bytes = runner_max_mem_bytes;
     w.capacity_available_slots = report.available_slots;
     w.capacity_max_slots = max_slots;
     w.capacity_reason = Some(report.reason);

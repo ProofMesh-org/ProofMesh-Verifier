@@ -18,6 +18,8 @@ fn budget(cpu: u64, available: u64, mem: u64, free_mem: u64, max_slots: u8) -> T
             mem_mib_available: free_mem,
         },
         max_slots,
+        "lean4:l1",
+        None,
     )
 }
 

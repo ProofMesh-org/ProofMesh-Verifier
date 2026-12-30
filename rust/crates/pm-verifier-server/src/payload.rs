@@ -6,6 +6,7 @@ use pm_verifier_contract::{
     lean::{valid_module_name, valid_signature_sizes, LeanLane},
     protocol::{is_valid_sha256_hex, Request},
     queue::QueueError,
+    runner::ParsedRunnerJob,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -143,7 +144,7 @@ pub struct RunnerPayload {
 }
 
 impl RunnerPayload {
-    pub fn validate(&self) -> Result<pm_verifier_contract::runner::ParsedRunnerJob, &'static str> {
+    pub fn validate(&self) -> Result<ParsedRunnerJob, &'static str> {
         self.request.validate().map_err(|_| "invalid request")?;
         if self.request.capability.starts_with("lean4:") {
             return Err("lean4 capability not allowed for runner payload");
@@ -194,6 +195,13 @@ impl RunnerPayloadStore {
     }
 
     pub fn load(&self, expected: &Request) -> Result<Option<RunnerPayload>, QueueError> {
+        Ok(self.load_validated(expected)?.map(|(payload, _)| payload))
+    }
+
+    pub fn load_validated(
+        &self,
+        expected: &Request,
+    ) -> Result<Option<(RunnerPayload, ParsedRunnerJob)>, QueueError> {
         let path = self.payload_path(&expected.request_id);
         let Some(file) = open_sidecar_file(&path)? else {
             return Ok(None);
@@ -222,12 +230,15 @@ impl RunnerPayloadStore {
         }
         let payload: RunnerPayload = serde_json::from_slice(&raw)
             .map_err(|e| QueueError::CorruptState(format!("parse runner payload: {e}")))?;
-        if payload.request != *expected || payload.validate().is_err() {
+        if payload.request != *expected {
             return Err(QueueError::CorruptState(
                 "runner payload diverges from queue request".into(),
             ));
         }
-        Ok(Some(payload))
+        let limits = payload
+            .validate()
+            .map_err(|e| QueueError::CorruptState(e.into()))?;
+        Ok(Some((payload, limits)))
     }
 
     pub fn remove(&self, request_id: &str) {

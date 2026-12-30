@@ -208,6 +208,7 @@ impl CapacityTracker {
 
 #[derive(Clone)]
 pub(super) struct CapacityScopeHeaders {
+    runner_max_mem_bytes: Option<u64>,
     specialized: Option<(String, String, String)>,
 }
 
@@ -220,7 +221,11 @@ impl CapacityScopeHeaders {
                 cfg.worker_id.clone(),
             )
         });
-        Self { specialized }
+        Self {
+            specialized,
+            runner_max_mem_bytes: (cfg.local_runner.is_some() || cfg.runner_allowlist.is_some())
+                .then_some(cfg.runner_max_mem_bytes),
+        }
     }
 
     pub(super) fn apply(
@@ -228,6 +233,10 @@ impl CapacityScopeHeaders {
         mut req: reqwest::blocking::RequestBuilder,
     ) -> reqwest::blocking::RequestBuilder {
         req = req.header("x-pm-worker-version", env!("CARGO_PKG_VERSION"));
+        // A header keeps the strict v1 JSON body compatible with older servers.
+        if let Some(limit) = self.runner_max_mem_bytes {
+            req = req.header("x-pm-runner-max-mem-bytes", limit);
+        }
         if let Some((cap, env, worker_id)) = &self.specialized {
             req = req
                 .header("x-pm-capability", cap)

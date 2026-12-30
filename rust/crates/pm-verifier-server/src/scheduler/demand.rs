@@ -2,6 +2,12 @@ use super::{JobHints, JobTresDemand, TresBudget};
 use pm_verifier_contract::queue::{JobRecord, ResourceRetry};
 
 impl TresBudget {
+    pub fn supports_runner(&self, job: &JobRecord) -> bool {
+        job.runner_mem_mib
+            .zip(self.runner_max_mem_bytes)
+            .is_none_or(|(mib, limit)| mib <= limit >> 20)
+    }
+
     pub fn estimate(
         &self,
         cap: &str,
@@ -78,6 +84,20 @@ impl TresBudget {
         );
         if let Some(cpu) = job.runner_cpu_millis {
             demand.cpu_millis = cpu;
+        }
+        if let Some(mib) = job.runner_mem_mib {
+            // Match plan_need: add 256 MiB VM headroom up to the worker's
+            // Runner ceiling. Legacy reports conservatively pay full headroom.
+            let ceiling = self
+                .runner_max_mem_bytes
+                .unwrap_or(u64::MAX)
+                .div_ceil(1 << 20);
+            let reservation = (mib + 256).min(ceiling).max(mib);
+            demand.mem_mib = if retry {
+                demand.mem_mib.max(reservation)
+            } else {
+                reservation
+            };
         }
         for limit in job
             .attempt_history

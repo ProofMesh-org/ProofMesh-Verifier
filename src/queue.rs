@@ -239,6 +239,9 @@ pub struct JobRecord {
     /// Validated Runner limit. Absent for Lean, offline and legacy jobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_cpu_millis: Option<u64>,
+    /// Raw Runner limit in MiB. VM headroom depends on the selected worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_mem_mib: Option<u64>,
     pub state: JobState,
     pub attempts: u32,
     #[serde(default)]
@@ -260,6 +263,28 @@ pub struct JobRecord {
 }
 
 impl JobRecord {
+    /// Bind limits from the validated, digest-matched Runner payload.
+    /// Returns whether a legacy or newly admitted record needs persisting.
+    pub fn bind_runner_limits(
+        &mut self,
+        job: &crate::runner::ParsedRunnerJob,
+    ) -> Result<bool, QueueError> {
+        let cpu = job.cpu_millis();
+        let mem = job.max_memory_mb;
+        if self.runner_cpu_millis.is_some_and(|v| v != cpu)
+            || self.runner_mem_mib.is_some_and(|v| v != mem)
+        {
+            return Err(QueueError::CorruptState(format!(
+                "runner limits disagree with sidecar for '{}'",
+                self.request.request_id
+            )));
+        }
+        let changed = self.runner_cpu_millis.is_none() || self.runner_mem_mib.is_none();
+        self.runner_cpu_millis = Some(cpu);
+        self.runner_mem_mib = Some(mem);
+        Ok(changed)
+    }
+
     /// Original server dispatch deadline, preserved across retries and replays.
     pub fn dispatch_deadline(&self) -> Option<u64> {
         match self.dispatch {

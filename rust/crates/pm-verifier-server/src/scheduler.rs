@@ -63,6 +63,8 @@ pub struct TrustedReservation {
 #[derive(Clone)]
 pub struct TresBudget {
     report: WorkerTres,
+    runner_max_mem_bytes: Option<u64>,
+    safety_mib: u64,
     max_slots: u8,
     free_cpu: u64,
     free_mem: u64,

@@ -79,6 +79,14 @@ impl QueueState {
                     "job '{key}' invalid runner_cpu_millis"
                 )));
             }
+            if job.runner_mem_mib.is_some_and(|mem| {
+                job.request.capability.starts_with("lean4:")
+                    || !(crate::runner::MIN_MEMORY_MB..=crate::runner::MAX_MEMORY_MB).contains(&mem)
+            }) {
+                return Err(QueueError::CorruptState(format!(
+                    "job '{key}' invalid runner_mem_mib"
+                )));
+            }
             if key != &job.request.request_id {
                 return Err(QueueError::CorruptState(format!(
                     "job key '{key}' does not match request_id '{}'",
@@ -267,6 +275,7 @@ impl QueueState {
                 request,
                 required_modules,
                 runner_cpu_millis: None,
+                runner_mem_mib: None,
                 state: JobState::Queued,
                 attempts: 0,
                 active_lease: None,

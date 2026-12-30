@@ -270,12 +270,30 @@ pub(super) async fn renew(
             .await
             .map_err(|status| ApiError::new(status, "unauthorized"))?
     };
-    if !fresh_id.trusted
-        || cfg
-            .quarantine
-            .is_identity_quarantined(&fresh_id.worker_id, fresh_id.member_id.as_deref())
-    {
+    let quarantined = cfg
+        .quarantine
+        .is_identity_quarantined(&fresh_id.worker_id, fresh_id.member_id.as_deref());
+    if !fresh_id.trusted || quarantined {
         clear_compat_binding(&cfg, &fresh_id.worker_id, &r.request_id, &r.lease_id);
+        if !quarantined {
+            // Authenticated draft workers lose in-memory leases on restart.
+            // A live Trusted binding still requires fresh Trusted authority,
+            // including when the original holder has just been demoted.
+            let live = run_blocking(cfg.clone(), move |c| {
+                c.queue.read(|q| {
+                    Ok(q.jobs
+                        .get(&r.request_id)
+                        .and_then(|job| job.active_lease.as_ref())
+                        .is_some_and(|lease| {
+                            lease.lease_id == r.lease_id && lease.expires_at > now()
+                        }))
+                })
+            })
+            .await?;
+            if !live {
+                return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
+            }
+        }
         return Err(ApiError::new(Code::FORBIDDEN, "untrusted_verdict"));
     }
     let wid = fresh_id.worker_id.clone();

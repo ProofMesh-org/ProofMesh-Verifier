@@ -212,29 +212,7 @@ pub(super) fn load_config() -> Result<LoadedServer, StartupError> {
     let mut registry = WorkerRegistry::default();
     registry.scheduler.trusted_reserved_slots =
         parse_u64_env("PM_VERIFY_TRUSTED_RESERVED_SLOTS", 1, u64::MAX)?;
-    queue
-        .read(|q| {
-            let mut live_payloads = BTreeSet::new();
-            for job in q.jobs.values() {
-                if matches!(job.state, JobState::Queued | JobState::Leased) {
-                    live_payloads.insert(job.request.request_id.clone());
-                    if let Some(payload) = payloads.load_for_job(job)? {
-                        let id = &job.request.request_id;
-                        registry.record_submitter(id, payload.submitter_member_id.as_deref());
-                        registry
-                            .job_hints
-                            .insert(id.clone(), scheduler::JobHints::from_sidecar(&payload));
-                    }
-                    let _ = runner_payloads.load(&job.request)?;
-                }
-            }
-            let live_receipts: BTreeSet<String> = q.receipts.keys().cloned().collect();
-            payloads.gc_orphans(&live_payloads);
-            runner_payloads.gc_orphans(&live_payloads);
-            signer.gc_orphans(&live_receipts);
-            Ok(())
-        })
-        .map_err(|_| StartupError::InvalidConfig("failed to restore queue metadata"))?;
+    restore_queue_metadata(&queue, &payloads, &runner_payloads, &signer, &mut registry)?;
 
     let auth = Authenticator::new(Sha256::digest(host_token).into(), static_worker, pat_host);
     let cfg = Arc::new(Config {
@@ -271,4 +249,39 @@ pub(super) fn load_config() -> Result<LoadedServer, StartupError> {
         allow_non_loopback,
         max_worker_connections,
     })
+}
+
+pub(super) fn restore_queue_metadata(
+    queue: &QueueStore,
+    payloads: &PayloadStore,
+    runner_payloads: &RunnerPayloadStore,
+    signer: &ReceiptSigner,
+    registry: &mut WorkerRegistry,
+) -> Result<(), StartupError> {
+    queue
+        .transact_maybe(|q| {
+            let mut changed = false;
+            let mut live_payloads = BTreeSet::new();
+            for job in q.jobs.values_mut() {
+                if matches!(job.state, JobState::Queued | JobState::Leased) {
+                    live_payloads.insert(job.request.request_id.clone());
+                    if let Some(payload) = payloads.load_for_job(job)? {
+                        let id = &job.request.request_id;
+                        registry.record_submitter(id, payload.submitter_member_id.as_deref());
+                        registry
+                            .job_hints
+                            .insert(id.clone(), scheduler::JobHints::from_sidecar(&payload));
+                    }
+                    if let Some((_, limits)) = runner_payloads.load_validated(&job.request)? {
+                        changed |= job.bind_runner_limits(&limits)?;
+                    }
+                }
+            }
+            let live_receipts: BTreeSet<String> = q.receipts.keys().cloned().collect();
+            payloads.gc_orphans(&live_payloads);
+            runner_payloads.gc_orphans(&live_payloads);
+            signer.gc_orphans(&live_receipts);
+            Ok(((), changed))
+        })
+        .map_err(|_| StartupError::InvalidConfig("failed to restore queue metadata"))
 }

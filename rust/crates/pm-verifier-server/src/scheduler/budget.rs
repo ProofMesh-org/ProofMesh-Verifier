@@ -11,9 +11,19 @@ impl TrustedReservation {
 }
 
 impl TresBudget {
-    pub fn new(report: WorkerTres, max_slots: u8) -> Self {
+    pub fn new(
+        report: WorkerTres,
+        max_slots: u8,
+        cap: &str,
+        runner_max_mem_bytes: Option<u64>,
+    ) -> Self {
+        // Runner reports ledger capacity before the executor's shared 1 GiB
+        // safety margin. Reserve it once, never as part of a lease or release.
+        let safety_mib = if cap.starts_with("lean4:") { 0 } else { 1024 };
         Self {
             report,
+            runner_max_mem_bytes,
+            safety_mib,
             max_slots,
             free_cpu: report.cpu_millis_total,
             free_mem: report.mem_mib_total,
@@ -55,13 +65,16 @@ impl TresBudget {
     }
 
     pub fn fits_total(&self, d: JobTresDemand) -> bool {
-        d.cpu_millis <= self.report.cpu_millis_total && d.mem_mib <= self.report.mem_mib_total
+        d.cpu_millis <= self.report.cpu_millis_total
+            && d.mem_mib <= self.report.mem_mib_total.saturating_sub(self.safety_mib)
     }
 
     pub(super) fn free(&self) -> (u64, u64) {
         (
             self.free_cpu.min(self.report.cpu_millis_available),
-            self.free_mem.min(self.report.mem_mib_available),
+            self.free_mem
+                .min(self.report.mem_mib_available)
+                .saturating_sub(self.safety_mib),
         )
     }
 

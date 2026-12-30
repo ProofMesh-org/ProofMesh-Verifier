@@ -115,6 +115,10 @@ negotiation. If a server rollback causes HTTP 422 on a vector report, the
 worker retries once without the vector, preserving the report sequence.
 Older servers can continue to serve scalar workers throughout a rollout.
 
+The readiness `config_id` includes the operator concurrency limit, CPU quota
+and total memory ceiling. Changes in available memory can change the sampled
+slot count and invalidate outstanding polls without invalidating a Mathlib probe.
+
 The worker uses its sampled budget and subtracts local reservations.
 A hold for an unanswered claim still limits local concurrency, but its
 resources remain available to that poll. For each dimension the server
@@ -131,6 +135,18 @@ counting immediately.
 Replaying the same boot ID and sequence as a keepalive cannot replenish
 either balance. Slot limits, mandatory challenges, and local execution
 checks still apply.
+
+For Runner jobs the server persists the validated CPU and memory limits and
+restores missing limits from live sidecars at startup. Workers advertise
+`PM_VERIFY_RUNNER_MAX_MEM_BYTES` in the optional `x-pm-runner-max-mem-bytes`
+capacity header. The scheduler skips jobs above that ceiling and adds up to
+256 MiB of VM headroom per job, capped at the ceiling. Without the header it
+assumes the full 256 MiB. The Runner pool reserves a single 1 GiB safety
+margin per worker across all leases, including during backfill.
+
+Existing queue files load without `runner_mem_mib`. Older servers reject
+unknown queue fields, so once this field is persisted they cannot open the
+updated Runner queue directly.
 
 The server estimates demand from the Lean payload and attempt history.
 The heavy class takes precedence. Each duration is capped at the lease TTL.
@@ -152,8 +168,8 @@ The respective maxima are 64,000 millicores, 1,048,576 MiB and 3,600 seconds.
 A hint replaces the defaults, subject to the TTL cap and a heavy minimum
 after a resource-limit failure. Only a hint can require more than one CPU.
 The server keeps hints in memory and rejects conflicting live replays.
-Worker payloads, Lean sidecars and `queue.json` retain their original formats.
-After restart, recovered jobs use the default estimates, even on replay.
+Lean resource hints stay out of worker payloads, sidecars and `queue.json`.
+After restart, recovered Lean jobs use the default estimates, even on replay.
 
 ### Trusted resource-limit retries
 

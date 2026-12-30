@@ -51,7 +51,10 @@ fn resource_retry(
             .as_ref()
             .is_some_and(|l| l.worker_id == *id);
         if let Some(report) = w.capacity_tres {
-            let budget = TresBudget::new(report, w.max_slots());
+            let budget = TresBudget::new(report, w.max_slots(), &cfg.cap, w.runner_max_mem_bytes);
+            if !budget.supports_runner(job) {
+                continue;
+            }
             let fits = |retry| {
                 budget.fits_total(budget.after_limit(
                     job,

@@ -564,6 +564,7 @@ async fn sibling_quarantine_blocks_trusted_commit_and_signing() {
     }
 }
 
+mod readiness;
 mod scheduler;
 mod tres;
 

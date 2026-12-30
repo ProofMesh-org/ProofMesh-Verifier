@@ -118,7 +118,8 @@ pub(super) fn worker_load(
             .and_then(|w| w.capacity_tres.map(|report| (w, report)))
         {
             Some((w, report)) => {
-                let mut budget = TresBudget::new(report, w.max_slots());
+                let mut budget =
+                    TresBudget::new(report, w.max_slots(), &c.cap, w.runner_max_mem_bytes);
                 if let Some(s) = w
                     .synthetic
                     .as_ref()

@@ -134,6 +134,7 @@ impl TrustedFilter {
                 job.state == JobState::Queued
                     && job.attempts < q.max_attempts
                     && job.dispatch_deadline().is_none_or(|deadline| deadline > t)
+                    && budget.is_none_or(|b| b.supports_runner(job))
                     && self.allows(c, job, &submitters, t)
             })
             .filter(|job| {

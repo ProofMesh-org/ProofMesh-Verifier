@@ -159,6 +159,7 @@ pub struct WorkerState {
     pub capacity_config_id: Option<String>,
     pub capacity_mathlib: bool,
     pub capacity_tres: Option<WorkerTres>,
+    pub runner_max_mem_bytes: Option<u64>,
     /// Lease IDs in the current report generation, including pre-start grants.
     pub grants_since_report: BTreeSet<String>,
     /// A poll on another slot can report before these leases reach the worker.
