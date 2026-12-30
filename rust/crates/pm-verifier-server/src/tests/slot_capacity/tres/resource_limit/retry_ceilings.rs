@@ -1,0 +1,139 @@
+#[tokio::test]
+async fn grant_ceiling_and_peak_gate_retry_without_blocking_other_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, router) = ready_pat(dir.path()).await;
+    advertise(&router, 4000, 16384).await;
+    let first = claim(&router).await;
+    start(&router, WORKER_TOKEN, &first).await;
+    // A replacement report during execution must not change the failed tier.
+    let mut replacement = capacity(4000, 32768);
+    replacement["config_id"] = json!("config-2");
+    post_ok(&router, WORKER_TOKEN, "/v1/capacity", Some(replacement)).await;
+    assert_eq!(
+        limit(&router, WORKER_TOKEN, &first).await["status"],
+        "requeued"
+    );
+    cfg.queue
+        .read(|q| {
+            let limit = q.jobs["pending"].attempt_history[0]
+                .resource_limit
+                .as_ref()
+                .unwrap();
+            assert_eq!(limit.worker_mem_mib, Some(16384));
+            assert_eq!(limit.config_id.as_deref(), Some("config-1"));
+            assert_eq!(limit.peak_rss_kb, Some(16 * 1024 * 1024));
+            Ok(())
+        })
+        .unwrap();
+
+    // Neither a scalar downgrade nor a smaller/equal vector can take it.
+    assert!(poll(&router).await.is_null());
+    for mem in [8192, 16384] {
+        post_ok(
+            &router,
+            RACE_TOKEN,
+            "/v1/capacity",
+            Some(capacity(4000, mem)),
+        )
+        .await;
+        assert!(poll(&router).await.is_null());
+    }
+    let stats = snapshot(&router).await;
+    assert_eq!(stats["scheduler"]["resource_limit_tier_skips"], 3);
+    enqueue(&router, "light", "lean4:l1-draft").await;
+    let draft = poll(&router).await;
+    assert_eq!(draft["request"]["request_id"], "light");
+    start(&router, RACE_TOKEN, &draft).await;
+    complete(&router, RACE_TOKEN, &draft, false).await;
+    let stats = snapshot(&router).await;
+    assert_eq!(stats["scheduler"]["backfill_reservations"], 0);
+    assert_eq!(stats["scheduler"]["backfill_dispatches"], 0);
+    assert_eq!(stats["scheduler"]["draft_headroom_deferrals"], 0);
+
+    // 16 GiB peak + 25% headroom needs 20 GiB free, even on a larger tier.
+    let mut larger = capacity(4000, 32768);
+    larger["tres"]["mem_mib_available"] = json!(20479);
+    post_ok(&router, RACE_TOKEN, "/v1/capacity", Some(larger)).await;
+    assert!(poll(&router).await.is_null());
+    post_ok(
+        &router,
+        RACE_TOKEN,
+        "/v1/capacity",
+        Some(capacity(4000, 32768)),
+    )
+    .await;
+    let retry = poll(&router).await;
+    assert_eq!(retry["lease"]["attempt"], 2);
+    start(&router, RACE_TOKEN, &retry).await;
+    complete(&router, RACE_TOKEN, &retry, false).await;
+    cfg.queue
+        .read(|q| {
+            assert_eq!(
+                q.receipts["pending"].outcome,
+                pm_verifier_contract::protocol::Outcome::Passed
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        snapshot(&router).await["scheduler"]["resource_limit_early_stops"],
+        0
+    );
+}
+
+#[tokio::test]
+async fn third_attempt_requires_another_live_increase_after_16_to_32_gib() {
+    for (mem, expired) in [(32768, false), (65536, true), (65536, false)] {
+        let higher = mem > 32768 && !expired;
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, router) = ready_pat(dir.path()).await;
+        advertise(&router, 4000, 16384).await;
+        let first = claim(&router).await;
+        start(&router, WORKER_TOKEN, &first).await;
+        post_ok(
+            &router,
+            RACE_TOKEN,
+            "/v1/capacity",
+            Some(capacity(4000, 32768)),
+        )
+        .await;
+        assert_eq!(
+            limit(&router, WORKER_TOKEN, &first).await["status"],
+            "requeued"
+        );
+        let second = poll(&router).await;
+        start(&router, RACE_TOKEN, &second).await;
+        let mut next = capacity(4000, mem);
+        next["config_id"] = json!("config-2");
+        post_ok(&router, WORKER_TOKEN, "/v1/capacity", Some(next)).await;
+        if expired {
+            cfg.registry
+                .lock()
+                .unwrap()
+                .workers
+                .get_mut("static-core")
+                .unwrap()
+                .capacity_expires_at = 1;
+        }
+        let status = limit(&router, RACE_TOKEN, &second).await;
+        assert_eq!(
+            snapshot(&router).await["scheduler"]["resource_limit_early_stops"],
+            u64::from(!higher)
+        );
+        if higher {
+            assert_eq!(status["status"], "requeued");
+            assert!(poll(&router).await.is_null());
+            let third = claim(&router).await;
+            assert_eq!(third["lease"]["attempt"], 3);
+            start(&router, WORKER_TOKEN, &third).await;
+            complete(&router, WORKER_TOKEN, &third, false).await;
+        } else {
+            assert_eq!(status["status"], "completed");
+            // A late capacity refresh cannot reopen a signed terminal result.
+            let mut late = capacity(4000, 65536);
+            late["config_id"] = json!("config-2");
+            post_ok(&router, WORKER_TOKEN, "/v1/capacity", Some(late)).await;
+            assert!(claim(&router).await.is_null());
+        }
+    }
+}
