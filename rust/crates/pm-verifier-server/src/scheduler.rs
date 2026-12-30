@@ -1,7 +1,7 @@
 //! Process-local scheduling hints. Eligibility and admission remain queue/worker decisions.
 use crate::payload::LeanPayload;
 use pm_verifier_contract::{
-    protocol::{ExecutionLease, FailureClass, WorkerTres},
+    protocol::{ExecutionLease, WorkerTres},
     queue::JobRecord,
 };
 use serde::{Deserialize, Serialize};
@@ -73,16 +73,58 @@ impl JobTresDemand {
     }
 
     pub fn trusted(job: &JobRecord, hints: Option<&JobHints>, ttl: u64) -> Self {
-        Self::estimate(
+        let mut demand = Self::estimate(
             &job.request.capability,
-            !job.required_modules.is_empty() || hints.is_some_and(|h| h.affinity.mathlib),
-            job.attempt_history
-                .iter()
-                .any(|a| a.failure_class == Some(FailureClass::ResourceLimit)),
+            !job.required_modules.is_empty() || hints.is_some_and(JobHints::requires_mathlib),
+            job.attempt_history.iter().any(|a| a.was_resource_limit()),
             ttl,
             hints.and_then(|h| h.resource_hint),
-        )
+        );
+        for limit in job
+            .attempt_history
+            .iter()
+            .filter_map(|a| a.resource_limit.as_ref())
+        {
+            demand.raise_memory(limit.worker_mem_mib, limit.peak_rss_kb);
+        }
+        demand
     }
+
+    /// Leave room above both the failed total and measured peak. Bound the
+    /// RSS estimate like a Host hint, never clip the strict tier boundary.
+    pub fn raise_memory(&mut self, worker_mem_mib: Option<u64>, peak_rss_kb: Option<u64>) {
+        if let Some(mem) = worker_mem_mib {
+            self.mem_mib = self.mem_mib.max(mem.saturating_add(1));
+        }
+        if let Some(kb) = peak_rss_kb {
+            let with_margin = kb.saturating_mul(5).div_ceil(4 * 1024);
+            self.mem_mib = self.mem_mib.max(with_margin.min(1_048_576));
+        }
+    }
+}
+
+/// Apply before ranking, including the scalar Draft headroom check. Unknown
+/// ceilings allow failover to a different worker, never a same-worker retry.
+pub fn allows_resource_retry(
+    job: &JobRecord,
+    worker: &str,
+    config: Option<&str>,
+    mem_mib: Option<u64>,
+) -> bool {
+    job.attempt_history
+        .iter()
+        .filter(|a| a.was_resource_limit())
+        .all(|a| {
+            let same_worker = a.worker_id == worker;
+            let limit = a.resource_limit.as_ref();
+            match limit.and_then(|r| r.worker_mem_mib) {
+                None => !same_worker,
+                Some(failed) => {
+                    mem_mib.is_some_and(|mem| mem > failed)
+                        && (!same_worker || config != limit.and_then(|r| r.config_id.as_deref()))
+                }
+            }
+        })
 }
 
 #[derive(Clone)]
@@ -107,6 +149,10 @@ impl JobHints {
             resource_hint: None,
             recovered: true,
         }
+    }
+
+    pub fn requires_mathlib(&self) -> bool {
+        self.affinity.mathlib
     }
 
     pub fn conflicts_with(&self, other: &Self) -> bool {
@@ -175,6 +221,10 @@ impl TresBudget {
             .saturating_add(demand.est_duration_secs)
             .min(lease.expires_at);
         self.releases.push((finish, demand));
+    }
+
+    pub fn mem_mib_total(&self) -> u64 {
+        self.report.mem_mib_total
     }
 
     pub fn fits_total(&self, d: JobTresDemand) -> bool {
@@ -304,6 +354,8 @@ pub struct Scheduler {
     pub backfill_dispatches: u64,
     pub backfill_reservations: u64,
     pub draft_headroom_deferrals: u64,
+    pub resource_limit_early_stops: u64,
+    pub resource_limit_tier_skips: u64,
 }
 
 impl Default for Scheduler {
@@ -314,6 +366,8 @@ impl Default for Scheduler {
             backfill_dispatches: 0,
             backfill_reservations: 0,
             draft_headroom_deferrals: 0,
+            resource_limit_early_stops: 0,
+            resource_limit_tier_skips: 0,
             trusted_reserved_slots: 1,
         }
     }

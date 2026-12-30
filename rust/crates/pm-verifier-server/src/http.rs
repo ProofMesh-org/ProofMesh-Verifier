@@ -981,6 +981,53 @@ struct TrustedFilter {
     resources: Option<(String, bool, u64)>,
 }
 
+/// Checks shared by a live claim and the search for a larger retry tier.
+/// No sidecar reads while inspecting borrowed registry entries.
+struct TrustedPlacement<'a> {
+    id: &'a str,
+    member: Option<&'a str>,
+    modules: &'a BTreeSet<String>,
+    config: Option<&'a str>,
+}
+
+impl TrustedPlacement<'_> {
+    fn allows(
+        &self,
+        c: &Config,
+        job: &JobRecord,
+        submitters: &HashMap<String, String>,
+        t: u64,
+    ) -> bool {
+        if job.request.capability != c.cap
+            || job.request.environment_id != c.environment
+            || !job.resource_eligible(self.id, self.config, t)
+            || !job.required_modules.is_subset(self.modules)
+        {
+            return false;
+        }
+        if !job.required_modules.is_empty()
+            && job.attempt_history.iter().any(|a| {
+                a.worker_id == self.id
+                    && !a.retry_same_worker
+                    && a.outcome == Outcome::InfraFault
+                    && a.failure_class == Some(FailureClass::Environment)
+            })
+        {
+            return false;
+        }
+        if !c.allow_self_verify
+            && self.member.is_some_and(|member| {
+                submitters
+                    .get(&job.request.request_id)
+                    .is_some_and(|sub| sub.eq_ignore_ascii_case(member))
+            })
+        {
+            return false;
+        }
+        true
+    }
+}
+
 impl TrustedFilter {
     fn allows(
         &self,
@@ -989,33 +1036,17 @@ impl TrustedFilter {
         submitters: &HashMap<String, String>,
         t: u64,
     ) -> bool {
-        let wid = self.identity.worker_id.as_str();
-        let config = self.resources.as_ref().map(|(id, _, _)| id.as_str());
-        if job.request.capability != c.cap
-            || job.request.environment_id != c.environment
-            || !job.resource_eligible(wid, config, t)
-            || !job.required_modules.is_subset(&self.modules)
-        {
-            return false;
-        }
-        if !job.required_modules.is_empty()
-            && job.attempt_history.iter().any(|a| {
-                a.worker_id == wid
-                    && !a.retry_same_worker
-                    && a.outcome == Outcome::InfraFault
-                    && a.failure_class == Some(FailureClass::Environment)
-            })
-        {
-            return false;
-        }
-        if !self.identity.is_static
-            && !c.allow_self_verify
-            && self.identity.member_id.as_ref().is_some_and(|member| {
-                submitters
-                    .get(&job.request.request_id)
-                    .is_some_and(|sub| sub.eq_ignore_ascii_case(member))
-            })
-        {
+        let placement = TrustedPlacement {
+            id: &self.identity.worker_id,
+            member: self
+                .identity
+                .member_id
+                .as_deref()
+                .filter(|_| !self.identity.is_static),
+            modules: &self.modules,
+            config: self.resources.as_ref().map(|(id, _, _)| id.as_str()),
+        };
+        if !placement.allows(c, job, submitters, t) {
             return false;
         }
         if c.cap.starts_with("lean4:") && matches!(self.resources, Some((_, false, _))) {
@@ -1032,6 +1063,7 @@ impl TrustedFilter {
         q: &QueueState,
         t: u64,
         budget: Option<&TresBudget>,
+        count_skips: bool,
     ) -> Decision<String> {
         let mut active = Active::default();
         if c.supports_draft_queue() {
@@ -1056,6 +1088,7 @@ impl TrustedFilter {
                     .and_then(|w| w.trusted_reservation.clone()),
             )
         };
+        let mut tier_skips = 0u64;
         let candidates = q
             .jobs
             .values()
@@ -1064,6 +1097,18 @@ impl TrustedFilter {
                     && job.attempts < q.max_attempts
                     && job.dispatch_deadline().is_none_or(|deadline| deadline > t)
                     && self.allows(c, job, &submitters, t)
+            })
+            .filter(|job| {
+                let allowed = scheduler::allows_resource_retry(
+                    job,
+                    &self.identity.worker_id,
+                    self.resources.as_ref().map(|(id, _, _)| id.as_str()),
+                    budget.map(TresBudget::mem_mib_total),
+                );
+                if !allowed {
+                    tier_skips += 1;
+                }
+                allowed
             })
             .map(|job| {
                 let id = &job.request.request_id;
@@ -1130,6 +1175,12 @@ impl TrustedFilter {
                     .map(|(_, job)| &job.request.request_id),
             )
         };
+        // Count the primary scan once, excluding the Draft fallback recheck.
+        if count_skips && tier_skips > 0 {
+            let mut reg = c.registry.lock().unwrap();
+            let count = &mut reg.scheduler.resource_limit_tier_skips;
+            *count = count.saturating_add(tier_skips);
+        }
         Decision {
             selected: decision.selected.cloned(),
             reserved: decision.reserved,
@@ -1155,6 +1206,7 @@ impl TrustedFilter {
                 && job.attempts < q.max_attempts
                 && job.dispatch_deadline().is_none_or(|deadline| deadline > t)
                 && self.allows(c, job, &submitters, t)
+                && scheduler::allows_resource_retry(job, &self.identity.worker_id, None, None)
         })
     }
 }
@@ -1440,7 +1492,7 @@ pub(crate) async fn claim_once_for_worker_locked(
                     // the same eligibility as in QueueState::claim_best_filtered.
                     let reaped = q.reap_expired(t)?;
                     let exhausted = reaped.exhausted;
-                    let choice = filter.choose(c, q, t, trusted_budget.as_ref());
+                    let choice = filter.choose(c, q, t, trusted_budget.as_ref(), true);
                     let Some(id) = choice.selected else {
                         let changed = !reaped.requeued.is_empty() || !exhausted.is_empty();
                         return Ok(((None, choice.reserved, exhausted), changed));
@@ -1454,7 +1506,12 @@ pub(crate) async fn claim_once_for_worker_locked(
                         return Ok(((None, None, exhausted), true));
                     };
                     if let Some((config_id, _, _)) = &filter.resources {
-                        q.enable_resources_with_ack(&lease, config_id, ack)?;
+                        q.enable_resources_with_budget(
+                            &lease,
+                            config_id,
+                            ack,
+                            trusted_budget.as_ref().map(TresBudget::mem_mib_total),
+                        )?;
                         if !resource_mode {
                             q.start_execution(&lease.request_id, &lease.lease_id, wid, t)?;
                         }
@@ -1588,7 +1645,7 @@ pub(crate) async fn claim_once_for_worker_locked(
             // before taking the draft lock, then revalidate the worker gates.
             let (trusted_waiting, reserved) = match (&trusted_filter, &budget) {
                 (Some(filter), Some(budget)) if !q.jobs.is_empty() => {
-                    let choice = filter.choose(c, q, now(), Some(budget));
+                    let choice = filter.choose(c, q, now(), Some(budget), false);
                     (
                         choice.selected.is_some() || choice.reserved.is_some(),
                         choice.reserved,

@@ -2040,7 +2040,34 @@ async fn http_resource_limit_preserves_pat_worker_readiness_while_env_fault_cool
     assert_eq!(w1["environment_faults"], 0);
     assert!(w1["cooldown_until"].is_null());
 
-    // Claim attempt 2 and report genuine Environment fault -> must trip cooldown and clear trusted_dispatch.
+    // This worker stays ready for unrelated work, but cannot reclaim its
+    // own scalar resource-limit retry. A real Environment fault still cools it.
+    let (code, _, idle) = send_req(
+        &worker,
+        Method::POST,
+        "/v1/claim",
+        Some(pat_trusted),
+        caps,
+        None,
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(idle.is_null());
+    let (code, _, _) = send_json(
+        &internal,
+        Method::POST,
+        "/v1/enqueue-lean",
+        Some(HOST_TOKEN),
+        Some(sample_lean_payload(
+            "other-trusted",
+            "lean4:l1",
+            "theorem goal : True := by trivial\n",
+            false,
+            Some("alice"),
+        )),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
     let (code, _, claimed2) = send_req(
         &worker,
         Method::POST,
@@ -2051,7 +2078,7 @@ async fn http_resource_limit_preserves_pat_worker_readiness_while_env_fault_cool
     )
     .await;
     assert_eq!(code, Code::OK);
-    assert_eq!(claimed2["request"]["request_id"], "heavy-trusted-1");
+    assert_eq!(claimed2["request"]["request_id"], "other-trusted");
     let (code, _, _) = send_req(
         &worker,
         Method::POST,

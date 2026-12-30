@@ -1,6 +1,61 @@
 use super::*;
 use pm_verifier_contract::queue::{CompleteResult, TrustPolicy};
 
+/// An online tier is evidence for requeue, not a reservation. Recheck
+/// eligibility and actual free capacity when that worker polls.
+fn larger_tier_online(cfg: &Config, job: &JobRecord, peak_rss_kb: Option<u64>, t: u64) -> bool {
+    let Some(failed) = job.resource_mem_mib() else {
+        return false;
+    };
+    if job
+        .dispatch_deadline()
+        .is_some_and(|deadline| deadline <= t)
+    {
+        return false;
+    }
+    let reg = cfg.registry.lock().unwrap();
+    let hints = reg.job_hints.get(&job.request.request_id);
+    let mut demand = JobTresDemand::trusted(job, hints, cfg.lease_ttl_secs);
+    demand.raise_memory(Some(failed), peak_rss_kb);
+    let needs_mathlib =
+        cfg.cap.starts_with("lean4:") && hints.is_none_or(JobHints::requires_mathlib);
+    reg.workers.iter().any(|(id, w)| {
+        let Some(report) = w.capacity_tres else {
+            return false;
+        };
+        let placement = TrustedPlacement {
+            id,
+            member: w.member_id.as_deref().filter(|_| !w.is_static),
+            modules: &w.verified_modules,
+            config: w.capacity_config_id.as_deref(),
+        };
+        let same_config = job
+            .active_lease
+            .as_ref()
+            .is_some_and(|l| l.worker_id == *id)
+            && placement.config == job.resource_config_id();
+        w.trusted
+            && w.is_online(t)
+            && w.has_live_capacity(t)
+            && w.admission_slots(t) > 0
+            && !w.dispatch_blocked(t, cfg.canary_interval)
+            && !same_config
+            && report.mem_mib_total > failed
+            && TresBudget::new(report).fits_total(demand)
+            && (!needs_mathlib || w.capacity_mathlib)
+            && scheduler::allows_resource_retry(
+                job,
+                id,
+                placement.config,
+                Some(report.mem_mib_total),
+            )
+            && placement.allows(cfg, job, &reg.submitters, t)
+            && !cfg
+                .quarantine
+                .is_identity_quarantined(id, w.member_id.as_deref())
+    })
+}
+
 pub(super) fn settle(
     cfg: &Config,
     worker: &WorkerIdentity,
@@ -14,11 +69,13 @@ pub(super) fn settle(
     let (elapsed_ms, peak_rss_kb) = (receipt.elapsed_ms, receipt.peak_rss_kb);
     let mut sample = None;
     let mut declared_job = false;
-    let (result, _) = cfg.queue.transact_maybe_with_rollback(
+    let (result, lease_config_id, worker_mem_mib, _) = cfg.queue.transact_maybe_with_rollback(
         |q| {
             // Settlement clears the active resource lease, including on retry.
             let mut lease_config_id = None;
+            let mut worker_mem_mib = None;
             if let Some(job) = q.jobs.get(&request_id) {
+                worker_mem_mib = job.resource_mem_mib();
                 lease_config_id = job.resource_config_id().map(str::to_owned);
                 declared_job = !job.required_modules.is_empty();
                 // A completed replay may have already removed its sidecar.
@@ -27,7 +84,17 @@ pub(super) fn settle(
                 }
             }
             let policy = TrustPolicy::with_trusted_executor(&worker.worker_id)?;
-            let result = q.complete_trusted(receipt, &policy, now(), retry_same_worker)?;
+            let current = now();
+            let result = q.complete_trusted_with_escalation(
+                receipt,
+                &policy,
+                current,
+                retry_same_worker,
+                |job| larger_tier_online(cfg, job, peak_rss_kb, current),
+            )?;
+            let early_stop = matches!(result, CompleteResult::Completed { .. })
+                && failure_class == Some(FailureClass::ResourceLimit)
+                && attempt < q.max_attempts;
             // Recheck member-wide quarantine immediately before either a new
             // signature or a replay repair. An error discards the queue change.
             let sign = |receipt: &Receipt| {
@@ -53,9 +120,9 @@ pub(super) fn settle(
                 }
                 CompleteResult::Requeued { .. } => {}
             }
-            Ok(((result, lease_config_id), true))
+            Ok(((result, lease_config_id, worker_mem_mib, early_stop), true))
         },
-        |(result, lease_config_id)| {
+        |(result, lease_config_id, _, early_stop)| {
             let terminal = !matches!(result, CompleteResult::Requeued { .. });
             if terminal {
                 cfg.payloads.remove(&request_id);
@@ -78,6 +145,10 @@ pub(super) fn settle(
             if matches!(result, CompleteResult::Replayed { .. }) {
                 return;
             }
+            if *early_stop {
+                let count = &mut reg.scheduler.resource_limit_early_stops;
+                *count = count.saturating_add(1);
+            }
             if let Some(w) = reg.touch(worker, t) {
                 w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
                 w.record_peak_rss_kb(peak_rss_kb);
@@ -95,7 +166,7 @@ pub(super) fn settle(
                 crate::telemetry::now_ms(),
             );
         },
-        |(result, _)| {
+        |(result, ..)| {
             // A repaired signature for a previously committed receipt remains valid.
             if matches!(result, CompleteResult::Completed { .. }) {
                 cfg.signer.remove(&request_id);
@@ -110,7 +181,8 @@ pub(super) fn settle(
             .record_verified_sample(&sample);
     }
     if matches!(result, CompleteResult::Requeued { .. }) {
-        if declared_job {
+        // A single notification may wake only an excluded worker.
+        if declared_job || failure_class == Some(FailureClass::ResourceLimit) {
             cfg.notify_trusted.notify_waiters();
         } else {
             cfg.notify_trusted.notify_one();
@@ -134,6 +206,9 @@ pub(super) fn settle(
             "epoch": epoch,
             "outcome": outcome,
             "failure_class": failure_class,
+            "worker_mem_mib": worker_mem_mib,
+            "config_id": lease_config_id,
+            "peak_rss_kb": peak_rss_kb,
         })
     );
     Ok(Json(response))

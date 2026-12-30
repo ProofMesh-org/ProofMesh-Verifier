@@ -419,11 +419,8 @@ async fn replays_neither_reset_nor_escalate_worker_cooldown() {
     let passed = make_receipt(&claim(&router, token).await, "passed", None);
     assert_eq!(submit(&router, token, &passed).await["status"], "completed");
     enqueue(&router, "retried").await;
-    let budget = make_receipt(
-        &claim(&router, token).await,
-        "infra_fault",
-        Some("resource_limit"),
-    );
+    // Use a retryable fault that still permits the same legacy worker.
+    let budget = make_receipt(&claim(&router, token).await, "infra_fault", Some("timeout"));
     assert_eq!(submit(&router, token, &budget).await["status"], "requeued");
     let stats = worker_stats(&router).await;
     assert_eq!(stats["jobs_failed"], 1);

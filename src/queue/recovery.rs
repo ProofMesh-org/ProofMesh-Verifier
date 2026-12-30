@@ -115,6 +115,7 @@ impl QueueState {
                     failure_class: Some(FailureClass::Timeout),
                     detail: Some(super::LEASE_EXPIRED.to_string()),
                     retry_same_worker: false,
+                    resource_limit: None,
                     recorded_at: now,
                 });
             }

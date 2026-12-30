@@ -9,8 +9,8 @@
 //!   `sync_all()`, and atomic rename.
 //! * `open()` only creates an empty queue on `ErrorKind::NotFound` and fails
 //!   closed on permission, size-limit, JSON, or state-invariant errors.
-//! * `Outcome::InfraFault` requeues back to `Queued` until `max_attempts`,
-//!   clearing the lease and preserving attempt history.
+//! * Retryable infrastructure faults clear the lease and preserve attempt
+//!   history. Trusted settlement can stop before `max_attempts`.
 //! * Monotonic `last_clock`, `lease_ttl > 0`, checked `now + ttl`, and
 //!   `u64::checked_add(1)` for `epoch`/`lease_seq` prevent rollback, wrap, and
 //!   lease-collision bugs.
@@ -176,12 +176,27 @@ pub struct AttemptRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry_same_worker: bool,
     pub recorded_at: u64,
+    /// Scheduling observations only. Older snapshot readers reject unknown fields.
+    #[serde(skip)]
+    pub resource_limit: Option<ResourceLimitContext>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceLimitContext {
+    pub worker_mem_mib: Option<u64>,
+    pub peak_rss_kb: Option<u64>,
+    pub config_id: Option<String>,
 }
 
 // Recovery writes this small sentinel inline, even when diagnostics are externalized.
 const LEASE_EXPIRED: &str = "lease_expired";
 
 impl AttemptRecord {
+    pub fn was_resource_limit(&self) -> bool {
+        self.outcome == Outcome::InfraFault
+            && self.failure_class == Some(FailureClass::ResourceLimit)
+    }
+
     fn was_execution_timeout(&self) -> bool {
         self.outcome == Outcome::InfraFault
             && self.failure_class == Some(FailureClass::Timeout)
@@ -189,10 +204,11 @@ impl AttemptRecord {
     }
 }
 
-#[derive(Default)]
-struct RetryPolicy {
-    same_worker: bool,
-    stop_repeated_timeouts: bool,
+enum RetryPolicy<'a> {
+    Offline,
+    Trusted {
+        larger_tier_online: &'a dyn Fn(&JobRecord) -> bool,
+    },
 }
 
 fn valid_requirements(request: &Request, modules: &BTreeSet<String>) -> bool {
@@ -206,6 +222,9 @@ struct ResourceLease {
     // Valid only on the live in-process snapshot. Never persist operation IDs.
     #[serde(skip)]
     ack: Option<[u8; 32]>,
+    // Capture the grant, not a later heartbeat or replacement configuration.
+    #[serde(skip)]
+    worker_mem_mib: Option<u64>,
     config_id: String,
     started: bool,
 }
@@ -254,6 +273,10 @@ impl JobRecord {
                     .unwrap_or_else(|| self.attempt_history.last().map_or(0, |a| a.recorded_at)),
             ),
         }
+    }
+
+    pub fn resource_mem_mib(&self) -> Option<u64> {
+        self.resource.as_ref()?.worker_mem_mib
     }
 
     pub fn resource_config_id(&self) -> Option<&str> {
@@ -916,15 +939,13 @@ impl QueueState {
             receipt,
             trust_policy,
             now,
-            RetryPolicy {
-                same_worker: retry_same_worker,
-                ..Default::default()
-            },
+            retry_same_worker,
+            RetryPolicy::Offline,
         )
     }
 
-    /// The server allows one retry after an execution timeout. Keep the
-    /// offline contract and the independent draft queue on their own policies.
+    /// Stop after two consecutive execution timeouts or resource limits
+    /// when no live scheduler is available to identify a larger memory tier.
     pub fn complete_trusted(
         &mut self,
         receipt: Receipt,
@@ -932,13 +953,28 @@ impl QueueState {
         now: u64,
         retry_same_worker: bool,
     ) -> Result<CompleteResult, QueueError> {
+        self.complete_trusted_with_escalation(receipt, trust_policy, now, retry_same_worker, |_| {
+            false
+        })
+    }
+
+    /// Consult live capacity only after a proven increase between consecutive
+    /// failures. The server must also enforce the higher demand at dispatch.
+    pub fn complete_trusted_with_escalation(
+        &mut self,
+        receipt: Receipt,
+        trust_policy: &TrustPolicy,
+        now: u64,
+        retry_same_worker: bool,
+        larger_tier_online: impl Fn(&JobRecord) -> bool,
+    ) -> Result<CompleteResult, QueueError> {
         self.settle(
             receipt,
             trust_policy,
             now,
-            RetryPolicy {
-                same_worker: retry_same_worker,
-                stop_repeated_timeouts: true,
+            retry_same_worker,
+            RetryPolicy::Trusted {
+                larger_tier_online: &larger_tier_online,
             },
         )
     }
@@ -948,7 +984,8 @@ impl QueueState {
         receipt: Receipt,
         trust_policy: &TrustPolicy,
         now: u64,
-        retry: RetryPolicy,
+        retry_same_worker: bool,
+        retry: RetryPolicy<'_>,
     ) -> Result<CompleteResult, QueueError> {
         receipt.validate()?;
         self.check_clock(now)?;
@@ -1017,16 +1054,31 @@ impl QueueState {
         }
         // Use only the immediately preceding persisted attempt. Expired leases
         // share the timeout class but do not establish a second execution.
-        let repeated_timeout = retry.stop_repeated_timeouts
-            && receipt.failure_class == Some(FailureClass::Timeout)
-            && job.attempt_history.last().is_some_and(|previous| {
-                previous.attempt.checked_add(1) == Some(receipt.attempt)
-                    && previous.was_execution_timeout()
-            });
-        let will_requeue = !repeated_timeout
-            && receipt.outcome == Outcome::InfraFault
+        let previous = job
+            .attempt_history
+            .last()
+            .filter(|a| a.attempt.checked_add(1) == Some(receipt.attempt));
+        let will_requeue = receipt.outcome == Outcome::InfraFault
             && receipt.failure_class != Some(FailureClass::InvalidInput)
-            && job.attempts < self.max_attempts;
+            && job.attempts < self.max_attempts
+            && match (retry, previous, receipt.failure_class) {
+                (RetryPolicy::Trusted { .. }, Some(prev), Some(FailureClass::Timeout)) => {
+                    !prev.was_execution_timeout()
+                }
+                (
+                    RetryPolicy::Trusted { larger_tier_online },
+                    Some(prev),
+                    Some(FailureClass::ResourceLimit),
+                ) if prev.was_resource_limit() => {
+                    prev.resource_limit
+                        .as_ref()
+                        .and_then(|r| r.worker_mem_mib)
+                        .zip(job.resource_mem_mib())
+                        .is_some_and(|(old, current)| current > old)
+                        && larger_tier_online(job)
+                }
+                _ => true,
+            };
         if !will_requeue && self.receipts.len() >= MAX_QUEUE_RECEIPTS {
             return Err(QueueError::CapacityExceeded("receipts"));
         }
@@ -1038,8 +1090,15 @@ impl QueueState {
             .get_mut(&receipt.request_id)
             .expect("job verified above");
         job.active_lease = None;
-        job.resource = None;
+        let resource = job.resource.take();
         job.attempt_history.push(AttemptRecord {
+            resource_limit: (receipt.failure_class == Some(FailureClass::ResourceLimit)).then(
+                || ResourceLimitContext {
+                    worker_mem_mib: resource.as_ref().and_then(|r| r.worker_mem_mib),
+                    config_id: resource.map(|r| r.config_id),
+                    peak_rss_kb: receipt.peak_rss_kb,
+                },
+            ),
             attempt: receipt.attempt,
             epoch: receipt.epoch,
             lease_id: receipt.lease_id.clone(),
@@ -1047,7 +1106,7 @@ impl QueueState {
             outcome: receipt.outcome,
             failure_class: receipt.failure_class,
             detail: receipt.detail.clone(),
-            retry_same_worker: retry.same_worker
+            retry_same_worker: retry_same_worker
                 && !job.required_modules.is_empty()
                 && receipt.outcome == Outcome::InfraFault
                 && receipt.failure_class == Some(FailureClass::Environment),

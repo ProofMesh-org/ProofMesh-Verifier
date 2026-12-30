@@ -332,7 +332,62 @@ fn trusted_timeouts_stop_after_one_retry_and_replay_after_restart() {
 }
 
 #[test]
-fn only_consecutive_trusted_execution_timeouts_shorten_the_retry_budget() {
+fn resource_limits_stop_on_equal_or_lower_tiers_and_after_snapshot_reload() {
+    for (second_mem, reload) in [(16384, false), (8192, false), (32768, true)] {
+        let dir = TempDir::new("resource-limit");
+        let req = sample_request("limited", "lean4:l1");
+        let mut store = QueueStore::in_state_dir(&dir.path);
+        for (worker, mem, t) in [("small", 16384, 10), ("other", second_mem, 20)] {
+            let policy = TrustPolicy::with_trusted_executor(worker).unwrap();
+            store
+                .transact(|q| {
+                    if t == 10 {
+                        q.enqueue(req.clone())?;
+                    }
+                    let lease = q.claim(worker, &[], t, 10)?.unwrap();
+                    q.enable_resources_with_budget(&lease, "config-1", None, Some(mem))?;
+                    q.start_execution("limited", &lease.lease_id, worker, t)?;
+                    let receipt = Receipt::from_request_and_lease(
+                        &req,
+                        &lease,
+                        Outcome::InfraFault,
+                        Some(FailureClass::ResourceLimit),
+                        false,
+                        None,
+                    )
+                    .with_metrics(None, Some(4096));
+                    let result = q.complete_trusted_with_escalation(
+                        receipt.clone(),
+                        &policy,
+                        t + 1,
+                        false,
+                        |_| panic!("no proven escalation"),
+                    )?;
+                    if t == 10 {
+                        assert!(matches!(result, CompleteResult::Requeued { .. }));
+                    } else {
+                        assert_eq!(result, CompleteResult::Completed { receipt });
+                        assert!(q.claim("third", &[], t + 2, 10)?.is_none());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            if t == 10 {
+                let snapshot = fs::read_to_string(store.queue_path()).unwrap();
+                assert!(!snapshot.contains("worker_mem_mib"));
+                assert!(!snapshot.contains("config_id"));
+                assert!(!snapshot.contains("peak_rss_kb"));
+                assert!(!snapshot.contains("\"resource_limit\":"));
+                if reload {
+                    store = QueueStore::in_state_dir(&dir.path);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn only_consecutive_trusted_execution_failures_of_the_same_class_shorten_the_budget() {
     let req = sample_request("timeout", "lean4:l1");
     let policy = TrustPolicy::with_trusted_executor("worker").unwrap();
     for (trusted, faults) in [
@@ -354,6 +409,31 @@ fn only_consecutive_trusted_execution_timeouts_shorten_the_retry_budget() {
             ],
         ),
         (false, vec![Some(FailureClass::Timeout); 2]),
+        (false, vec![Some(FailureClass::ResourceLimit); 2]),
+        (
+            true,
+            vec![
+                Some(FailureClass::ResourceLimit),
+                Some(FailureClass::Environment),
+                Some(FailureClass::ResourceLimit),
+            ],
+        ),
+        (
+            true,
+            vec![
+                Some(FailureClass::ResourceLimit),
+                None,
+                Some(FailureClass::ResourceLimit),
+            ],
+        ),
+        (
+            true,
+            vec![
+                Some(FailureClass::ResourceLimit),
+                Some(FailureClass::Timeout),
+                Some(FailureClass::ResourceLimit),
+            ],
+        ),
     ] {
         let mut q = QueueState::new(4).unwrap();
         q.enqueue(req.clone()).unwrap();

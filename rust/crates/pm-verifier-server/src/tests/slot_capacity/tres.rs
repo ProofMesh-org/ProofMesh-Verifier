@@ -154,6 +154,20 @@ async fn resource_limit_retry_requires_heavy_capacity_even_after_an_init_hint() 
         0
     );
     advertise(&router, 4000, 16384).await;
+    assert!(claim(&router).await.is_null());
+    let mut upgraded = capacity(4000, 16384);
+    upgraded["config_id"] = json!("config-2");
+    upgraded["tres"]["mem_mib_available"] = json!(12287);
+    post_ok(
+        &router,
+        WORKER_TOKEN,
+        "/v1/capacity",
+        Some(upgraded.clone()),
+    )
+    .await;
+    assert!(claim(&router).await.is_null());
+    upgraded["tres"]["mem_mib_available"] = json!(12288);
+    post_ok(&router, WORKER_TOKEN, "/v1/capacity", Some(upgraded)).await;
     assert_eq!(claim(&router).await["lease"]["attempt"], 2);
 }
 
@@ -560,3 +574,5 @@ async fn exhausted_jobs_forget_hints_on_maintenance_and_claim_reap() {
             .contains_key("timeout"));
     }
 }
+
+mod resource_limit;

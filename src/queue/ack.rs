@@ -39,6 +39,17 @@ impl QueueState {
         config_id: &str,
         ack: Option<[u8; 32]>,
     ) -> Result<(), QueueError> {
+        self.enable_resources_with_budget(lease, config_id, ack, None)
+    }
+
+    /// Bind the admission-time memory ceiling to the same lease as the ack.
+    pub fn enable_resources_with_budget(
+        &mut self,
+        lease: &ExecutionLease,
+        config_id: &str,
+        ack: Option<[u8; 32]>,
+        worker_mem_mib: Option<u64>,
+    ) -> Result<(), QueueError> {
         let job = self
             .jobs
             .get_mut(&lease.request_id)
@@ -52,6 +63,7 @@ impl QueueState {
         job.resource = Some(ResourceLease {
             config_id: config_id.into(),
             started: false,
+            worker_mem_mib,
             ack,
         });
         Ok(())

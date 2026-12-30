@@ -943,6 +943,8 @@ impl WorkerRegistry {
                 "affinity_hits": self.scheduler.affinity_hits,
                 "draft_headroom_deferrals": self.scheduler.draft_headroom_deferrals,
                 "trusted_reserved_slots": self.scheduler.trusted_reserved_slots,
+                "resource_limit_early_stops": self.scheduler.resource_limit_early_stops,
+                "resource_limit_tier_skips": self.scheduler.resource_limit_tier_skips,
             },
             "online_workers": online_workers,
             "total_workers": workers_json.len() as u64,
