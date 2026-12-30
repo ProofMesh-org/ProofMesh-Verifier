@@ -18,10 +18,6 @@ fn resource_retry(
     let failed = job.resource_mem_mib();
     let reg = cfg.registry.lock().unwrap();
     let hints = reg.job_hints.get(&job.request.request_id);
-    let demand =
-        |retry| JobTresDemand::after_limit(job, hints, cfg.lease_ttl_secs, peak_rss_kb, retry);
-    let escalated = demand(ResourceRetry::Escalate);
-    let recovery = demand(ResourceRetry::Recover);
     let needs_mathlib =
         cfg.cap.starts_with("lean4:") && hints.is_none_or(JobHints::requires_mathlib);
     let mut choice = ResourceRetry::Stop;
@@ -55,10 +51,19 @@ fn resource_retry(
             .as_ref()
             .is_some_and(|l| l.worker_id == *id);
         if let Some(report) = w.capacity_tres {
-            let budget = TresBudget::new(report);
+            let budget = TresBudget::new(report, w.max_slots());
+            let fits = |retry| {
+                budget.fits_total(budget.after_limit(
+                    job,
+                    hints,
+                    cfg.lease_ttl_secs,
+                    peak_rss_kb,
+                    retry,
+                ))
+            };
             if let Some(mem) = failed {
                 if report.mem_mib_total > mem
-                    && budget.fits_total(escalated)
+                    && fits(ResourceRetry::Escalate)
                     && (!same_worker || placement.config != job.resource_config_id())
                 {
                     return ResourceRetry::Escalate;
@@ -67,7 +72,7 @@ fn resource_retry(
                     continue;
                 }
             }
-            if !budget.fits_total(recovery) {
+            if !fits(ResourceRetry::Recover) {
                 continue;
             }
         }

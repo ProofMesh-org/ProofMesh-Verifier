@@ -77,8 +77,8 @@ struct DraftJob {
 }
 
 impl DraftJob {
-    fn demand(&self, ttl: u64) -> JobTresDemand {
-        JobTresDemand::estimate(
+    fn demand(&self, budget: &TresBudget, ttl: u64) -> JobTresDemand {
+        budget.estimate(
             &self.payload.request.capability,
             self.requires_mathlib,
             self.resource_retry,
@@ -128,7 +128,7 @@ impl DraftQueue {
             .values()
             .filter(|a| a.lease.worker_id == worker && a.lease.expires_at > now)
         {
-            budget.charge(&a.lease, a.job.demand(ttl), grants);
+            budget.charge(&a.lease, a.job.demand(budget, ttl), grants);
         }
     }
 
@@ -361,7 +361,7 @@ impl DraftQueue {
             budget.select(
                 now,
                 reserved,
-                candidates.map(|(rank, index, j)| (rank, index, j.demand(lease_ttl_secs))),
+                candidates.map(|(rank, index, j)| (rank, index, j.demand(budget, lease_ttl_secs))),
                 |_, t| t,
             )
         } else {

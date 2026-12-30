@@ -141,6 +141,11 @@ The heavy class takes precedence. Each duration is capped at the lease TTL.
 | Mathlib or any required modules | 1,000 | 6,144 | 180 |
 | L2, L1 glue, or a retry after `resource_limit` | 1,000 | 12,288 | 300 |
 
+On a single-slot worker with 1–999 millicores, the default CPU demand for
+one throttled Lean thread is the full quota, including probes and canaries.
+After `resource_limit`, the CPU minimum is the larger of that quota and
+the explicit CPU hint, if present.
+
 Hosts can supply `"resource_hint": {"cpu_millis": 2000, "mem_mib": 8192, "est_duration_secs": 90}`
 on `POST /v1/enqueue-lean`. All three fields must be positive integers.
 The respective maxima are 64,000 millicores, 1,048,576 MiB and 3,600 seconds.

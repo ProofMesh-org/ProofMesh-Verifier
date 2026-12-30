@@ -1137,7 +1137,7 @@ impl TrustedFilter {
                     (
                         rank,
                         id,
-                        JobTresDemand::trusted(job, hints.get(id), c.lease_ttl_secs),
+                        budget.trusted_demand(job, hints.get(id), c.lease_ttl_secs),
                     )
                 }),
                 |id, computed| {
@@ -1211,8 +1211,8 @@ impl TrustedFilter {
     }
 }
 
-fn challenge_demand(c: &Config) -> JobTresDemand {
-    JobTresDemand::estimate(&c.cap, true, false, c.lease_ttl_secs, None)
+fn challenge_demand(c: &Config, budget: &TresBudget) -> JobTresDemand {
+    budget.estimate(&c.cap, true, false, c.lease_ttl_secs, None)
 }
 
 /// The worker gate excludes new assignments and settlement across these
@@ -1226,13 +1226,17 @@ fn worker_load(c: &Config, wid: &str) -> Result<(u64, u64, Option<TresBudget>), 
             .and_then(|w| w.capacity_tres.map(|report| (w, report)))
         {
             Some((w, report)) => {
-                let mut budget = TresBudget::new(report);
+                let mut budget = TresBudget::new(report, w.max_slots());
                 if let Some(s) = w
                     .synthetic
                     .as_ref()
                     .filter(|s| (s.started || s.claimed) && s.lease.expires_at > now())
                 {
-                    budget.charge(&s.lease, challenge_demand(c), &w.grants_since_report);
+                    budget.charge(
+                        &s.lease,
+                        challenge_demand(c, &budget),
+                        &w.grants_since_report,
+                    );
                 }
                 (Some(budget), w.grants_since_report.clone())
             }
@@ -1258,7 +1262,7 @@ fn worker_load(c: &Config, wid: &str) -> Result<(u64, u64, Option<TresBudget>), 
                 .collect();
             let reg = c.registry.lock().unwrap();
             for (job, lease) in active {
-                let demand = JobTresDemand::trusted(
+                let demand = budget.trusted_demand(
                     job,
                     reg.job_hints.get(&lease.request_id),
                     c.lease_ttl_secs,
@@ -1358,7 +1362,7 @@ pub(crate) async fn claim_once_for_worker_locked(
         // Check a new or recovered challenge before mutating canary state.
         let challenge_fits = budget
             .as_ref()
-            .is_none_or(|b| b.fits_free(challenge_demand(cfg)));
+            .is_none_or(|b| b.fits_free(challenge_demand(cfg, b)));
         if w.is_cooling(t) || w.is_chronically_degraded() || w.synthetic_retry_until > t || excluded
         {
             (true, None, false)

@@ -40,16 +40,23 @@ impl JobTresDemand {
             && (1..=1_048_576).contains(&self.mem_mib)
             && (1..=3600).contains(&self.est_duration_secs)
     }
+}
 
+impl TresBudget {
     pub fn estimate(
+        &self,
         cap: &str,
         mathlib_or_modules: bool,
         resource_retry: bool,
         ttl: u64,
-        hint: Option<Self>,
-    ) -> Self {
-        // Even probes and heavy jobs can run with one Lean thread.
-        let cpu_millis = 1000;
+        hint: Option<JobTresDemand>,
+    ) -> JobTresDemand {
+        // One throttled thread defines both the default and the retry floor.
+        // A larger explicit hint remains binding on every attempt.
+        let cpu_millis = match (self.max_slots, self.report.cpu_millis_total) {
+            (1, total @ 1..=999) => total,
+            _ => 1000,
+        };
         let (mem_mib, seconds) = if resource_retry || matches!(cap, "lean4:l2" | "lean4:l1-glue") {
             (12288, 300)
         } else if mathlib_or_modules {
@@ -57,7 +64,7 @@ impl JobTresDemand {
         } else {
             (1024, 60)
         };
-        let mut demand = hint.unwrap_or(Self {
+        let mut demand = hint.unwrap_or(JobTresDemand {
             cpu_millis,
             mem_mib,
             est_duration_secs: seconds,
@@ -72,26 +79,38 @@ impl JobTresDemand {
         demand
     }
 
-    pub fn trusted(job: &JobRecord, hints: Option<&JobHints>, ttl: u64) -> Self {
+    pub fn trusted_demand(
+        &self,
+        job: &JobRecord,
+        hints: Option<&JobHints>,
+        ttl: u64,
+    ) -> JobTresDemand {
         let retry = job.attempt_history.iter().any(|a| a.was_resource_limit());
-        Self::trusted_estimate(job, hints, ttl, retry)
+        self.trusted_estimate(job, hints, ttl, retry)
     }
 
     /// Include the pending failure before settlement appends it to history.
     pub fn after_limit(
+        &self,
         job: &JobRecord,
         hints: Option<&JobHints>,
         ttl: u64,
         peak_rss_kb: Option<u64>,
         retry: ResourceRetry,
-    ) -> Self {
-        let mut demand = Self::trusted_estimate(job, hints, ttl, true);
+    ) -> JobTresDemand {
+        let mut demand = self.trusted_estimate(job, hints, ttl, true);
         demand.raise_memory(job.resource_mem_mib(), peak_rss_kb, retry);
         demand
     }
 
-    fn trusted_estimate(job: &JobRecord, hints: Option<&JobHints>, ttl: u64, retry: bool) -> Self {
-        let mut demand = Self::estimate(
+    fn trusted_estimate(
+        &self,
+        job: &JobRecord,
+        hints: Option<&JobHints>,
+        ttl: u64,
+        retry: bool,
+    ) -> JobTresDemand {
+        let mut demand = self.estimate(
             &job.request.capability,
             !job.required_modules.is_empty() || hints.is_some_and(JobHints::requires_mathlib),
             retry,
@@ -107,7 +126,9 @@ impl JobTresDemand {
         }
         demand
     }
+}
 
+impl JobTresDemand {
     fn raise_memory(
         &mut self,
         worker_mem_mib: Option<u64>,
@@ -225,6 +246,7 @@ impl TrustedReservation {
 #[derive(Clone)]
 pub struct TresBudget {
     report: WorkerTres,
+    max_slots: u8,
     free_cpu: u64,
     free_mem: u64,
     releases: Vec<(u64, JobTresDemand)>,
@@ -233,9 +255,10 @@ pub struct TresBudget {
 }
 
 impl TresBudget {
-    pub fn new(report: WorkerTres) -> Self {
+    pub fn new(report: WorkerTres, max_slots: u8) -> Self {
         Self {
             report,
+            max_slots,
             free_cpu: report.cpu_millis_total,
             free_mem: report.mem_mib_total,
             releases: vec![],
@@ -545,25 +568,67 @@ mod tests {
         }
     }
 
+    fn budget(cpu: u64, available: u64, mem: u64, free_mem: u64, max_slots: u8) -> TresBudget {
+        TresBudget::new(
+            WorkerTres {
+                cpu_millis_total: cpu,
+                cpu_millis_available: available,
+                mem_mib_total: mem,
+                mem_mib_available: free_mem,
+            },
+            max_slots,
+        )
+    }
+
+    #[test]
+    fn only_single_slot_subcore_workers_scale_implicit_cpu() {
+        for (cpu, slots, expected) in [(1, 1, 1), (999, 1, 999), (500, 2, 1000), (1500, 1, 1000)] {
+            let budget = budget(cpu, cpu, 16384, 16384, slots);
+            let implicit = budget.estimate("lean4:l1", false, false, 600, None);
+            assert_eq!(implicit, demand(expected, 1024, 60));
+            let explicit = demand(1000, 1024, 60);
+            assert_eq!(
+                budget.estimate("lean4:l1", false, false, 600, Some(explicit)),
+                explicit
+            );
+        }
+        let mut budget = budget(500, 500, 16384, 16384, 1);
+        let implicit = budget.estimate("lean4:l1", false, false, 600, None);
+        budget.charge(&lease(0, 120), implicit, &BTreeSet::new());
+        assert_eq!(budget.free().0, 0);
+        assert_eq!(budget.releases, [(60, demand(500, 1024, 60))]);
+    }
+
+    #[test]
+    fn subcore_retry_keeps_larger_hints_and_heavy_minimums() {
+        let budget = budget(500, 500, 16384, 16384, 1);
+        for (hint, expected) in [(250, 500), (500, 500), (1500, 1500)] {
+            let retry = budget.estimate("lean4:l1", false, true, 600, Some(demand(hint, 1024, 60)));
+            assert_eq!(retry, demand(expected, 12288, 300));
+            assert_eq!(budget.fits_total(retry), hint <= 500);
+        }
+    }
+
     #[test]
     fn estimates_distinguish_modules_heavy_lanes_and_resource_retries() {
+        let budget = budget(4000, 4000, 16384, 16384, 4);
         for cap in ["lean4:l1", "lean4:l1-draft"] {
             assert_eq!(
-                JobTresDemand::estimate(cap, false, false, 600, None),
+                budget.estimate(cap, false, false, 600, None),
                 demand(1000, 1024, 60)
             );
             assert_eq!(
-                JobTresDemand::estimate(cap, true, false, 600, None),
+                budget.estimate(cap, true, false, 600, None),
                 demand(1000, 6144, 180)
             );
             assert_eq!(
-                JobTresDemand::estimate(cap, false, true, 600, Some(demand(1000, 1024, 60))),
+                budget.estimate(cap, false, true, 600, Some(demand(1000, 1024, 60))),
                 demand(1000, 12288, 300)
             );
         }
         for cap in ["lean4:l2", "lean4:l1-glue"] {
             assert_eq!(
-                JobTresDemand::estimate(cap, false, false, 120, None),
+                budget.estimate(cap, false, false, 120, None),
                 demand(1000, 12288, 120)
             );
         }
@@ -584,12 +649,7 @@ mod tests {
     #[test]
     fn backfill_respects_acquisition_time_after_renewal_and_inclusive_boundary() {
         for expiry in [400, 900] {
-            let mut budget = TresBudget::new(WorkerTres {
-                cpu_millis_total: 4000,
-                cpu_millis_available: 3000,
-                mem_mib_total: 16384,
-                mem_mib_available: 8192,
-            });
+            let mut budget = budget(4000, 3000, 16384, 8192, 4);
             budget.charge(
                 &lease(100, expiry),
                 demand(2000, 8192, 180),
@@ -616,12 +676,7 @@ mod tests {
 
     #[test]
     fn post_report_grants_debit_both_reported_dimensions() {
-        let mut budget = TresBudget::new(WorkerTres {
-            cpu_millis_total: 6000,
-            cpu_millis_available: 4000,
-            mem_mib_total: 36864,
-            mem_mib_available: 27392,
-        });
+        let mut budget = budget(6000, 4000, 36864, 27392, 4);
         let init = lease(0, 120);
         let mut burst = lease(0, 120); // Same-second grants need distinct identities.
         burst.lease_id = "lease-0000000000000002".into();
@@ -638,12 +693,7 @@ mod tests {
 
     #[test]
     fn trusted_deadline_stays_at_ninety_when_a_draft_changes_the_forecast() {
-        let mut budget = TresBudget::new(WorkerTres {
-            cpu_millis_total: 8000,
-            cpu_millis_available: 3000,
-            mem_mib_total: 16384,
-            mem_mib_available: 14336,
-        });
+        let mut budget = budget(8000, 3000, 16384, 14336, 4);
         let head = demand(6000, 1024, 120);
         let grants = BTreeSet::new();
         budget.charge(&lease(0, 120), demand(3000, 1024, 90), &grants);
@@ -676,12 +726,7 @@ mod tests {
 
     #[test]
     fn reserve_waits_for_both_dimensions_and_skips_impossible_heads() {
-        let mut budget = TresBudget::new(WorkerTres {
-            cpu_millis_total: 4000,
-            cpu_millis_available: 1000,
-            mem_mib_total: 8192,
-            mem_mib_available: 4096,
-        });
+        let mut budget = budget(4000, 1000, 8192, 4096, 4);
         budget.charge(&lease(100, 300), demand(2000, 1024, 180), &BTreeSet::new());
         budget.charge(&lease(100, 160), demand(1000, 3072, 120), &BTreeSet::new());
         assert_eq!(budget.reserve(demand(2000, 6144, 120)), 160);
