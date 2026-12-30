@@ -333,7 +333,13 @@ fn trusted_timeouts_stop_after_one_retry_and_replay_after_restart() {
 
 #[test]
 fn resource_limits_stop_on_equal_or_lower_tiers_and_after_snapshot_reload() {
-    for (second_mem, reload) in [(16384, false), (8192, false), (32768, true)] {
+    use pm_verifier_contract::queue::ResourceRetry::{Escalate, Recover};
+    for (first_retry, second_mem, reload) in [
+        (Escalate, 16384, false),
+        (Escalate, 8192, false),
+        (Escalate, 32768, true),
+        (Recover, 32768, false),
+    ] {
         let dir = TempDir::new("resource-limit");
         let req = sample_request("limited", "lean4:l1");
         let mut store = QueueStore::in_state_dir(&dir.path);
@@ -356,12 +362,15 @@ fn resource_limits_stop_on_equal_or_lower_tiers_and_after_snapshot_reload() {
                         None,
                     )
                     .with_metrics(None, Some(4096));
-                    let result = q.complete_trusted_with_escalation(
+                    let result = q.complete_trusted_with_resource_retry(
                         receipt.clone(),
                         &policy,
                         t + 1,
                         false,
-                        |_| panic!("no proven escalation"),
+                        |_| {
+                            assert_eq!(t, 10, "attempt two must settle without another scan");
+                            first_retry
+                        },
                     )?;
                     if t == 10 {
                         assert!(matches!(result, CompleteResult::Requeued { .. }));

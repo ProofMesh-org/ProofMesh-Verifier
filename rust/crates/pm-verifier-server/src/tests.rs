@@ -2023,7 +2023,8 @@ async fn http_resource_limit_preserves_pat_worker_readiness_while_env_fault_cool
     )
     .await;
     assert_eq!(code, Code::OK);
-    assert_eq!(comp1["status"], "requeued");
+    // There is no other online worker to recover this job.
+    assert_eq!(comp1["status"], "completed");
 
     // Worker must stay ONLINE / ready / trusted_dispatch with 0 environment_faults and no cooldown.
     let (code, _, stats1) =

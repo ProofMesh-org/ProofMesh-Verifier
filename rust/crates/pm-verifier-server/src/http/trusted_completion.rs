@@ -1,59 +1,81 @@
 use super::*;
-use pm_verifier_contract::queue::{CompleteResult, TrustPolicy};
+use pm_verifier_contract::queue::{CompleteResult, ResourceRetry, TrustPolicy};
 
-/// An online tier is evidence for requeue, not a reservation. Recheck
-/// eligibility and actual free capacity when that worker polls.
-fn larger_tier_online(cfg: &Config, job: &JobRecord, peak_rss_kb: Option<u64>, t: u64) -> bool {
-    let Some(failed) = job.resource_mem_mib() else {
-        return false;
-    };
+/// Prefer escalation regardless of registry iteration order. Eligibility is
+/// checked again against free resources when the selected tier polls.
+fn resource_retry(
+    cfg: &Config,
+    job: &JobRecord,
+    peak_rss_kb: Option<u64>,
+    t: u64,
+) -> ResourceRetry {
     if job
         .dispatch_deadline()
         .is_some_and(|deadline| deadline <= t)
     {
-        return false;
+        return ResourceRetry::Stop;
     }
+    let failed = job.resource_mem_mib();
     let reg = cfg.registry.lock().unwrap();
     let hints = reg.job_hints.get(&job.request.request_id);
-    let mut demand = JobTresDemand::trusted(job, hints, cfg.lease_ttl_secs);
-    demand.raise_memory(Some(failed), peak_rss_kb);
+    let demand =
+        |retry| JobTresDemand::after_limit(job, hints, cfg.lease_ttl_secs, peak_rss_kb, retry);
+    let escalated = demand(ResourceRetry::Escalate);
+    let recovery = demand(ResourceRetry::Recover);
     let needs_mathlib =
         cfg.cap.starts_with("lean4:") && hints.is_none_or(JobHints::requires_mathlib);
-    reg.workers.iter().any(|(id, w)| {
-        let Some(report) = w.capacity_tres else {
-            return false;
-        };
+    let mut choice = ResourceRetry::Stop;
+    for (id, w) in &reg.workers {
         let placement = TrustedPlacement {
             id,
             member: w.member_id.as_deref().filter(|_| !w.is_static),
             modules: &w.verified_modules,
             config: w.capacity_config_id.as_deref(),
         };
-        let same_config = job
-            .active_lease
-            .as_ref()
-            .is_some_and(|l| l.worker_id == *id)
-            && placement.config == job.resource_config_id();
-        w.trusted
-            && w.is_online(t)
-            && w.has_live_capacity(t)
-            && w.admission_slots(t) > 0
-            && !w.dispatch_blocked(t, cfg.canary_interval)
-            && !same_config
-            && report.mem_mib_total > failed
-            && TresBudget::new(report).fits_total(demand)
-            && (!needs_mathlib || w.capacity_mathlib)
-            && scheduler::allows_resource_retry(
+        if !w.trusted
+            || !w.is_online(t)
+            || w.admission_slots(t) == 0
+            || w.dispatch_blocked(t, cfg.canary_interval)
+            || (needs_mathlib && !w.capacity_mathlib && placement.config.is_some())
+            || !scheduler::allows_resource_retry(
                 job,
                 id,
                 placement.config,
-                Some(report.mem_mib_total),
+                w.capacity_tres.map(|r| r.mem_mib_total),
             )
-            && placement.allows(cfg, job, &reg.submitters, t)
-            && !cfg
+            || !placement.allows(cfg, job, &reg.submitters, t)
+            || cfg
                 .quarantine
                 .is_identity_quarantined(id, w.member_id.as_deref())
-    })
+        {
+            continue;
+        }
+        let same_worker = job
+            .active_lease
+            .as_ref()
+            .is_some_and(|l| l.worker_id == *id);
+        if let Some(report) = w.capacity_tres {
+            let budget = TresBudget::new(report);
+            if let Some(mem) = failed {
+                if report.mem_mib_total > mem
+                    && budget.fits_total(escalated)
+                    && (!same_worker || placement.config != job.resource_config_id())
+                {
+                    return ResourceRetry::Escalate;
+                }
+                if report.mem_mib_total != mem {
+                    continue;
+                }
+            }
+            if !budget.fits_total(recovery) {
+                continue;
+            }
+        }
+        if !same_worker {
+            choice = ResourceRetry::Recover;
+        }
+    }
+    choice
 }
 
 pub(super) fn settle(
@@ -85,12 +107,12 @@ pub(super) fn settle(
             }
             let policy = TrustPolicy::with_trusted_executor(&worker.worker_id)?;
             let current = now();
-            let result = q.complete_trusted_with_escalation(
+            let result = q.complete_trusted_with_resource_retry(
                 receipt,
                 &policy,
                 current,
                 retry_same_worker,
-                |job| larger_tier_online(cfg, job, peak_rss_kb, current),
+                |job| resource_retry(cfg, job, peak_rss_kb, current),
             )?;
             let early_stop = matches!(result, CompleteResult::Completed { .. })
                 && failure_class == Some(FailureClass::ResourceLimit)

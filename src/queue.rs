@@ -183,9 +183,18 @@ pub struct AttemptRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceLimitContext {
+    pub retry: ResourceRetry,
     pub worker_mem_mib: Option<u64>,
     pub peak_rss_kb: Option<u64>,
     pub config_id: Option<String>,
+}
+
+/// Live placement decision for the next Trusted attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceRetry {
+    Stop,
+    Recover,
+    Escalate,
 }
 
 // Recovery writes this small sentinel inline, even when diagnostics are externalized.
@@ -207,7 +216,7 @@ impl AttemptRecord {
 enum RetryPolicy<'a> {
     Offline,
     Trusted {
-        larger_tier_online: &'a dyn Fn(&JobRecord) -> bool,
+        resource_retry: &'a dyn Fn(&JobRecord) -> ResourceRetry,
     },
 }
 
@@ -953,20 +962,24 @@ impl QueueState {
         now: u64,
         retry_same_worker: bool,
     ) -> Result<CompleteResult, QueueError> {
-        self.complete_trusted_with_escalation(receipt, trust_policy, now, retry_same_worker, |_| {
-            false
-        })
+        self.complete_trusted_with_resource_retry(
+            receipt,
+            trust_policy,
+            now,
+            retry_same_worker,
+            |_| ResourceRetry::Recover,
+        )
     }
 
-    /// Consult live capacity only after a proven increase between consecutive
-    /// failures. The server must also enforce the higher demand at dispatch.
-    pub fn complete_trusted_with_escalation(
+    /// Decide placement while the failing lease is still bound. Only an
+    /// explicit escalation can extend a run of consecutive resource limits.
+    pub fn complete_trusted_with_resource_retry(
         &mut self,
         receipt: Receipt,
         trust_policy: &TrustPolicy,
         now: u64,
         retry_same_worker: bool,
-        larger_tier_online: impl Fn(&JobRecord) -> bool,
+        resource_retry: impl Fn(&JobRecord) -> ResourceRetry,
     ) -> Result<CompleteResult, QueueError> {
         self.settle(
             receipt,
@@ -974,7 +987,7 @@ impl QueueState {
             now,
             retry_same_worker,
             RetryPolicy::Trusted {
-                larger_tier_online: &larger_tier_online,
+                resource_retry: &resource_retry,
             },
         )
     }
@@ -1058,6 +1071,7 @@ impl QueueState {
             .attempt_history
             .last()
             .filter(|a| a.attempt.checked_add(1) == Some(receipt.attempt));
+        let mut placement = ResourceRetry::Stop;
         let will_requeue = receipt.outcome == Outcome::InfraFault
             && receipt.failure_class != Some(FailureClass::InvalidInput)
             && job.attempts < self.max_attempts
@@ -1066,16 +1080,27 @@ impl QueueState {
                     !prev.was_execution_timeout()
                 }
                 (
-                    RetryPolicy::Trusted { larger_tier_online },
-                    Some(prev),
+                    RetryPolicy::Trusted { resource_retry },
+                    prev,
                     Some(FailureClass::ResourceLimit),
-                ) if prev.was_resource_limit() => {
-                    prev.resource_limit
-                        .as_ref()
-                        .and_then(|r| r.worker_mem_mib)
-                        .zip(job.resource_mem_mib())
-                        .is_some_and(|(old, current)| current > old)
-                        && larger_tier_online(job)
+                ) => {
+                    if let Some(prev) = prev.filter(|a| a.was_resource_limit()) {
+                        // Peer recovery is a single chance, even if a new
+                        // tier joined the fleet before the peer claimed.
+                        let increased = prev
+                            .resource_limit
+                            .as_ref()
+                            .filter(|r| r.retry == ResourceRetry::Escalate)
+                            .and_then(|r| r.worker_mem_mib)
+                            .zip(job.resource_mem_mib())
+                            .is_some_and(|(old, current)| current > old);
+                        if increased && resource_retry(job) == ResourceRetry::Escalate {
+                            placement = ResourceRetry::Escalate;
+                        }
+                    } else {
+                        placement = resource_retry(job);
+                    }
+                    placement != ResourceRetry::Stop
                 }
                 _ => true,
             };
@@ -1094,6 +1119,7 @@ impl QueueState {
         job.attempt_history.push(AttemptRecord {
             resource_limit: (receipt.failure_class == Some(FailureClass::ResourceLimit)).then(
                 || ResourceLimitContext {
+                    retry: placement,
                     worker_mem_mib: resource.as_ref().and_then(|r| r.worker_mem_mib),
                     config_id: resource.map(|r| r.config_id),
                     peak_rss_kb: receipt.peak_rss_kb,

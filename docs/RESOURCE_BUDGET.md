@@ -152,32 +152,35 @@ After restart, recovered jobs use the default estimates, even on replay.
 
 ### Trusted resource-limit retries
 
-After `infra_fault / resource_limit`, the server keeps the original dispatch
-deadline and attempt budget. A known failed TRES total requires a strictly
-larger TRES worker. The same worker also needs a different `config_id`.
-Changing the config alone or dropping to scalar cannot bypass the floor.
-If the failed total is unknown, another worker can try once, including a
-legacy or scalar worker. If none qualifies, the first retry waits until an
-eligible worker polls or the original deadline expires.
+On the first `infra_fault / resource_limit`, the server checks online
+Trusted workers against the job's eligibility rules and total demand.
 
-TRES demand is the maximum of the heavy estimate, the Host hint, each
-failed total plus 1 MiB and 125% of each reported peak RSS (rounded up to
-MiB and capped at 1,048,576 MiB for the RSS term). The worker must have
-that much free memory. An impossible job reserves neither a start nor
-Draft headroom. Live leases are charged the same elevated estimate.
+1. Prefer a strictly larger TRES tier. The original worker also needs a
+   changed `config_id`. Equal, smaller and scalar workers cannot claim it.
+2. Without a larger eligible tier, allow one recovery on a different
+   worker at the same tier or on a scalar worker. If the failed ceiling is
+   unknown, any other eligible worker can recover the job.
+3. Without either option, sign the failure immediately. No retry waits
+   for a new worker to join.
 
-Two consecutive resource limits settle with the second signed
-`infra_fault / resource_limit` receipt unless both totals are known,
-the second was larger and another eligible tier is online with enough
-total capacity. For example, 16 → 32 GiB can retry on 64 GiB within
-`max_attempts`. Other failures and expired leases break the streak but
-retain the memory floor. Offline and Draft retry rules are unchanged.
+TRES retries retain the heavy minimum and Host hint. Escalation also
+requires the failed total plus 1 MiB. Both paths account for 125% of
+peak RSS, rounded up to MiB and capped at 1,048,576 MiB. For peer recovery
+the RSS estimate is capped at the failed tier when known. Claims check
+free resources and charge active leases at the same estimate.
+
+A second consecutive resource limit ends peer recovery with the exact
+signed failure. After escalation, another retry requires a proven increase
+and a further eligible tier online, for example 16 → 32 → 64 GiB. Other
+failures and expired leases interrupt the streak. The original deadline,
+attempt cap and independent Offline and Draft policies still apply.
 
 The completion log includes grant-time `worker_mem_mib`, `config_id` and
-receipt `peak_rss_kb`. These scheduling observations stay in memory for
-rollback compatibility. After a restart or snapshot reload, `queue.json`
-still supplies failure classes and worker IDs for the streak and worker
-exclusion. Missing ceilings are treated as unknown.
+receipt `peak_rss_kb`. Retry placement and ceilings stay in memory for
+rollback compatibility. After reload, `queue.json` still supplies failure
+classes and worker IDs. With two consecutive limits and no known last
+ceiling, all claims fail closed until the original dispatch deadline.
+No third attempt is spent and no receipt is reconstructed.
 
 Under `scheduler` in `GET /v1/stats`, `resource_limit_early_stops` counts committed
 stops before the attempt cap, excluding replays. `resource_limit_tier_skips`
