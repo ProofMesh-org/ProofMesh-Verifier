@@ -254,6 +254,7 @@ impl LocalRunnerConfig {
             args: self.args.clone(),
             input_file: None,
             job_json: Some(payload.job_json),
+            snapshot: None,
             timeout_secs: self.timeout_secs,
             max_output_bytes: self.max_output_bytes,
         }
@@ -271,6 +272,9 @@ pub(super) struct RunnerPlan {
     pub(super) input_file: Option<PathBuf>,
     #[serde(default)]
     pub(super) job_json: Option<String>,
+    // Only admission can supply the bytes and limits used at dispatch.
+    #[serde(skip)]
+    pub(super) snapshot: Option<Box<(String, ParsedRunnerJob)>>,
     #[serde(default = "default_runner_timeout")]
     pub(super) timeout_secs: u64,
     #[serde(default = "default_runner_output_bytes")]
@@ -460,34 +464,42 @@ fn read_verified_input_file(path: &Path, expected_sha256: &str) -> Option<String
     String::from_utf8(bytes).ok()
 }
 
-pub(super) fn load_runner_job(
-    plan: &RunnerPlan,
-    request: &Request,
-) -> Option<(String, ParsedRunnerJob)> {
-    let job_json = match (&plan.job_json, &plan.input_file) {
-        (Some(raw), None) => {
-            if raw.is_empty()
-                || raw.len() > MAX_RUNNER_JOB_BYTES
-                || raw.as_bytes().contains(&0)
-                || hex::encode(Sha256::digest(raw.as_bytes())) != request.content_sha256
-            {
-                return None;
+impl RunnerPlan {
+    /// Consume the input source even on failure. A later file change must
+    /// never turn a minimum reservation into an executable job.
+    pub(super) fn snapshot_job(&mut self) {
+        self.snapshot = self.take_job().map(Box::new);
+    }
+
+    fn take_job(&mut self) -> Option<(String, ParsedRunnerJob)> {
+        let request = &self.request;
+        let job_json = match (self.job_json.take(), self.input_file.take()) {
+            (Some(raw), None) => {
+                if raw.is_empty()
+                    || raw.len() > MAX_RUNNER_JOB_BYTES
+                    || raw.as_bytes().contains(&0)
+                    || hex::encode(Sha256::digest(raw.as_bytes())) != request.content_sha256
+                {
+                    return None;
+                }
+                raw
             }
-            raw.clone()
-        }
-        (None, Some(path)) => read_verified_input_file(path, &request.content_sha256)?,
-        _ => return None,
-    };
-    let parsed = validate_runner_job_json(&job_json, Some(request)).ok()?;
-    Some((job_json, parsed))
+            (None, Some(path)) => read_verified_input_file(&path, &request.content_sha256)?,
+            _ => return None,
+        };
+        let parsed = validate_runner_job_json(&job_json, Some(request)).ok()?;
+        Some((job_json, parsed))
+    }
 }
 
-pub(super) fn validate_runner_plan(
-    plan: &RunnerPlan,
+pub(super) fn validate_runner_plan<'a>(
+    plan: &'a RunnerPlan,
     request: &Request,
     cfg: &ServiceConfig,
-) -> Option<(PathBuf, String, ParsedRunnerJob)> {
-    if request.capability.starts_with("lean4:")
+) -> Option<(PathBuf, &'a str, &'a ParsedRunnerJob)> {
+    let (job_json, parsed_job) = plan.snapshot.as_deref()?;
+    if &plan.request != request
+        || request.capability.starts_with("lean4:")
         || !cfg
             .capability
             .as_deref()
@@ -521,7 +533,6 @@ pub(super) fn validate_runner_plan(
     {
         return None;
     }
-    let (job_json, parsed_job) = load_runner_job(plan, request)?;
     Some((canonical_program, job_json, parsed_job))
 }
 
@@ -949,8 +960,8 @@ pub(super) fn dispatch_plan(
                 let (o, f, detail) = execute_runner(
                     &p,
                     &program,
-                    &job_json,
-                    &parsed_job,
+                    job_json,
+                    parsed_job,
                     cfg.runner_max_mem_bytes,
                     cancel,
                 );

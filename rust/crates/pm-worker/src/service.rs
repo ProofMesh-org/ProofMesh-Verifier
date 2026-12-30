@@ -25,7 +25,7 @@ use self::http_errors::{
 };
 
 use self::plan::{
-    dispatch_plan, is_safe_abs_path, load_plan, load_runner_job, DispatchOutcome, LocalLeanConfig,
+    dispatch_plan, is_safe_abs_path, load_plan, DispatchOutcome, LocalLeanConfig,
     LocalRunnerConfig, Plan, RemoteLeanPayload, RemoteRunnerPayload, DEFAULT_LEAN_MEMORY_MB,
     DEFAULT_LEAN_TIMEOUT_SECS, DEFAULT_RUNNER_OUTPUT_BYTES, DEFAULT_RUNNER_TIMEOUT_SECS,
     MAX_LEAN_MEMORY_MB, MAX_LEAN_THREADS, MAX_REMOTE_PAYLOAD_BYTES,
@@ -1273,9 +1273,9 @@ fn plan_need(plan: &mut Plan, cfg: &ServiceConfig) -> Result<ResourceNeed, &'sta
             ))
         }
         Plan::Runner(runner) => {
-            let Some((_, job)) = load_runner_job(runner, &runner.request) else {
-                // Corrupt or digest-mismatched local/remote job fails closed in dispatch_plan
-                // rather than looping on resource declines.
+            runner.snapshot_job();
+            let Some((_, job)) = runner.snapshot.as_deref() else {
+                // Preserve the environment-fault receipt for invalid inputs.
                 return Ok(ResourceNeed {
                     cpu_millis: 1000.min(cpu),
                     memory_bytes: cfg.runner_max_mem_bytes.min(RUNNER_MIN_RESERVATION_BYTES),

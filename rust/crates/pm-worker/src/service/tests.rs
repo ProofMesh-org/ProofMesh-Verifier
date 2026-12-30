@@ -557,15 +557,21 @@ fn runner_plan_rejects_lean4_traversal_symlink_writable_and_allowlist_mismatch()
         Some(allow_list.clone()),
     );
 
-    let plan = RunnerPlan {
-        request: good_req.clone(),
-        program: prog.clone(),
-        args: vec![],
-        input_file: Some(input.clone()),
-        job_json: None,
-        timeout_secs: 10,
-        max_output_bytes: 4096,
+    let file_plan = |request: &Request, program, input| {
+        let mut plan = RunnerPlan {
+            request: request.clone(),
+            program,
+            args: vec![],
+            input_file: Some(input),
+            job_json: None,
+            snapshot: None,
+            timeout_secs: 10,
+            max_output_bytes: 4096,
+        };
+        plan.snapshot_job();
+        plan
     };
+    let plan = file_plan(&good_req, prog.clone(), input.clone());
     // Fail closed when PM_VERIFY_RUNNER_ALLOWLIST is unset or empty.
     let unset_allow_cfg = test_cfg(dir.path().to_path_buf(), None, None, None);
     assert!(validate_runner_plan(&plan, &good_req, &unset_allow_cfg).is_none());
@@ -573,39 +579,31 @@ fn runner_plan_rejects_lean4_traversal_symlink_writable_and_allowlist_mismatch()
     assert!(validate_runner_plan(&plan, &good_req, &empty_allow_cfg).is_none());
 
     assert!(validate_runner_plan(&plan, &lean_req, &cfg).is_none());
-    assert!(validate_runner_plan(&plan, &bad_digest_req, &cfg).is_none());
+    let bad_digest = file_plan(&bad_digest_req, prog.clone(), input.clone());
+    assert!(validate_runner_plan(&bad_digest, &bad_digest_req, &cfg).is_none());
     assert_eq!(
         validate_runner_plan(&plan, &good_req, &cfg).map(|(p, _, _)| p),
         Some(canonical_prog)
     );
 
     // Reject path traversal in program or input_file.
-    let mut traversal = RunnerPlan {
-        request: good_req.clone(),
-        program: dir.path().join("sub/../runner.sh"),
-        args: vec![],
-        input_file: Some(input.clone()),
-        job_json: None,
-        timeout_secs: 10,
-        max_output_bytes: 4096,
-    };
+    let traversal = file_plan(
+        &good_req,
+        dir.path().join("sub/../runner.sh"),
+        input.clone(),
+    );
     assert!(validate_runner_plan(&traversal, &good_req, &cfg).is_none());
-    traversal.program = prog.clone();
-    traversal.input_file = Some(dir.path().join("sub/../input.json"));
+    let traversal = file_plan(
+        &good_req,
+        prog.clone(),
+        dir.path().join("sub/../input.json"),
+    );
     assert!(validate_runner_plan(&traversal, &good_req, &cfg).is_none());
 
     // Reject symlink input_file.
     let link = dir.path().join("input-link.json");
     symlink(&input, &link).unwrap();
-    let sym_plan = RunnerPlan {
-        request: good_req.clone(),
-        program: prog.clone(),
-        args: vec![],
-        input_file: Some(link),
-        job_json: None,
-        timeout_secs: 10,
-        max_output_bytes: 4096,
-    };
+    let sym_plan = file_plan(&good_req, prog.clone(), link);
     assert!(validate_runner_plan(&sym_plan, &good_req, &cfg).is_none());
 
     // Reject world-writable or non-executable program.
@@ -658,6 +656,7 @@ fn execute_runner_kills_leaked_grandchild_and_honors_cancel() {
         args: vec![],
         input_file: None,
         job_json: Some(job_json.clone()),
+        snapshot: None,
         timeout_secs: 10,
         max_output_bytes: 4096,
     };
@@ -687,6 +686,7 @@ fn execute_runner_kills_leaked_grandchild_and_honors_cancel() {
         args: vec![],
         input_file: None,
         job_json: Some(job_json.clone()),
+        snapshot: None,
         timeout_secs: 15,
         max_output_bytes: 4096,
     };
@@ -767,6 +767,7 @@ fn execute_runner_enforces_rlimit_as_and_parses_mem_env() {
         args: vec![],
         input_file: None,
         job_json: Some(job_json.clone()),
+        snapshot: None,
         timeout_secs: 10,
         max_output_bytes: 4096,
     };
@@ -2869,6 +2870,7 @@ fn local_runner_config_service_config_id_plan_need_and_l1_glue_isolation() {
         args: vec![],
         input_file: None,
         job_json: Some(big_mem_job),
+        snapshot: None,
         timeout_secs: 60,
         max_output_bytes: 65_536,
     });
@@ -2885,6 +2887,7 @@ fn local_runner_config_service_config_id_plan_need_and_l1_glue_isolation() {
         args: vec![],
         input_file: None,
         job_json: Some(big_cpu_job),
+        snapshot: None,
         timeout_secs: 60,
         max_output_bytes: 65_536,
     });
@@ -2901,6 +2904,7 @@ fn local_runner_config_service_config_id_plan_need_and_l1_glue_isolation() {
         args: vec![],
         input_file: None,
         job_json: Some(ok_job),
+        snapshot: None,
         timeout_secs: 60,
         max_output_bytes: 65_536,
     });

@@ -143,6 +143,63 @@ fn full_cpu_job_runs_on_first_attempt_with_an_idle_long_poll() {
 }
 
 #[test]
+fn file_backed_runner_uses_only_the_admission_snapshot() {
+    for initially_present in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = two_slot_runner(root, &listener);
+        cfg.plans = Some(root.into());
+        let program = cfg.local_runner.take().unwrap().program;
+        let job = sample_runner_job_json("runner-first", 2048, 2.0, 10, 16_384);
+        let request = Request {
+            request_id: "runner-first".into(),
+            ..sample_req("lab725:holdout-check", job.as_bytes())
+        };
+        let input = root.join("input.json");
+        if initially_present {
+            fs::write(&input, &job).unwrap();
+        }
+        let key = hex::encode(Sha256::digest(request.request_id.as_bytes()));
+        fs::write(
+            root.join(format!("{key}.json")),
+            json!({"request": request, "program": program, "input_file": input}).to_string(),
+        )
+        .unwrap();
+        let client = loopback_test_client(Duration::from_secs(5));
+        let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| tick(&client, &client, &cfg, &shutdown, true));
+            serve_lease(&listener, &request, &sample_lease(&request, 220));
+            // Admission has committed, but the worker cannot dispatch until we ack start.
+            let mut start = expect_http(&listener, "/v1/start");
+            let expected = if initially_present {
+                assert_eq!(cfg.ledger.used(), (2000, 2304 << 20, 1));
+                fs::remove_file(&input).unwrap();
+                (Outcome::Passed, None)
+            } else {
+                assert_eq!(cfg.ledger.used(), (1000, 256 << 20, 1));
+                fs::write(&input, &job).unwrap();
+                (Outcome::InfraFault, Some(FailureClass::Environment))
+            };
+            write_http_json(&mut start, "200 OK", &json!({"status":"started"}));
+            let (path, bytes, mut stream) = next_work_request(&listener);
+            assert_eq!(path, "/v1/complete");
+            let receipt: Receipt = serde_json::from_slice(&bytes).unwrap();
+            write_http_json(
+                &mut stream,
+                "200 OK",
+                &json!({"status":"completed","receipt":receipt}),
+            );
+            assert_eq!(worker.join().unwrap(), Ok(TickOutcome::Processed));
+            assert_eq!(root.join("runner.running").exists(), initially_present);
+            assert_eq!((receipt.outcome, receipt.failure_class), expected);
+            assert_eq!(cfg.ledger.used(), (0, 0, 0));
+        });
+    }
+}
+
+#[test]
 fn aggregate_memory_decline_retries_on_the_same_config_after_release() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
