@@ -950,13 +950,13 @@ pub(super) fn dispatch_plan(
     request: &Request,
     cfg: &ServiceConfig,
     control: &RenewControl,
-) -> DispatchOutcome {
+) -> std::io::Result<DispatchOutcome> {
     if plan.request() != request || control.cancelled() {
-        return DispatchOutcome::env_fault(None);
+        return Ok(DispatchOutcome::env_fault(None));
     }
-    match plan {
+    Ok(match plan {
         Plan::Lean(p) if validate_lean_plan(&p, request, cfg) => {
-            control.with_lease_watchdog(|cancel| execute_lean(&p, cfg, cancel))
+            control.with_lease_watchdog(|cancel| execute_lean(&p, cfg, cancel))?
         }
         Plan::Runner(p) => match validate_runner_plan(&p, request, cfg) {
             Some((program, job_json, parsed_job)) => {
@@ -983,5 +983,5 @@ pub(super) fn dispatch_plan(
             None => DispatchOutcome::env_fault(Some("invalid runner plan or job_json".into())),
         },
         _ => DispatchOutcome::env_fault(None),
-    }
+    })
 }

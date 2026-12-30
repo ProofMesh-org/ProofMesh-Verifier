@@ -86,7 +86,7 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         allow_sorry: false,
     };
     let stop = test_control();
-    let res = dispatch_plan(Plan::Lean(plan), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(plan), &req, &cfg, &stop).unwrap();
     assert_eq!(
         (res.outcome, res.failure, !res.withdraw_modules.is_empty()),
         (Outcome::Passed, None, false),
@@ -122,7 +122,7 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         mathlib_required: false,
         allow_sorry: false,
     };
-    let res = dispatch_plan(Plan::Lean(oom_plan), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(oom_plan), &req, &cfg, &stop).unwrap();
     assert_eq!(
         (res.outcome, res.failure, !res.withdraw_modules.is_empty()),
         (
@@ -158,7 +158,7 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         mathlib_required: false,
         allow_sorry: false,
     };
-    let res = dispatch_plan(Plan::Lean(slow_plan), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(slow_plan), &req, &cfg, &stop).unwrap();
     assert_eq!(
         (res.outcome, res.failure, !res.withdraw_modules.is_empty()),
         (Outcome::InfraFault, Some(FailureClass::Timeout), false),
@@ -271,7 +271,7 @@ echo 'ProofMeshSelfcheckLean:4.36.0'
     };
     let stop = test_control();
     assert!(validate_lean_plan(&plan(), &req, &cfg));
-    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop).unwrap();
     assert_eq!(
         (res.outcome, res.failure, !res.withdraw_modules.is_empty()),
         (Outcome::Passed, None, false),
@@ -294,7 +294,7 @@ echo 'ProofMeshSelfcheckLean:4.36.0'
         required_modules: BTreeSet::new(),
         ..plan()
     };
-    let res = dispatch_plan(Plan::Lean(unknown_plan), &unknown_req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(unknown_plan), &unknown_req, &cfg, &stop).unwrap();
     assert_eq!(
         (res.outcome, res.failure, res.withdraw_modules),
         (
@@ -313,7 +313,7 @@ echo 'ProofMeshSelfcheckLean:4.36.0'
     let mut simp_plan = plan();
     simp_plan.request = simp_req.clone();
     simp_plan.source = simp_source.into();
-    let res = dispatch_plan(Plan::Lean(simp_plan), &simp_req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(simp_plan), &simp_req, &cfg, &stop).unwrap();
     assert_eq!(
         (res.outcome, res.failure, !res.withdraw_modules.is_empty()),
         (Outcome::Failed, Some(FailureClass::ProofRejected), false),
@@ -323,7 +323,7 @@ echo 'ProofMeshSelfcheckLean:4.36.0'
     // Genuine pre-compiler guard EnvFault (duplicate signature) must not withdraw healthy modules.
     let mut dup_sig_plan = plan();
     dup_sig_plan.signatures = vec!["theorem goal : True".into(), "theorem goal : True".into()];
-    let res = dispatch_plan(Plan::Lean(dup_sig_plan), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(dup_sig_plan), &req, &cfg, &stop).unwrap();
     assert_eq!(
         (res.outcome, res.failure, !res.withdraw_modules.is_empty()),
         (Outcome::InfraFault, Some(FailureClass::Environment), false),
@@ -332,7 +332,7 @@ echo 'ProofMeshSelfcheckLean:4.36.0'
     );
     // Post-guard EnvFault (e.g. missing axiom report) with healthy modules must not withdraw.
     fs::write(root.join("missing_axiom"), "").unwrap();
-    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop).unwrap();
     assert_eq!(
         (res.outcome, res.failure, !res.withdraw_modules.is_empty()),
         (Outcome::InfraFault, Some(FailureClass::Environment), false),
@@ -341,7 +341,7 @@ echo 'ProofMeshSelfcheckLean:4.36.0'
     );
     fs::remove_file(root.join("missing_axiom")).unwrap();
     fs::write(root.join("reject"), "").unwrap();
-    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop).unwrap();
     assert_eq!(
         (res.outcome, res.failure, !res.withdraw_modules.is_empty()),
         (Outcome::Failed, Some(FailureClass::ProofRejected), false),
@@ -349,14 +349,14 @@ echo 'ProofMeshSelfcheckLean:4.36.0'
         res.detail
     );
     fs::write(root.join("race"), "").unwrap();
-    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop).unwrap();
     assert_eq!(
         (res.outcome, res.failure, !res.withdraw_modules.is_empty()),
         (Outcome::InfraFault, Some(FailureClass::Environment), true),
         "{:?}",
         res.detail
     );
-    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop).unwrap();
     assert_eq!(
         (res.outcome, res.failure, !res.withdraw_modules.is_empty()),
         (Outcome::InfraFault, Some(FailureClass::Environment), true),
@@ -367,7 +367,7 @@ echo 'ProofMeshSelfcheckLean:4.36.0'
     fs::write(root.join("slow"), "").unwrap();
     let mut timed = plan();
     timed.timeout_secs = 1;
-    let res = dispatch_plan(Plan::Lean(timed), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(timed), &req, &cfg, &stop).unwrap();
     assert_eq!(
         (res.outcome, res.failure, !res.withdraw_modules.is_empty()),
         (Outcome::InfraFault, Some(FailureClass::Timeout), false),
@@ -376,7 +376,7 @@ echo 'ProofMeshSelfcheckLean:4.36.0'
     );
     fs::remove_file(root.join("slow")).unwrap();
     fs::write(root.join("oom"), "").unwrap();
-    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
+    let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop).unwrap();
     assert_eq!(
         (res.outcome, res.failure, !res.withdraw_modules.is_empty()),
         (

@@ -109,6 +109,8 @@ enum ShutdownPhase {
 struct ShutdownControl {
     #[cfg(test)]
     renew_body_started: Option<mpsc::Sender<()>>,
+    #[cfg(test)]
+    watchdog_spawn_error: Option<i32>,
     drain_requested: Arc<AtomicBool>,
     force_stop: Arc<AtomicBool>,
     drain_deadline: Arc<Mutex<Option<Instant>>>,
@@ -125,6 +127,8 @@ impl ShutdownControl {
         Self {
             #[cfg(test)]
             renew_body_started: None,
+            #[cfg(test)]
+            watchdog_spawn_error: None,
             drain_requested: Arc::new(AtomicBool::new(false)),
             force_stop: Arc::new(AtomicBool::new(false)),
             drain_deadline: Arc::new(Mutex::new(None)),
@@ -206,6 +210,7 @@ impl ShutdownControl {
 pub enum ServiceError {
     Config(&'static str),
     Unavailable(&'static str),
+    WatchdogUnavailable(std::io::ErrorKind),
     Signal,
     Transport,
     Disconnected,
@@ -223,6 +228,12 @@ impl fmt::Display for ServiceError {
         match self {
             Self::Config(msg) => write!(f, "verifier service config error: {msg}"),
             Self::Unavailable(msg) => write!(f, "verifier service temporarily unavailable: {msg}"),
+            Self::WatchdogUnavailable(kind) => {
+                write!(
+                    f,
+                    "verifier service error: could not start lease watchdog ({kind})"
+                )
+            }
             Self::Signal => write!(
                 f,
                 "verifier service error: failed to install signal handler"
@@ -252,7 +263,8 @@ impl ServiceError {
     fn is_transient(&self) -> bool {
         matches!(
             self,
-            Self::Transport
+            Self::WatchdogUnavailable(_)
+                | Self::Transport
                 | Self::Disconnected
                 | Self::RetryAfter(..)
                 | Self::HttpStatus(429 | 500..=599)
@@ -1586,26 +1598,32 @@ impl RenewControl {
     // Lean, Lake and workspace locks poll only the executor cancellation flag.
     // Follow the same confirmed deadline as Runner even if renewal is blocked
     // in HTTP or logging. Dropping the sender wakes the watchdog on scope exit.
-    fn with_lease_watchdog<T>(&self, run: impl FnOnce(&AtomicBool) -> T) -> T {
+    fn with_lease_watchdog<T>(&self, run: impl FnOnce(&AtomicBool) -> T) -> std::io::Result<T> {
         thread::scope(|scope| {
             let (_done, finished) = mpsc::channel::<()>();
-            scope.spawn(move || loop {
-                let remaining = {
-                    let deadline = self.deadline.lock().unwrap();
-                    deadline.saturating_duration_since(Instant::now())
-                };
-                if remaining.is_zero() {
-                    self.cancel.store(true, Ordering::Release);
-                    return;
-                }
-                if !matches!(
-                    finished.recv_timeout(remaining.min(SHUTDOWN_POLL_STEP)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    return;
-                }
-            });
-            run(&self.cancel)
+            #[cfg(test)]
+            if let Some(errno) = self.shutdown.watchdog_spawn_error {
+                return Err(std::io::Error::from_raw_os_error(errno));
+            }
+            thread::Builder::new()
+                .name("pm-lease-watchdog".into())
+                .spawn_scoped(scope, move || loop {
+                    let remaining = {
+                        let deadline = self.deadline.lock().unwrap();
+                        deadline.saturating_duration_since(Instant::now())
+                    };
+                    if remaining.is_zero() {
+                        self.cancel.store(true, Ordering::Release);
+                        return;
+                    }
+                    if !matches!(
+                        finished.recv_timeout(remaining.min(SHUTDOWN_POLL_STEP)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        return;
+                    }
+                })?;
+            Ok(run(&self.cancel))
         })
     }
 
@@ -1896,6 +1914,16 @@ fn stop_lease_renewer(control: &RenewControl, renewer: &mut Option<LeaseRenewer>
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
         }
+    }
+}
+
+// Dropping a JoinHandle detaches its thread. Signal both loops even if
+// dispatch unwinds before the normal bounded joins in stop_job_background.
+struct StopJobOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopJobOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -2488,6 +2516,7 @@ fn tick_with_retry(
         return Err(ServiceError::LeaseLost);
     }
     let control = RenewControl::new(shutdown.clone(), deadline);
+    let _stop_job = StopJobOnDrop(&control.done);
     let mut renewer = Some(spawn_lease_renewer(
         renew_client.clone(),
         renew_url,
@@ -2727,7 +2756,15 @@ fn tick_with_retry(
     // No task RSS is attributed from a shared cgroup sample.
     let declared = matches!(&plan, Some(Plan::Lean(p)) if !p.required_modules.is_empty());
     let out = match plan {
-        Some(plan) => dispatch_plan(plan, &request, cfg, &control),
+        Some(plan) => match dispatch_plan(plan, &request, cfg, &control) {
+            Ok(out) => out,
+            Err(err) => {
+                // The lease is already started. Stop renewing and let it
+                // expire without attributing local thread pressure to the job.
+                stop_job_background(&control, &mut renewer, &mut keepalive);
+                return Err(ServiceError::WatchdogUnavailable(err.kind()));
+            }
+        },
         None => DispatchOutcome::env_fault(None),
     };
     if !out.withdraw_modules.is_empty() {

@@ -446,7 +446,7 @@ echo built > .lake/build/lib/lean/Fixture.olean
             allow_sorry: false,
         });
         plan.timeout_secs = timeout;
-        let out = dispatch_plan(Plan::Lean(plan), request, &cfg, &test_control());
+        let out = dispatch_plan(Plan::Lean(plan), request, &cfg, &test_control()).unwrap();
         (out.outcome, out.failure)
     };
     let mut queue = QueueState::default();
@@ -564,7 +564,7 @@ fn specialized_timeouts_requeue_while_memory_and_output_keep_resource_policy() {
                 required_modules: BTreeSet::new(),
                 allow_sorry: false,
             });
-            let out = dispatch_plan(Plan::Lean(plan), &request, &cfg, &test_control());
+            let out = dispatch_plan(Plan::Lean(plan), &request, &cfg, &test_control()).unwrap();
             assert_eq!(
                 (out.outcome, out.failure),
                 (Outcome::InfraFault, Some(expected)),

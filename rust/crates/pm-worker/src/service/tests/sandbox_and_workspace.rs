@@ -177,7 +177,7 @@ fn execute_lean_honors_explicit_workspace_lock_outside_workspace_dir() {
         mathlib_required: false,
         allow_sorry: false,
     };
-    let res = dispatch_plan(Plan::Lean(plan), &req, &cfg, &test_control());
+    let res = dispatch_plan(Plan::Lean(plan), &req, &cfg, &test_control()).unwrap();
     // Restore permissions before assertions so tempdir cleanup always succeeds.
     fs::set_permissions(ws, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(
