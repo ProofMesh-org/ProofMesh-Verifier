@@ -34,6 +34,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn test_control() -> super::RenewControl {
+    super::RenewControl::new(
+        ShutdownControl::new(Duration::from_secs(30), false),
+        Instant::now() + Duration::from_secs(120),
+    )
+}
+
 fn sample_runner_job_json(
     request_id: &str,
     max_memory_mb: u64,
@@ -332,26 +339,21 @@ fn read_http_req_headers(
 }
 
 fn write_http_json(stream: &mut std::net::TcpStream, status: &str, payload: &serde_json::Value) {
-    // Queue fixtures use logical seconds starting at 100. Give their HTTP
-    // leases real Unix timestamps, preserving the fixture TTL.
-    let mut payload = payload.clone();
-    let lease = if payload.get("lease").is_some() {
-        &mut payload["lease"]
-    } else {
-        &mut payload
-    };
-    if let Some(acquired) = lease
-        .get("acquired_at")
-        .and_then(|t| t.as_u64())
-        .filter(|t| *t < 1000)
-    {
-        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
-        lease["expires_at"] = json!(now + lease["expires_at"].as_u64().unwrap() - acquired);
-        lease["acquired_at"] = json!(now);
-    }
+    write_http_json_with_time(stream, status, payload, None);
+}
+
+fn write_http_json_with_time(
+    stream: &mut std::net::TcpStream,
+    status: &str,
+    payload: &serde_json::Value,
+    server_ms: Option<u64>,
+) {
+    let timestamp = server_ms
+        .map(|millis| format!("x-pm-server-time-ms: {millis}\r\n"))
+        .unwrap_or_default();
     let text = payload.to_string();
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\n{timestamp}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         text.len()
     );
     stream.write_all(header.as_bytes()).unwrap();
@@ -681,7 +683,7 @@ fn execute_runner_kills_leaked_grandchild_and_honors_cancel() {
         timeout_secs: 10,
         max_output_bytes: 4096,
     };
-    let cancel = AtomicBool::new(false);
+    let cancel = test_control();
     let start = Instant::now();
     let out = execute_runner(
         &plan,
@@ -711,8 +713,8 @@ fn execute_runner_kills_leaked_grandchild_and_honors_cancel() {
         timeout_secs: 15,
         max_output_bytes: 4096,
     };
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let trigger = cancel_flag.clone();
+    let cancel_flag = test_control();
+    let trigger = cancel_flag.cancel.clone();
     let handle = thread::spawn(move || {
         thread::sleep(Duration::from_millis(150));
         trigger.store(true, Ordering::Release);
@@ -792,7 +794,7 @@ fn execute_runner_enforces_rlimit_as_and_parses_mem_env() {
         timeout_secs: 10,
         max_output_bytes: 4096,
     };
-    let cancel = AtomicBool::new(false);
+    let cancel = test_control();
     assert_eq!(
         execute_runner(&plan, &script, &job_json, &parsed_job, cap_bytes, &cancel),
         (Outcome::Passed, None, None)
@@ -2085,7 +2087,7 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         mathlib_required: false,
         allow_sorry: false,
     };
-    let stop = AtomicBool::new(false);
+    let stop = test_control();
     let res = dispatch_plan(Plan::Lean(plan), &req, &cfg, &stop);
     assert_eq!(
         (res.outcome, res.failure, !res.withdraw_modules.is_empty()),
@@ -2269,7 +2271,7 @@ echo 'ProofMeshSelfcheckLean:4.36.0'
         mathlib_required: false,
         allow_sorry: false,
     };
-    let stop = AtomicBool::new(false);
+    let stop = test_control();
     assert!(validate_lean_plan(&plan(), &req, &cfg));
     let res = dispatch_plan(Plan::Lean(plan()), &req, &cfg, &stop);
     assert_eq!(
@@ -2700,7 +2702,7 @@ fn execute_lean_honors_explicit_workspace_lock_outside_workspace_dir() {
         mathlib_required: false,
         allow_sorry: false,
     };
-    let res = dispatch_plan(Plan::Lean(plan), &req, &cfg, &AtomicBool::new(false));
+    let res = dispatch_plan(Plan::Lean(plan), &req, &cfg, &test_control());
     // Restore permissions before assertions so tempdir cleanup always succeeds.
     fs::set_permissions(ws, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(

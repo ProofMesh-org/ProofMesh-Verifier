@@ -446,7 +446,7 @@ echo built > .lake/build/lib/lean/Fixture.olean
             allow_sorry: false,
         });
         plan.timeout_secs = timeout;
-        let out = dispatch_plan(Plan::Lean(plan), request, &cfg, &AtomicBool::new(false));
+        let out = dispatch_plan(Plan::Lean(plan), request, &cfg, &test_control());
         (out.outcome, out.failure)
     };
     let mut queue = QueueState::default();

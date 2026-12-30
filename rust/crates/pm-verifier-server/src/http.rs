@@ -320,19 +320,33 @@ pub fn build_internal_router(cfg: App) -> Router {
         .with_state(cfg)
 }
 
+// Stamp after the queue operation, including long polls and recovered grants.
+// A header preserves the strict v1 ExecutionLease JSON for older workers.
+async fn stamp_lease_time(mut response: Response) -> Response {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(u64::MAX, |d| d.as_millis() as u64);
+    response.headers_mut().insert(
+        pm_verifier_contract::protocol::SERVER_TIME_MS_HEADER,
+        millis.into(),
+    );
+    response
+}
+
 /// Worker-only router exposed behind Caddy TLS.
 /// Physically contains ZERO Host enqueue/status/stats/unquarantine endpoints.
 pub fn build_worker_router(cfg: App) -> Router {
     let mut router = Router::new()
-        .route("/v1/capacity", post(capacity))
         .route("/v1/claim", post(claim))
         .route("/v1/resource-claim", post(resource_claim))
         .route("/v1/dispatch-ack", post(dispatch_ack::lookup))
+        .route("/v1/renew", post(renew))
+        .route_layer(middleware::map_response(stamp_lease_time))
+        .route("/v1/capacity", post(capacity))
         .route("/v1/start", post(start_execution))
         .route("/v1/decline", post(decline_resources))
         .route("/v1/payload", post(fetch_payload))
         .route("/v1/runner-payload", post(fetch_runner_payload))
-        .route("/v1/renew", post(renew))
         .route("/v1/complete", post(complete))
         .route("/v1/enroll", post(worker_enroll));
     // The installer still checks identity and readiness after plan cutover.

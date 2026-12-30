@@ -62,7 +62,7 @@ async fn runner_v1_enqueue_dispatch_on_mathlib_false_worker_payload_and_cleanup(
     .await;
     assert_eq!(code, Code::OK);
 
-    let (code, _, claimed) = send_json(
+    let (code, headers, claimed) = send_json(
         &worker,
         Method::POST,
         "/v1/resource-claim",
@@ -72,6 +72,28 @@ async fn runner_v1_enqueue_dispatch_on_mathlib_false_worker_payload_and_cleanup(
     .await;
     assert_eq!(code, Code::OK);
     assert_eq!(claimed["request"]["request_id"], "runner-e2e-1");
+
+    let (code, renewed_headers, renewed) = send_json(
+        &worker,
+        Method::POST,
+        "/v1/renew",
+        Some(WORKER_TOKEN),
+        Some(json!({
+            "request_id": "runner-e2e-1",
+            "lease_id": claimed["lease"]["lease_id"],
+        })),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    for (headers, lease) in [(&headers, &claimed["lease"]), (&renewed_headers, &renewed)] {
+        let millis = headers[pm_verifier_contract::protocol::SERVER_TIME_MS_HEADER]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!(millis >= lease["acquired_at"].as_u64().unwrap() * 1000);
+        assert!(millis < lease["expires_at"].as_u64().unwrap() * 1000);
+    }
 
     // Fetch verbatim job_json via 12th worker route POST /v1/runner-payload.
     let (code, _, fetched) = send_json(

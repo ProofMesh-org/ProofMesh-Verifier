@@ -1,5 +1,5 @@
 //! Local plan loading, validation, Lean 4 verification, and hardened Lab Runner v1 execution.
-use super::ServiceConfig;
+use super::{RenewControl, ServiceConfig};
 use pm_executor::{
     verification::{Module, Verifier},
     Limits, TrustedBaseline,
@@ -23,10 +23,7 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{atomic::AtomicBool, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -725,7 +722,7 @@ pub(super) fn execute_runner(
     job_json: &str,
     parsed_job: &ParsedRunnerJob,
     max_mem_bytes: u64,
-    cancel: &AtomicBool,
+    control: &RenewControl,
 ) -> (Outcome, Option<FailureClass>, Option<String>) {
     let Ok(workdir) = TempWorkDir::create() else {
         return (
@@ -809,7 +806,7 @@ pub(super) fn execute_runner(
             }
         });
     }
-    if cancel.load(Ordering::Acquire) {
+    if control.cancelled() {
         return (Outcome::InfraFault, Some(FailureClass::Environment), None);
     }
     let mut child = match cmd.spawn() {
@@ -850,7 +847,9 @@ pub(super) fn execute_runner(
 
     let deadline = Instant::now() + Duration::from_secs(effective_timeout);
     let status = loop {
-        if cancel.load(Ordering::Acquire) {
+        // Enforce the shared deadline locally even when renewal I/O or
+        // logging prevents the background thread from signalling cancellation.
+        if control.cancelled() {
             let _ = job.finish();
             return (Outcome::InfraFault, Some(FailureClass::Environment), None);
         }
@@ -950,13 +949,15 @@ pub(super) fn dispatch_plan(
     plan: Plan,
     request: &Request,
     cfg: &ServiceConfig,
-    cancel: &AtomicBool,
+    control: &RenewControl,
 ) -> DispatchOutcome {
     if plan.request() != request {
         return DispatchOutcome::env_fault(None);
     }
     match plan {
-        Plan::Lean(p) if validate_lean_plan(&p, request, cfg) => execute_lean(&p, cfg, cancel),
+        Plan::Lean(p) if validate_lean_plan(&p, request, cfg) => {
+            execute_lean(&p, cfg, &control.cancel)
+        }
         Plan::Runner(p) => match validate_runner_plan(&p, request, cfg) {
             Some((program, job_json, parsed_job)) => {
                 let started = Instant::now();
@@ -966,7 +967,7 @@ pub(super) fn dispatch_plan(
                     job_json,
                     parsed_job,
                     cfg.runner_max_mem_bytes,
-                    cancel,
+                    control,
                 );
                 DispatchOutcome::new(o, f, detail).with_metrics(started.elapsed(), None)
             }

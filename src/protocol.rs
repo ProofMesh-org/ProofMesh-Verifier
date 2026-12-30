@@ -91,6 +91,8 @@ pub fn closure_needs_mathlib(source: &str) -> bool {
 }
 
 pub const SCHEMA_VERSION: u8 = 1;
+/// Server Unix time in milliseconds when returning a lease or renewal.
+pub const SERVER_TIME_MS_HEADER: &str = "x-pm-server-time-ms";
 /// Optional completion headers keep v1 receipt JSON readable by strict older servers.
 pub const ELAPSED_MS_HEADER: &str = "x-pm-elapsed-ms";
 pub const PEAK_RSS_KB_HEADER: &str = "x-pm-peak-rss-kb";
