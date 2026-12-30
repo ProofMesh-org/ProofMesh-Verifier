@@ -95,6 +95,16 @@ impl ReservationLedger {
     }
     /// Polling holds gate new polls, but are reclaimable by incoming claims.
     pub fn dispatch_capacity(&self) -> (ResourceBudget, ResourceNeed) {
+        self.dispatch_capacity_with_memory(u64::MAX)
+    }
+
+    /// Bound the static balance by the last memory sample. Only unfulfilled
+    /// commitments still compete with sampled free memory. The scheduler
+    /// reserves the shared safety margin once, outside the reported balance.
+    pub fn dispatch_capacity_with_memory(
+        &self,
+        mut available_bytes: u64,
+    ) -> (ResourceBudget, ResourceNeed) {
         let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         let budget = state.budget;
         let mut free = ResourceNeed {
@@ -104,7 +114,9 @@ impl ReservationLedger {
         for entry in state.active.values().filter(|e| !e.waiting_for_claim) {
             free.cpu_millis = free.cpu_millis.saturating_sub(entry.need.cpu_millis);
             free.memory_bytes = free.memory_bytes.saturating_sub(entry.need.memory_bytes);
+            available_bytes = available_bytes.saturating_sub(entry.unfulfilled_memory_bytes);
         }
+        free.memory_bytes = free.memory_bytes.min(available_bytes);
         (budget, free)
     }
     pub fn used(&self) -> (u64, u64, u16) {
@@ -478,6 +490,14 @@ pub struct MemoryPressure {
 impl MemoryPressure {
     pub fn paused(&self) -> bool {
         self.paused
+    }
+    /// A failed sample or pending pressure recovery cannot admit new work.
+    pub fn available_bytes(&self) -> u64 {
+        if self.paused {
+            0
+        } else {
+            self.sample.available_bytes.unwrap_or(0)
+        }
     }
     pub fn recovery_samples(&self) -> u8 {
         self.recovered

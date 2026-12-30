@@ -27,5 +27,6 @@ tower = { version = "0.5", features = ["util"] }
 libc = "0.2"
 
 [dev-dependencies]
+pm-executor = { path = "../pm-executor" }
 fs4.workspace = true
 tempfile = "3"

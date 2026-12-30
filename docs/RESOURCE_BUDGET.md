@@ -116,8 +116,11 @@ worker retries once without the vector, preserving the report sequence.
 Older servers can continue to serve scalar workers throughout a rollout.
 
 The readiness `config_id` includes the operator concurrency limit, CPU quota
-and total memory ceiling. Changes in available memory can change the sampled
-slot count and invalidate outstanding polls without invalidating a Mathlib probe.
+and total memory ceiling. A change to the configured Lean or Lake executable
+path, workspace path or project revision requires a fresh Mathlib probe for
+a Trusted PAT, even after a fast restart. Changes in available memory can
+change the sampled slot count and invalidate outstanding polls without
+invalidating a Mathlib probe.
 
 The worker uses its sampled budget and subtracts local reservations.
 A hold for an unanswered claim still limits local concurrency, but its
@@ -141,8 +144,13 @@ restores missing limits from live sidecars at startup. Workers advertise
 `PM_VERIFY_RUNNER_MAX_MEM_BYTES` in the optional `x-pm-runner-max-mem-bytes`
 capacity header. The scheduler skips jobs above that ceiling and adds up to
 256 MiB of VM headroom per job, capped at the ceiling. Without the header it
-assumes the full 256 MiB. The Runner pool reserves a single 1 GiB safety
-margin per worker across all leases, including during backfill.
+assumes the full 256 MiB.
+
+Runner workers report the smaller of the static ledger balance and the
+sampled free memory after subtracting outstanding commitments that have
+yet to appear in the sample. Both balances exclude reclaimable polling holds.
+The server reserves a single 1 GiB safety margin per Runner worker across
+all leases, including during backfill.
 
 Existing queue files load without `runner_mem_mib`. Older servers reject
 unknown queue fields, so once this field is persisted they cannot open the

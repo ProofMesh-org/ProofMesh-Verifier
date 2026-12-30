@@ -52,6 +52,72 @@ async fn runner_memory_waits_for_release_without_decline_or_backoff() {
 }
 
 #[tokio::test]
+async fn runner_sampled_ledger_prevents_a_decline_inside_the_dispatch_window() {
+    use pm_executor::capacity::{AdmissionError, ReservationLedger, ResourceBudget, ResourceNeed};
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = runner_app(dir.path());
+    Arc::get_mut(&mut cfg).unwrap().max_queue_wait_secs = 25;
+    let router = build_router(cfg.clone());
+    let ledger = ReservationLedger::new(ResourceBudget {
+        cpu_millis: 2000,
+        memory_bytes: 32 << 30,
+        slots: 2,
+    });
+    let report = async |available| {
+        let (budget, free) = ledger.dispatch_capacity_with_memory(available);
+        let mut body = capacity(budget.cpu_millis, budget.memory_bytes >> 20);
+        body["available_slots"] = json!(budget.slots);
+        body["max_slots"] = json!(budget.slots);
+        body["mathlib"] = json!(false);
+        body["tres"]["cpu_millis_available"] = json!(free.cpu_millis);
+        body["tres"]["mem_mib_available"] = json!(free.memory_bytes >> 20);
+        post_ok(&router, WORKER_TOKEN, "/v1/capacity", Some(body)).await;
+    };
+    report(32 << 30).await;
+    submit_sized_runner(&router, "running", 1.0, 4096).await;
+    let active = claim(&router).await;
+    let hold = ledger
+        .try_reserve(
+            ResourceNeed {
+                cpu_millis: 1000,
+                memory_bytes: 4352 << 20,
+            },
+            Some(32 << 30),
+        )
+        .unwrap();
+    start(&router, WORKER_TOKEN, &active).await;
+
+    let sample = 29 << 30;
+    let need = ResourceNeed {
+        cpu_millis: 1000,
+        memory_bytes: (26 << 30) + (256 << 20),
+    };
+    assert!(matches!(
+        ledger.try_reserve(need, Some(sample)),
+        Err(AdmissionError::DynamicMemory)
+    ));
+    submit_sized_runner(&router, "waiting", 1.0, 26 * 1024).await;
+    report(sample).await;
+    assert!(claim(&router).await.is_null());
+    cfg.queue
+        .read(|q| {
+            let job = &q.jobs["waiting"];
+            assert_eq!(job.attempts, 0);
+            assert!(job.resource_eligible("worker-1", Some("config-1"), crate::http::now()));
+            Ok(())
+        })
+        .unwrap();
+
+    drop(hold);
+    complete(&router, WORKER_TOKEN, &active, false).await;
+    report(32 << 30).await;
+    let next = claim(&router).await;
+    assert_eq!(next["request"]["request_id"], "waiting");
+    assert_eq!(next["lease"]["attempt"], 1);
+    assert!(ledger.try_reserve(need, Some(32 << 30)).is_ok());
+}
+
+#[tokio::test]
 async fn runner_headroom_is_capped_and_safety_margin_is_shared() {
     // Two 15.5 GiB limits plus one shared GiB fit exactly only when the
     // per-process ceiling clips the 256 MiB VM headroom for both grants.

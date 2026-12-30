@@ -1314,7 +1314,21 @@ fn scoped_request(
 }
 
 fn capacity_payload(cfg: &ServiceConfig, available_slots: u8, reason: &str) -> serde_json::Value {
-    let (budget, free) = cfg.ledger.dispatch_capacity();
+    let runner = cfg.local_runner.is_some()
+        || cfg
+            .capability
+            .as_deref()
+            .is_some_and(|cap| !cap.starts_with("lean4:"))
+        || (cfg.capability.is_none() && cfg.runner_allowlist.is_some());
+    let (budget, free) = if runner {
+        // Match current_capacity's lock order so the sample and the ledger
+        // ceiling come from the same refresh, even with concurrent polls.
+        let pressure = cfg.pressure.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.ledger
+            .dispatch_capacity_with_memory(pressure.available_bytes())
+    } else {
+        cfg.ledger.dispatch_capacity()
+    };
     // Reassess exclusions from before aggregate Runner memory contention
     // was classified as temporary. Keep unrelated Lean fingerprints stable.
     let policy = if cfg.local_runner.is_some() {
@@ -1324,10 +1338,28 @@ fn capacity_payload(cfg: &ServiceConfig, available_slots: u8, reason: &str) -> s
     };
     // Sampled slots fluctuate with MemAvailable, including during a probe.
     // Keep readiness tied to operator settings and stable resource ceilings.
-    let config_id = hex::encode(Sha256::digest(format!(
+    let mut hash = Sha256::new();
+    hash.update(format!(
         "{}:{}:{}:{}{policy}",
         cfg.config_id, budget.cpu_millis, budget.memory_bytes, cfg.max_concurrency
-    )));
+    ));
+    if let Some(lean) = &cfg.local_lean {
+        // A fast restart must prove the new executable and workspace. Use
+        // length-prefixed OS bytes so separators in paths cannot alias.
+        hash.update(b"\0lean-execution-v1\0");
+        for field in [
+            lean.lean.as_os_str().as_encoded_bytes(),
+            lean.lake
+                .as_deref()
+                .map_or(&[][..], |p| p.as_os_str().as_encoded_bytes()),
+            lean.directory.as_os_str().as_encoded_bytes(),
+            lean.revision.as_bytes(),
+        ] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field);
+        }
+    }
+    let config_id = hex::encode(hash.finalize());
     let max_slots = budget.slots.min(64) as u8;
     let mathlib = cfg.mathlib
         && pm_executor::resources::lean_need(

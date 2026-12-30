@@ -58,6 +58,48 @@ async fn slot_dip_during_mathlib_probe_fences_polls_but_preserves_readiness() {
 }
 
 #[tokio::test]
+async fn fast_restart_requires_a_probe_for_the_replacement_compiler() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _) = host_with_role("trusted_verifier").await;
+    let cfg = unified_test_app(dir.path(), url, 0, false);
+    let router = build_router(cfg.clone());
+    let wid = pat_worker_id(PAT);
+    let ready = || cfg.registry.lock().unwrap().workers[&wid].trusted_ready;
+    let restart = async |seq: &str, config_id: &str| {
+        let (code, _, _) = send_req(
+            &router,
+            Method::POST,
+            "/v1/capacity",
+            Some(PAT),
+            &[("x-pm-capacity-seq", seq)],
+            Some(json!({
+                "protocol": 1, "config_id": config_id, "mathlib": true, "reason": "ready",
+                "max_slots": 1, "available_slots": 1
+            })),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+    };
+    let pass_probe = async || {
+        let probe = claim(&router).await;
+        assert_eq!(probe["request"]["project_id"], "probe");
+        start(&router, PAT, &probe).await;
+        complete(&router, PAT, &probe, false).await;
+        assert!(ready());
+    };
+    restart("first:1", "compiler-a").await;
+    pass_probe().await;
+    enqueue(&router, "formal", "lean4:l1").await;
+    // New boots arrive before the registry's 120s retention expires.
+    restart("second:1", "compiler-a").await;
+    assert!(ready());
+    restart("third:1", "compiler-b").await;
+    assert!(!ready());
+    pass_probe().await;
+    assert_eq!(claim(&router).await["request"]["request_id"], "formal");
+}
+
+#[tokio::test]
 async fn draft_only_renew_after_restart_is_stale_and_worker_can_claim_again() {
     let dir = tempfile::tempdir().unwrap();
     let (url, _) = host_with_role("draft_verifier").await;
