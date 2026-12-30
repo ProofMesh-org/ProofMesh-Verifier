@@ -5,6 +5,7 @@ use pm_verifier_contract::{
 };
 
 const RUNNER: &str = "lab725:holdout-check";
+const LOCAL_RUNNER: &str = "lab725:local";
 const LEAN: &str = "lean4:l1";
 
 fn peer(cap: &str, mem: u64) -> TresBudget {
@@ -50,6 +51,13 @@ fn retry_demand(
         let job = queue.jobs.get_mut("retry").unwrap();
         job.runner_cpu_millis = Some(500);
         job.runner_mem_mib = Some(512);
+    } else if cap == LOCAL_RUNNER {
+        let job = &queue.jobs["retry"];
+        assert_eq!(job.runner_mem_mib, None);
+        assert_eq!(
+            peer(cap, failed).trusted_demand(job, None, 600),
+            demand(1000, 1024, 60)
+        );
     }
     let lease = queue.claim("first", &[], 1, 600).unwrap().unwrap();
     queue
@@ -80,8 +88,8 @@ fn retry_demand(
     let claim = budget.trusted_demand(job, None, 600);
     assert_eq!(claim, pending);
     assert!(allows_resource_retry(job, "peer", None, Some(peer_mem)));
-    assert!(budget.fits_total(claim));
-    assert!(budget.fits_free(claim));
+    assert!(budget.fits_total(claim), "{claim:?}");
+    assert!(budget.fits_free(claim), "{claim:?}");
     claim
 }
 
@@ -105,6 +113,38 @@ fn runner_escalation_requires_one_more_mib_of_usable_memory() {
     let high_rss = retry_demand(RUNNER, 4096, 5120, ResourceRetry::Escalate, Some(3072));
     assert_eq!(high_rss.mem_mib, 3840);
     assert!(!peer(RUNNER, 4608).fits_total(high_rss));
+}
+
+#[test]
+fn local_runner_recovery_keeps_initial_memory_unless_rss_requires_more() {
+    let recover = |peak| retry_demand(LOCAL_RUNNER, 4096, 4096, ResourceRetry::Recover, peak);
+    assert_eq!(recover(None), demand(1000, 1024, 300));
+    assert_eq!(recover(Some(1024)).mem_mib, 1280);
+    assert_eq!(recover(Some(3072)).mem_mib, 3072);
+}
+
+#[test]
+fn local_runner_escalation_uses_the_failed_tier_and_peak_rss() {
+    let escalate = |peak| retry_demand(LOCAL_RUNNER, 4096, 8192, ResourceRetry::Escalate, peak);
+    let retry = escalate(None);
+    assert_eq!(retry.mem_mib, 3073);
+    assert!(!peer(LOCAL_RUNNER, 4096).fits_total(retry));
+    assert!(peer(LOCAL_RUNNER, 4097).fits_total(retry));
+    assert_eq!(escalate(Some(3072)).mem_mib, 3840);
+}
+
+#[test]
+fn local_runner_below_the_safety_margin_still_needs_its_base_memory() {
+    // A sub-margin report has zero usable memory. Neither the recovery cap
+    // nor the one-MiB escalation threshold can lower the plan's baseline.
+    let recover = retry_demand(LOCAL_RUNNER, 512, 2048, ResourceRetry::Recover, Some(1024));
+    let escalate = retry_demand(LOCAL_RUNNER, 512, 2048, ResourceRetry::Escalate, None);
+    assert_eq!(recover.mem_mib, 1024);
+    assert_eq!(escalate.mem_mib, 1024);
+    for total in [512, 1024, 2047] {
+        assert!(!peer(LOCAL_RUNNER, total).fits_total(recover));
+        assert!(!peer(LOCAL_RUNNER, total).fits_total(escalate));
+    }
 }
 
 #[test]

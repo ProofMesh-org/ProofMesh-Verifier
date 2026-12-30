@@ -1,6 +1,9 @@
 use super::{JobHints, JobTresDemand, TresBudget};
 use pm_verifier_contract::queue::{JobRecord, ResourceRetry};
 
+const HEAVY_LEAN_MEM_MIB: u64 = 12_288;
+const HEAVY_DURATION_SECS: u64 = 300;
+
 impl TresBudget {
     pub fn supports_runner(&self, job: &JobRecord) -> bool {
         job.runner_mem_mib
@@ -22,8 +25,8 @@ impl TresBudget {
             (1, total @ 1..=999) => total,
             _ => 1000,
         };
-        let (mem_mib, seconds) = if resource_retry || matches!(cap, "lean4:l2" | "lean4:l1-glue") {
-            (12288, 300)
+        let (mem_mib, seconds) = if matches!(cap, "lean4:l2" | "lean4:l1-glue") {
+            (HEAVY_LEAN_MEM_MIB, HEAVY_DURATION_SECS)
         } else if mathlib_or_modules {
             (6144, 180)
         } else {
@@ -35,10 +38,13 @@ impl TresBudget {
             est_duration_secs: seconds,
         });
         if resource_retry {
-            // A failed estimate must not keep sending the same undersized retry.
             demand.cpu_millis = demand.cpu_millis.max(cpu_millis);
-            demand.mem_mib = demand.mem_mib.max(mem_mib);
-            demand.est_duration_secs = demand.est_duration_secs.max(seconds);
+            demand.est_duration_secs = demand.est_duration_secs.max(HEAVY_DURATION_SECS);
+            // Local Runner plans have no bound VM limit. Keep their initial
+            // memory estimate until RSS or the failed tier raises it.
+            if cap.starts_with("lean4:") {
+                demand.mem_mib = demand.mem_mib.max(HEAVY_LEAN_MEM_MIB);
+            }
         }
         demand.est_duration_secs = demand.est_duration_secs.min(ttl);
         demand
@@ -92,8 +98,6 @@ impl TresBudget {
                 .runner_max_mem_bytes
                 .unwrap_or(u64::MAX)
                 .div_ceil(1 << 20);
-            // Runner retries start from the VM reservation, before applying
-            // observed limits. The heavy retry minimum is specific to Lean.
             demand.mem_mib = (mib + 256).min(ceiling).max(mib);
         }
         for limit in job
