@@ -148,8 +148,9 @@ impl PrewarmPool {
             DispatchResult::Response(resp) => {
                 let peak_rss = resp.peak_rss_kb;
                 if resp.status == ResponseStatus::TimedOut
-                    || resource_failure_code(resp.effective_exit_code(), &resp.diagnostic)
-                        == Some(TIME_LIMIT)
+                    || (resp.status == ResponseStatus::Exited
+                        && resource_failure_code(resp.effective_exit_code(), &resp.diagnostic)
+                            == Some(TIME_LIMIT))
                 {
                     return Some(Err((crate::probe::TimedOut, peak_rss)));
                 }

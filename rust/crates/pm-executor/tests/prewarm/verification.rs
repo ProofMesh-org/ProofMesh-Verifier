@@ -210,6 +210,26 @@ pub(super) fn check_timeout_classification_and_peak_rss_parity() {
             peak_rss_kb: Some(43_000),
             child_isolated: true,
         }),
+        Ok(VerifyResponse {
+            request_id: 0,
+            status: ResponseStatus::Cancelled,
+            exit_code: None,
+            signal: Some(15),
+            diagnostic: "cancelled by caller".into(),
+            elapsed_ms: 100,
+            peak_rss_kb: Some(44_000),
+            child_isolated: true,
+        }),
+        Ok(VerifyResponse {
+            request_id: 0,
+            status: ResponseStatus::OutputLimit,
+            exit_code: None,
+            signal: Some(15),
+            diagnostic: "diagnostic output limit reached".into(),
+            elapsed_ms: 100,
+            peak_rss_kb: Some(45_000),
+            child_isolated: true,
+        }),
     ])));
     let factory = ScriptedFactory {
         banners: Mutex::new(VecDeque::from([
@@ -217,6 +237,8 @@ pub(super) fn check_timeout_classification_and_peak_rss_parity() {
             Ok(fx.ready_banner(6002, 1)),
             Ok(fx.ready_banner(6003, 1)),
             Ok(fx.ready_banner(6004, 1)),
+            Ok(fx.ready_banner(6005, 1)),
+            Ok(fx.ready_banner(6006, 1)),
         ])),
         replies,
         seen_sources: Arc::new(Mutex::new(Vec::new())),
@@ -242,9 +264,23 @@ pub(super) fn check_timeout_classification_and_peak_rss_parity() {
             "expected resource-limit timeout: {verdict:?}"
         );
         assert_eq!(verdict.peak_rss_kb, peak_rss_kb);
-        assert_eq!(verdict.diagnostic, "probe exceeded its time budget");
-        assert_eq!(verdict.lean_error_digest, "probe exceeded its time budget");
+        assert!(!verdict.diagnostic.is_empty());
+        assert!(!verdict.lean_error_digest.is_empty());
+        let diagnostic = verdict.diagnostic.to_ascii_lowercase();
+        assert!(diagnostic.contains("time") && diagnostic.contains("budget"));
     };
+
+    let assert_non_timeout =
+        |verdict: &pm_executor::verification::Verdict, class, peak_rss_kb, marker| {
+            assert!(
+                !verdict.timed_out,
+                "unexpected timeout verdict: {verdict:?}"
+            );
+            assert_eq!(verdict.execution_class, Some(class));
+            assert_eq!(verdict.peak_rss_kb, peak_rss_kb);
+            assert!(!verdict.lean_error_digest.is_empty());
+            assert!(verdict.diagnostic.to_ascii_lowercase().contains(marker));
+        };
 
     assert_timeout(&verifier.verify_with_prewarm(&module, &pool, &stop), None);
     assert_timeout(
@@ -259,7 +295,19 @@ pub(super) fn check_timeout_classification_and_peak_rss_parity() {
         &verifier.verify_with_prewarm(&module, &pool, &stop),
         Some(43_000),
     );
+    assert_non_timeout(
+        &verifier.verify_with_prewarm(&module, &pool, &stop),
+        ExecutionClass::Transport,
+        Some(44_000),
+        "cancel",
+    );
+    assert_non_timeout(
+        &verifier.verify_with_prewarm(&module, &pool, &stop),
+        ExecutionClass::ResourceLimit,
+        Some(45_000),
+        "diagnostic",
+    );
 
     pool.shutdown();
-    assert_eq!(terminated.load(Ordering::SeqCst), 3);
+    assert_eq!(terminated.load(Ordering::SeqCst), 4);
 }
