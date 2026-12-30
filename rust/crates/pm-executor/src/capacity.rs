@@ -219,9 +219,9 @@ impl ReservationLedger {
     }
 }
 impl Reservation {
-    /// Mark only the interval when this reservation backs an unassigned poll.
-    /// Ending the wait does not restore a reclaimed hold. The caller must
-    /// successfully adjust to the full job need before starting execution.
+    /// Mark a speculative hold while polling or fetching a plan. A successful
+    /// adjust clears the flag atomically. A reclaimed hold still owns its slot
+    /// and must adjust to the full job need before starting execution.
     pub fn set_waiting_for_claim(&mut self, waiting: bool) {
         let mut state = self
             .ledger

@@ -90,7 +90,7 @@ pub fn validate_runner_job_json(
     let max_cpus = limits
         .get("max_cpus")
         .and_then(JsonVal::as_finite_f64)
-        .filter(|&c| c > 0.0 && c <= 1024.0)
+        .filter(|&c| c > 0.0 && c <= super::MAX_CPUS as f64)
         .ok_or("invalid resource_limits.max_cpus")?;
     let max_output_bytes = limits
         .get("max_output_bytes")

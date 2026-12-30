@@ -122,7 +122,15 @@ impl Retry {
     // Do not replace the normal long-poll or execution timeouts on healthy
     // requests. Each fast attempt gets only what sleep and prior I/O left.
     pub(super) fn request(&self, req: RequestBuilder) -> Result<RequestBuilder, ServiceError> {
-        match self.deadline {
+        self.request_until(req, None)
+    }
+
+    pub(super) fn request_until(
+        &self,
+        req: RequestBuilder,
+        cutoff: Option<Instant>,
+    ) -> Result<RequestBuilder, ServiceError> {
+        match self.deadline.into_iter().chain(cutoff).min() {
             Some(deadline) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {

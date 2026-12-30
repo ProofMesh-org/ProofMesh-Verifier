@@ -117,6 +117,9 @@ impl TresBudget {
             ttl,
             hints.and_then(|h| h.resource_hint),
         );
+        if let Some(cpu) = job.runner_cpu_millis {
+            demand.cpu_millis = cpu;
+        }
         for limit in job
             .attempt_history
             .iter()

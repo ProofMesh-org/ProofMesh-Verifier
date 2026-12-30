@@ -1285,8 +1285,8 @@ fn plan_need(plan: &mut Plan, cfg: &ServiceConfig) -> Result<ResourceNeed, &'sta
             if job_mem_bytes > cfg.runner_max_mem_bytes {
                 return Err("runner job max_memory_mb exceeds PM_VERIFY_RUNNER_MAX_MEM_BYTES");
             }
-            let req_cpu = (job.max_cpus * 1000.0).ceil();
-            if !req_cpu.is_finite() || req_cpu < 1.0 || req_cpu > cpu as f64 {
+            let req_cpu = job.cpu_millis();
+            if req_cpu == 0 || req_cpu > cpu {
                 return Err("runner job max_cpus exceeds static CPU budget");
             }
             runner.timeout_secs = runner.timeout_secs.min(job.timeout_secs);
@@ -1297,7 +1297,7 @@ fn plan_need(plan: &mut Plan, cfg: &ServiceConfig) -> Result<ResourceNeed, &'sta
                 return Err("runner job timeout or max_output_bytes out of bounds");
             }
             Ok(ResourceNeed {
-                cpu_millis: (req_cpu as u64).max(1),
+                cpu_millis: req_cpu,
                 memory_bytes: job_mem_bytes
                     .saturating_add(RUNNER_VM_HEADROOM_BYTES)
                     .min(cfg.runner_max_mem_bytes),
@@ -1315,8 +1315,15 @@ fn scoped_request(
 
 fn capacity_payload(cfg: &ServiceConfig, available_slots: u8, reason: &str) -> serde_json::Value {
     let (budget, free) = cfg.ledger.dispatch_capacity();
+    // Reassess exclusions from before aggregate Runner memory contention
+    // was classified as temporary. Keep unrelated Lean fingerprints stable.
+    let policy = if cfg.local_runner.is_some() {
+        ":runner-admission-v2"
+    } else {
+        ""
+    };
     let config_id = hex::encode(Sha256::digest(format!(
-        "{}:{}:{}:{}",
+        "{}:{}:{}:{}{policy}",
         cfg.config_id, budget.cpu_millis, budget.memory_bytes, budget.slots
     )));
     let max_slots = budget.slots.min(64) as u8;
@@ -1381,6 +1388,14 @@ fn run_until_force_stop<T: Send + 'static>(
     shutdown: &ShutdownControl,
     op: impl FnOnce() -> T + Send + 'static,
 ) -> InterruptibleOp<T> {
+    run_interruptible(shutdown, None, op)
+}
+
+fn run_interruptible<T: Send + 'static>(
+    shutdown: &ShutdownControl,
+    cutoff: Option<Instant>,
+    op: impl FnOnce() -> T + Send + 'static,
+) -> InterruptibleOp<T> {
     if shutdown.phase() == ShutdownPhase::ForceStop {
         return InterruptibleOp::ForceStopped;
     }
@@ -1399,6 +1414,12 @@ fn run_until_force_stop<T: Send + 'static>(
         let Some(step) = wait_step_for_phase(shutdown.phase()) else {
             return InterruptibleOp::ForceStopped;
         };
+        let step = cutoff.map_or(step, |end| {
+            step.min(end.saturating_duration_since(Instant::now()))
+        });
+        if step.is_zero() {
+            return InterruptibleOp::ForceStopped;
+        }
         match rx.recv_timeout(step) {
             Ok(result) => return InterruptibleOp::Completed(result),
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1496,12 +1517,10 @@ fn build_renew_client(base: &reqwest::Url) -> Result<Client, ServiceError> {
 }
 
 fn compute_renew_interval(lease: &ExecutionLease, override_interval: Option<Duration>) -> Duration {
-    override_interval.unwrap_or_else(|| {
-        let ttl = lease.expires_at.saturating_sub(lease.acquired_at);
-        let max_safe = if ttl > 1 { ttl - 1 } else { 1 };
-        let secs = (ttl / 3).clamp(1, 40).min(max_safe);
-        Duration::from_secs(secs)
-    })
+    let ttl = lease.expires_at.saturating_sub(lease.acquired_at);
+    override_interval
+        .unwrap_or_else(|| Duration::from_secs((ttl / 3).clamp(1, 40)))
+        .min(Duration::from_secs(ttl) / 2)
 }
 
 struct RenewControl {
@@ -1545,7 +1564,7 @@ fn spawn_lease_renewer(
     interval: Duration,
     heartbeat_file: PathBuf,
     control: &RenewControl,
-) -> LeaseRenewer {
+) -> Result<LeaseRenewer, ServiceError> {
     let request_id = lease.request_id.clone();
     let lease_id = lease.lease_id.clone();
     let worker_id = lease.worker_id.clone();
@@ -1556,30 +1575,57 @@ fn spawn_lease_renewer(
     let completing = control.completing.clone();
     let state = control.state.clone();
     let shutdown = control.shutdown.clone();
+    // Anchor absolute server expiries once. Payload/HTTP latency and wall
+    // clock changes must never buy extra time on a confirmed lease. Allow
+    // one poll step for the executor to observe cancellation and kill its group.
+    let anchor = Instant::now();
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::MAX)
+        .max(Duration::from_secs(lease.acquired_at));
+    let deadline_for = move |expiry| {
+        let remaining = Duration::from_secs(expiry)
+            .saturating_sub(wall)
+            .saturating_sub(SHUTDOWN_POLL_STEP);
+        anchor.checked_add(remaining).unwrap_or(anchor)
+    };
+    let mut deadline = deadline_for(lease.expires_at);
+    if deadline <= Instant::now() {
+        return Err(ServiceError::LeaseLost);
+    }
+    let renew_at = move |now: Instant, end: Instant| {
+        now + interval.min(end.saturating_duration_since(now) / 2)
+    };
     let (exit_tx, exit_rx) = mpsc::channel();
     let handle = thread::spawn(move || {
         let _exit_signal = ExitSignal(exit_tx);
         let mut retry = Retry::default();
-        let mut next_renew = Some(Instant::now() + interval);
+        let mut next_renew = renew_at(anchor, deadline);
         while !done.load(Ordering::Acquire) {
-            // During bounded drain (Draining { .. }), keep renewing the active lease.
-            // Only ForceStop (2nd SIGTERM, SIGINT, or drain timeout) cancels execution.
+            // Keep renewing during bounded drain while the lease is covered.
+            let now = Instant::now();
+            if now >= deadline {
+                state.store(RENEW_LOST, Ordering::Release);
+                cancel.store(true, Ordering::Release);
+                break;
+            }
             if shutdown.phase() == ShutdownPhase::ForceStop {
                 cancel.store(true, Ordering::Release);
                 break;
             }
-            if next_renew.is_some_and(|due| Instant::now() >= due) {
+            if now >= next_renew {
                 let req = client
                     .post(renew_url.clone())
                     .bearer_auth(&token)
                     .json(&json!({ "request_id": request_id, "lease_id": lease_id }));
-                let req = retry.request(req);
+                let timeout = deadline.min(now + Duration::from_secs(RENEW_HTTP_TIMEOUT_SECS));
+                let req = retry.request_until(req, Some(timeout));
                 let req_lease_id = lease_id.clone();
                 let req_request_id = request_id.clone();
                 let req_worker_id = worker_id.clone();
                 #[cfg(test)]
                 let body_started = shutdown.renew_body_started.clone();
-                let outcome = match run_until_force_stop(&shutdown, move || {
+                let response = run_interruptible(&shutdown, Some(deadline), move || {
                     let resp = req?.send().map_err(transport_error)?;
                     let code = resp.status().as_u16();
                     if resp.status().is_success() {
@@ -1604,7 +1650,9 @@ fn spawn_lease_renewer(
                             && renewed.worker_id == req_worker_id
                             && renewed.epoch == epoch
                             && renewed.attempt == attempt;
-                        valid.then_some(()).ok_or(ServiceError::LeaseLost)
+                        valid
+                            .then_some(renewed.expires_at)
+                            .ok_or(ServiceError::LeaseLost)
                     } else if matches!(code, 401 | 403) {
                         Err(ServiceError::Unauthorized)
                     } else if matches!(code, 404 | 409) {
@@ -1612,7 +1660,13 @@ fn spawn_lease_renewer(
                     } else {
                         Err(retry::status_error(&resp))
                     }
-                }) {
+                });
+                // A late success cannot bridge a gap in coverage, even if
+                // blocking HTTP body reads outlive their request timeout.
+                if Instant::now() >= deadline {
+                    continue;
+                }
+                let outcome = match response {
                     InterruptibleOp::ForceStopped => {
                         cancel.store(true, Ordering::Release);
                         break;
@@ -1620,9 +1674,13 @@ fn spawn_lease_renewer(
                     InterruptibleOp::Completed(outcome) => outcome,
                     InterruptibleOp::Disconnected => Err(ServiceError::Transport),
                 };
-                let mut retry_delay = interval;
                 match outcome {
-                    Ok(()) => {
+                    Ok(expiry) => {
+                        deadline = deadline_for(expiry);
+                        if Instant::now() >= deadline {
+                            continue;
+                        }
+                        next_renew = renew_at(Instant::now(), deadline);
                         retry = Retry::default();
                         touch_heartbeat(&heartbeat_file);
                     }
@@ -1643,23 +1701,27 @@ fn spawn_lease_renewer(
                     }
                     Err(err) => {
                         eprintln!("verifier service warning: renewal failed ({err})");
-                        retry_delay = if err.is_transient() {
+                        let retry_delay = if err.is_transient() {
                             retry.delay(&err, Duration::from_secs(RENEW_RETRY_CAP_SECS))
                         } else {
                             retry = Retry::default();
                             interval.max(Duration::from_secs(1))
                         };
+                        // Respect Retry-After, even when it outlasts coverage.
+                        let now = Instant::now();
+                        next_renew = now + retry_delay.min(deadline.saturating_duration_since(now));
                     }
                 }
-                next_renew = Instant::now().checked_add(retry_delay);
             }
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(
+                SHUTDOWN_POLL_STEP.min(next_renew.saturating_duration_since(Instant::now())),
+            );
         }
     });
-    LeaseRenewer {
+    Ok(LeaseRenewer {
         handle,
         exited: exit_rx,
-    }
+    })
 }
 
 fn handle_pre_start_drain(
@@ -2279,7 +2341,8 @@ fn tick_with_retry(
         }
         Err(err) => return Err(err),
     };
-    reservation.set_waiting_for_claim(false);
+    // Keep the minimum reclaimable through payload fetch. adjust() commits
+    // the full plan and clears this flag atomically, before /start.
     let Claim { lease, request } = match claim_response {
         ClaimResponse::Claimed(claim) => {
             // A shared PAT must not reassert its name after a successful poll.
@@ -2335,7 +2398,7 @@ fn tick_with_retry(
         compute_renew_interval(&lease, cfg.renew_interval),
         cfg.heartbeat_file.clone(),
         &control,
-    ));
+    )?);
     let mut keepalive = Some(spawn_capacity_keepalive(
         renew_client.clone(),
         cfg.token.clone(),

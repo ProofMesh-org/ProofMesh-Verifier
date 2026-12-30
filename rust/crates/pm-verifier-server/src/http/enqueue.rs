@@ -263,9 +263,10 @@ pub(super) async fn enqueue_runner(
     Json(payload): Json<RunnerPayload>,
 ) -> Result<Json<Value>, ApiError> {
     verify_host(&cfg, &headers)?;
-    if payload.validate().is_err() {
-        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
-    }
+    let cpu_millis = payload
+        .validate()
+        .map_err(|_| ApiError::new(Code::BAD_REQUEST, "invalid_request"))?
+        .cpu_millis();
     if cfg.cap.starts_with("lean4:")
         || payload.request.capability != cfg.cap
         || payload.request.environment_id != cfg.environment
@@ -318,6 +319,12 @@ pub(super) async fn enqueue_runner(
                     }
                     Err(err) => return Err(err),
                 };
+                // A matching replay can also populate a legacy record.
+                q.jobs
+                    .get_mut(&request_id)
+                    .expect("just enqueued")
+                    .runner_cpu_millis
+                    .get_or_insert(cpu_millis);
                 Ok(((val, cleanup, wrote_new_payload), true))
             },
             |(_, cleanup, _)| {

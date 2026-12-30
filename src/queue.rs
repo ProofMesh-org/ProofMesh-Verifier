@@ -236,6 +236,9 @@ pub struct JobRecord {
     pub request: Request,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub required_modules: BTreeSet<String>,
+    /// Validated Runner limit. Absent for Lean, offline and legacy jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_cpu_millis: Option<u64>,
     pub state: JobState,
     pub attempts: u32,
     #[serde(default)]

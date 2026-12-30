@@ -71,6 +71,14 @@ impl QueueState {
                     "job '{key}' invalid required_modules"
                 )));
             }
+            if job.runner_cpu_millis.is_some_and(|cpu| {
+                job.request.capability.starts_with("lean4:")
+                    || !(1..=crate::runner::MAX_CPUS * 1000).contains(&cpu)
+            }) {
+                return Err(QueueError::CorruptState(format!(
+                    "job '{key}' invalid runner_cpu_millis"
+                )));
+            }
             if key != &job.request.request_id {
                 return Err(QueueError::CorruptState(format!(
                     "job key '{key}' does not match request_id '{}'",
@@ -258,6 +266,7 @@ impl QueueState {
                 enqueue_seq: seq,
                 request,
                 required_modules,
+                runner_cpu_millis: None,
                 state: JobState::Queued,
                 attempts: 0,
                 active_lease: None,

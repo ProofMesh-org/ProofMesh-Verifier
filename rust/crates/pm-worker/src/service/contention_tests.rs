@@ -55,46 +55,68 @@ fi
 }
 
 fn poll(listener: &TcpListener) -> TcpStream {
-    write_http_json(
-        &mut expect_http(listener, "/v1/capacity"),
-        "200 OK",
-        &resource_ack(),
-    );
+    poll_with_report(listener).0
+}
+
+fn poll_with_report(listener: &TcpListener) -> (TcpStream, serde_json::Value) {
+    let (path, body, mut capacity) =
+        accept_test_request_until(listener, Instant::now() + TEST_HTTP_LIMIT, "capacity");
+    assert_eq!(path, "/v1/capacity");
+    write_http_json(&mut capacity, "200 OK", &resource_ack());
     let (path, _, headers, stream) =
         accept_test_request_headers_until(listener, Instant::now() + TEST_HTTP_LIMIT, "long poll");
     assert_eq!(path, "/v1/resource-claim");
     assert_eq!(headers["x-pm-wait-secs"], "20");
-    stream
+    (stream, serde_json::from_slice(&body).unwrap())
 }
 
 fn assign(
+    listener: &TcpListener,
+    poll: TcpStream,
+    queue: &mut QueueState,
+    now: u64,
+    id: &str,
+    cpus: f64,
+) -> ExecutionLease {
+    let (lease, mut stream, payload) =
+        pending_payload(listener, poll, queue, now, id, cpus, "same-config");
+    write_http_json(&mut stream, "200 OK", &payload);
+    lease
+}
+
+fn pending_payload(
     listener: &TcpListener,
     mut poll: TcpStream,
     queue: &mut QueueState,
     now: u64,
     id: &str,
     cpus: f64,
-) -> ExecutionLease {
+    config: &str,
+) -> (ExecutionLease, TcpStream, serde_json::Value) {
     let job = sample_runner_job_json(id, 16_384, cpus, 10, 16_384);
     let request = Request {
         request_id: id.into(),
         ..sample_req("lab725:holdout-check", job.as_bytes())
     };
     queue.enqueue(request.clone()).unwrap();
-    let lease = queue.claim("worker-1", &[], now, 120).unwrap().unwrap();
+    let lease = queue
+        .claim_filtered("worker-1", &[], now, 120, |job| {
+            job.resource_eligible("worker-1", Some(config), now)
+        })
+        .unwrap()
+        .unwrap();
     assert_eq!(lease.attempt, 1);
-    queue.enable_resources(&lease, "same-config").unwrap();
+    queue.enable_resources(&lease, config).unwrap();
     write_http_json(
         &mut poll,
         "200 OK",
         &json!({"request":request,"lease":lease}),
     );
-    write_http_json(
-        &mut expect_http(listener, "/v1/runner-payload"),
-        "200 OK",
-        &json!({"request":request,"job_json":job}),
-    );
-    lease
+    (
+        lease,
+        expect_http(listener, "/v1/runner-payload"),
+        json!({"request":request,"job_json":job}),
+    )
 }
 
 fn expect_pass(listener: &TcpListener, lease: &ExecutionLease) {
@@ -109,6 +131,93 @@ fn expect_pass(listener: &TcpListener, lease: &ExecutionLease) {
         "200 OK",
         &json!({"status":"completed","receipt":receipt}),
     );
+}
+
+#[test]
+fn simultaneous_unknown_two_cpu_plans_can_upgrade_while_both_payloads_are_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cfg = two_slot_runner(dir.path(), &listener);
+    let client = loopback_test_client(Duration::from_secs(5));
+    let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
+    let run = || tick(&client, &client, &cfg, &shutdown, true);
+    let mut queue = QueueState::default();
+    thread::scope(|scope| {
+        let first = scope.spawn(run);
+        let a = poll(&listener);
+        let second = scope.spawn(run);
+        let b = poll(&listener);
+        let mut grant =
+            |poll, id| pending_payload(&listener, poll, &mut queue, 100, id, 2.0, "same-config");
+        let a = grant(a, "runner-first");
+        let b = grant(b, "runner-second");
+        // Both slots have leases and hold 1000m. Neither has a plan yet.
+        assert_eq!(cfg.ledger.used(), (2000, 512 << 20, 2));
+        for ((lease, mut stream, payload), worker) in [(a, first), (b, second)] {
+            write_http_json(&mut stream, "200 OK", &payload);
+            expect_pass(&listener, &lease);
+            assert_eq!(worker.join().unwrap(), Ok(TickOutcome::Processed));
+        }
+    });
+    assert_eq!(cfg.ledger.used(), (0, 0, 0));
+}
+
+#[test]
+fn upgraded_runner_reassesses_a_legacy_permanent_exclusion_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut cfg = two_slot_runner(dir.path(), &listener);
+    cfg.config_id = service_config_id(
+        &cfg.worker_id,
+        cfg.capability.as_deref(),
+        cfg.environment.as_deref(),
+        &cfg.local_lean,
+        &cfg.local_runner,
+        cfg.runner_max_mem_bytes,
+    );
+    let client = loopback_test_client(Duration::from_secs(5));
+    let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| tick(&client, &client, &cfg, &shutdown, true));
+        let (ready, report) = poll_with_report(&listener);
+        let budget = cfg.ledger.budget();
+        let legacy = hex::encode(Sha256::digest(format!(
+            "{}:{}:{}:{}",
+            cfg.config_id, budget.cpu_millis, budget.memory_bytes, budget.slots
+        )));
+        let config = report["config_id"].as_str().unwrap();
+        assert_ne!(legacy, config);
+        let mut queue = QueueState::default();
+        let id = "runner-first";
+        let job = sample_runner_job_json(id, 16_384, 2.0, 10, 16_384);
+        queue
+            .enqueue(Request {
+                request_id: id.into(),
+                ..sample_req("lab725:holdout-check", job.as_bytes())
+            })
+            .unwrap();
+        let old = queue.claim("worker-1", &[], 100, 120).unwrap().unwrap();
+        queue.enable_resources(&old, &legacy).unwrap();
+        queue
+            .decline_resources(id, &old.lease_id, "worker-1", 101, true)
+            .unwrap();
+        assert!(!queue.jobs[id].resource_eligible("worker-1", Some(&legacy), 102));
+        let (lease, mut stream, payload) =
+            pending_payload(&listener, ready, &mut queue, 102, id, 2.0, config);
+        // A genuine permanent decline on the new policy still sticks past backoff.
+        let mut incompatible = queue.clone();
+        incompatible
+            .decline_resources(id, &lease.lease_id, "worker-1", 103, true)
+            .unwrap();
+        assert!(!incompatible.jobs[id].resource_eligible("worker-1", Some(config), 200));
+        write_http_json(&mut stream, "200 OK", &payload);
+        expect_pass(&listener, &lease);
+        assert_eq!(worker.join().unwrap(), Ok(TickOutcome::Processed));
+        assert_eq!(
+            crate::service::capacity_payload(&cfg, 2, "ready")["config_id"],
+            config
+        );
+    });
 }
 
 #[test]

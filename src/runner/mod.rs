@@ -24,6 +24,7 @@ pub const MAX_ARTIFACTS: usize = 128;
 pub const MAX_ARTIFACT_BYTES: u64 = 1_073_741_824;
 pub const MIN_MEMORY_MB: u64 = 16;
 pub const MAX_MEMORY_MB: u64 = 1_048_576;
+pub(crate) const MAX_CPUS: u64 = 1024;
 pub const MAX_TIMEOUT_SECS: u64 = 86_400;
 pub const MIN_OUTPUT_BYTES: u64 = 1_024;
 
@@ -101,6 +102,13 @@ pub struct ParsedRunnerJob {
     pub source_delivery_id: Option<String>,
     pub source_version: Option<u64>,
     pub input_content_sha256: Option<String>,
+}
+
+impl ParsedRunnerJob {
+    /// Round up fractional CPUs identically at dispatch and local admission.
+    pub fn cpu_millis(&self) -> u64 {
+        (self.max_cpus * 1000.0).ceil() as u64
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

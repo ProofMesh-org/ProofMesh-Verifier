@@ -809,6 +809,9 @@ pub(super) fn execute_runner(
             }
         });
     }
+    if cancel.load(Ordering::Acquire) {
+        return (Outcome::InfraFault, Some(FailureClass::Environment), None);
+    }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(_) => {

@@ -332,6 +332,23 @@ fn read_http_req_headers(
 }
 
 fn write_http_json(stream: &mut std::net::TcpStream, status: &str, payload: &serde_json::Value) {
+    // Queue fixtures use logical seconds starting at 100. Give their HTTP
+    // leases real Unix timestamps, preserving the fixture TTL.
+    let mut payload = payload.clone();
+    let lease = if payload.get("lease").is_some() {
+        &mut payload["lease"]
+    } else {
+        &mut payload
+    };
+    if let Some(acquired) = lease
+        .get("acquired_at")
+        .and_then(|t| t.as_u64())
+        .filter(|t| *t < 1000)
+    {
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        lease["expires_at"] = json!(now + lease["expires_at"].as_u64().unwrap() - acquired);
+        lease["acquired_at"] = json!(now);
+    }
     let text = payload.to_string();
     let header = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -533,6 +550,10 @@ fn compute_renew_interval_clamps_strictly_below_short_ttl() {
         compute_renew_interval(&make_lease(120), Some(Duration::from_secs(7))),
         Duration::from_secs(7)
     );
+    for ttl in 1..=5 {
+        let interval = compute_renew_interval(&make_lease(ttl), Some(Duration::from_secs(20)));
+        assert!(!interval.is_zero() && interval < Duration::from_secs(ttl));
+    }
 }
 
 #[test]
@@ -1025,14 +1046,16 @@ fn lease_renewer_renews_during_slow_runner_job() {
     ));
     fs::write(&plan_file, plan_json.to_string()).unwrap();
 
+    let now = || std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let acquired_at = now();
     let lease = ExecutionLease {
         lease_id: "lease-0000000000000001".into(),
         request_id: req.request_id.clone(),
         worker_id: "worker-1".into(),
         epoch: 1,
         attempt: 1,
-        acquired_at: 100,
-        expires_at: 220,
+        acquired_at,
+        expires_at: acquired_at + 2,
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1049,7 +1072,7 @@ fn lease_renewer_renews_during_slow_runner_job() {
                 "/v1/renew" => {
                     renew_count += 1;
                     let mut renewed = lease_clone.clone();
-                    renewed.expires_at += 60 * renew_count as u64;
+                    renewed.expires_at = now() + 2;
                     json!(renewed)
                 }
                 "/v1/complete" => {
@@ -1075,7 +1098,7 @@ fn lease_renewer_renews_during_slow_runner_job() {
         Some(allowlist),
     );
     cfg.base = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
-    cfg.renew_interval = Some(Duration::from_secs(1));
+    cfg.renew_interval = Some(Duration::from_secs(20));
     let client = loopback_test_client(Duration::from_secs(5));
     let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
     let outcome = tick(&client, &client, &cfg, &shutdown, false).unwrap();

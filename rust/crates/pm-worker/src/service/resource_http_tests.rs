@@ -2352,3 +2352,104 @@ fn module_measurement_retries_mathlib_when_cgroup_ceiling_increases() {
     assert_eq!(cfg.ledger.used(), (0, 0, 0));
     join_test_http(server);
 }
+
+#[test]
+fn delayed_claim_response_does_not_restart_the_lease_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_cfg(dir.path().into(), None, None, None);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    cfg.base = format!("http://{}/", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let client = loopback_test_client(Duration::from_secs(2));
+    let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
+    let request = sample_req("lab725:holdout-check", b"{}");
+    let mut lease = sample_lease(&request, 105);
+    lease.expires_at = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    lease.acquired_at = lease.expires_at - 5;
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| tick(&client, &client, &cfg, &shutdown, false));
+        serve_lease(&listener, &request, &lease);
+        assert_eq!(worker.join().unwrap(), Err(ServiceError::LeaseLost));
+    });
+    assert_eq!(cfg.ledger.used(), (0, 0, 0));
+}
+
+fn assert_runner_stops_at_expiry(stall: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("child.pid");
+    let mut request = sample_req("lab725:holdout-check", b"{}");
+    write_sleep_runner_plan(dir.path(), &mut request, 15, Some(&pid_file));
+    let script = fs::canonicalize(dir.path().join("sleep-runner.sh")).unwrap();
+    let mut cfg = test_cfg(
+        dir.path().into(),
+        Some("lab725:holdout-check"),
+        Some("runner-v1"),
+        Some(BTreeSet::from([script])),
+    );
+    cfg.renew_interval = Some(Duration::from_secs(20));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    cfg.base = format!("http://{}/", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
+    let client = loopback_test_client(Duration::from_secs(10));
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| tick(&client, &client, &cfg, &shutdown, false));
+        let mut lease = sample_lease(&request, 105);
+        let start = Instant::now();
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap();
+        lease.acquired_at = now.as_secs();
+        lease.expires_at = lease.acquired_at + 5;
+        let expiry = start + (Duration::from_secs(lease.expires_at) - now);
+        serve_started_lease(&listener, &request, &lease);
+        let child = wait_for_live_child_pid(&pid_file);
+        write_http_json(
+            &mut expect_http(&listener, "/v1/renew"),
+            "503 Unavailable",
+            &json!({}),
+        );
+        let mut retry = expect_http(&listener, "/v1/renew");
+        assert!(Instant::now() < expiry);
+        if stall {
+            write_stalled_json_headers(&mut retry);
+        } else {
+            retry
+                .write_all(
+                    b"HTTP/1.1 503 Unavailable\r\nRetry-After: 20\r\nContent-Length: 0\r\n\r\n",
+                )
+                .unwrap();
+        }
+        // Keep the response socket open until after the child has gone.
+        assert_eq!(worker.join().unwrap(), Err(ServiceError::LeaseLost));
+        let stopped = Instant::now();
+        assert!(
+            stopped + Duration::from_millis(150) >= expiry,
+            "cancelled before coverage ran out"
+        );
+        while child_is_alive(child) && Instant::now() < expiry + Duration::from_millis(250) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!child_is_alive(child), "descendant survived lease loss");
+        assert!(
+            stopped < expiry + Duration::from_millis(250),
+            "late cancellation: {stopped:?} vs {expiry:?}"
+        );
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    });
+    assert_eq!(cfg.ledger.used(), (0, 0, 0));
+}
+
+#[test]
+fn runner_tree_stops_at_five_second_expiry_despite_503_and_long_renew_override() {
+    assert_runner_stops_at_expiry(false);
+}
+
+#[test]
+fn runner_tree_stops_at_five_second_expiry_during_stalled_renew_body() {
+    assert_runner_stops_at_expiry(true);
+}

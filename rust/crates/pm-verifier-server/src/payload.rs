@@ -143,7 +143,7 @@ pub struct RunnerPayload {
 }
 
 impl RunnerPayload {
-    pub fn validate(&self) -> Result<(), &'static str> {
+    pub fn validate(&self) -> Result<pm_verifier_contract::runner::ParsedRunnerJob, &'static str> {
         self.request.validate().map_err(|_| "invalid request")?;
         if self.request.capability.starts_with("lean4:") {
             return Err("lean4 capability not allowed for runner payload");
@@ -158,11 +158,7 @@ impl RunnerPayload {
         if !is_valid_sha256_hex(&digest) || digest != self.request.content_sha256 {
             return Err("job_json sha256 mismatch");
         }
-        pm_verifier_contract::runner::validate_runner_job_json(
-            &self.job_json,
-            Some(&self.request),
-        )?;
-        Ok(())
+        pm_verifier_contract::runner::validate_runner_job_json(&self.job_json, Some(&self.request))
     }
 }
 
