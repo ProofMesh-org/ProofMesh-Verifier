@@ -1,6 +1,8 @@
 use super::*;
 use pm_verifier_contract::protocol::ExecutionLease;
 
+mod resource_retry;
+
 fn demand(cpu_millis: u64, mem_mib: u64, est_duration_secs: u64) -> JobTresDemand {
     JobTresDemand {
         cpu_millis,

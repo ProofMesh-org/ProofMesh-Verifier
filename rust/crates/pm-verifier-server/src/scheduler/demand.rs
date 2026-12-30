@@ -64,7 +64,7 @@ impl TresBudget {
         retry: ResourceRetry,
     ) -> JobTresDemand {
         let mut demand = self.trusted_estimate(job, hints, ttl, true);
-        demand.raise_memory(job.resource_mem_mib(), peak_rss_kb, retry);
+        self.raise_memory(&mut demand, job.resource_mem_mib(), peak_rss_kb, retry);
         demand
     }
 
@@ -92,27 +92,28 @@ impl TresBudget {
                 .runner_max_mem_bytes
                 .unwrap_or(u64::MAX)
                 .div_ceil(1 << 20);
-            let reservation = (mib + 256).min(ceiling).max(mib);
-            demand.mem_mib = if retry {
-                demand.mem_mib.max(reservation)
-            } else {
-                reservation
-            };
+            // Runner retries start from the VM reservation, before applying
+            // observed limits. The heavy retry minimum is specific to Lean.
+            demand.mem_mib = (mib + 256).min(ceiling).max(mib);
         }
         for limit in job
             .attempt_history
             .iter()
             .filter_map(|a| a.resource_limit.as_ref())
         {
-            demand.raise_memory(limit.worker_mem_mib, limit.peak_rss_kb, limit.retry);
+            self.raise_memory(
+                &mut demand,
+                limit.worker_mem_mib,
+                limit.peak_rss_kb,
+                limit.retry,
+            );
         }
         demand
     }
-}
 
-impl JobTresDemand {
     fn raise_memory(
-        &mut self,
+        &self,
+        demand: &mut JobTresDemand,
         worker_mem_mib: Option<u64>,
         peak_rss_kb: Option<u64>,
         retry: ResourceRetry,
@@ -123,15 +124,16 @@ impl JobTresDemand {
             .div_ceil(4 * 1024)
             .min(1_048_576);
         if let Some(failed) = worker_mem_mib {
-            // A peer retry must fit its own tier even when RSS headroom
-            // exceeds it. Never reduce a Host hint or the heavy minimum.
+            // Compare tiers in the same usable MiB as fits_total. The shared
+            // worker margin is already excluded from the peer's budget.
+            let usable = failed.saturating_sub(self.safety_mib);
             estimate = if retry == ResourceRetry::Recover {
-                estimate.min(failed)
+                estimate.min(usable)
             } else {
-                estimate.max(failed.saturating_add(1))
+                estimate.max(usable.saturating_add(1))
             };
         }
-        self.mem_mib = self.mem_mib.max(estimate);
+        demand.mem_mib = demand.mem_mib.max(estimate);
     }
 }
 
