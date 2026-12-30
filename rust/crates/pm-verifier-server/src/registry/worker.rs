@@ -12,6 +12,29 @@ const FIRST_FAULT_COOLDOWN_SECS: u64 = 15;
 const STREAK_FAULT_COOLDOWN_SECS: u64 = 300;
 
 impl WorkerState {
+    pub fn renew_compat(&mut self, lease: &mut ExecutionLease) {
+        if let Some(binding) = self
+            .compat
+            .as_mut()
+            .filter(|b| b.matches_lease(&lease.request_id, &lease.lease_id))
+        {
+            binding.lease = lease.clone();
+            if binding.claimed {
+                lease.worker_id.clone_from(&binding.wire_worker_id);
+            }
+        }
+    }
+
+    pub fn clear_compat(&mut self, request: &str, lease: &str) {
+        if self
+            .compat
+            .as_ref()
+            .is_some_and(|b| b.matches_lease(request, lease))
+        {
+            self.compat = None;
+        }
+    }
+
     pub fn max_slots(&self) -> u8 {
         if self.capacity_config_id.is_some() {
             self.capacity_max_slots.max(1)

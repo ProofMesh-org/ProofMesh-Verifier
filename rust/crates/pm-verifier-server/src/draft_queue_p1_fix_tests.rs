@@ -388,3 +388,33 @@ fn draft_lease_expiry_reap_resets_temporary_decline_budget_per_attempt() {
         }
     }
 }
+
+#[test]
+fn temporary_declines_allow_the_only_worker_to_finish_after_backoff() {
+    let mut q = DraftQueue::default();
+    q.enqueue(
+        sample_draft("retry", "theorem goal : True := by trivial\n", false),
+        100,
+    )
+    .unwrap();
+    let claim =
+        |q: &mut DraftQueue, now| q.claim_with_resources("only", true, Some("cfg"), true, now, 120);
+    let mut now = 101;
+    for _ in 0..2 {
+        let (_, lease, _) = claim(&mut q, now).unwrap();
+        assert_eq!(lease.attempt, 1);
+        q.decline("retry", &lease.lease_id, "only", now, false)
+            .unwrap();
+        now += SAME_WORKER_RETRY_GRACE_SECS;
+        assert!(claim(&mut q, now - 1).is_none());
+    }
+    let (request, lease, _) = claim(&mut q, now).unwrap();
+    assert_eq!(lease.attempt, 1);
+    q.start("retry", &lease.lease_id, "only", now).unwrap();
+    let receipt =
+        Receipt::from_request_and_lease(&request, &lease, Outcome::Passed, None, true, None);
+    assert_eq!(
+        q.complete("only", &receipt, now + 1).unwrap().0,
+        DraftCompleteOutcome::Completed { passed: true }
+    );
+}

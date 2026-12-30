@@ -9,6 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod contention;
 mod index;
 mod snapshot;
 

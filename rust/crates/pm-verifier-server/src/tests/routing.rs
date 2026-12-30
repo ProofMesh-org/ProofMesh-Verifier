@@ -20,8 +20,9 @@ fn bind_guard_allows_loopback_and_rejects_non_loopback_unless_opted_in() {
 #[tokio::test]
 async fn healthz_is_unauthenticated_and_ignores_queue_lock() {
     let td = tempfile::tempdir().unwrap();
-    std::fs::write(td.path().join("queue.json.lock"), "pid=999999\n").unwrap();
-    let router = build_router(static_test_app(td.path(), KEY_V1, None));
+    let cfg = static_test_app(td.path(), KEY_V1, None);
+    let _lock = hold_queue_lock(&cfg.queue);
+    let router = build_router(cfg);
     let (code, _, body) = send_json(&router, Method::GET, "/healthz", None, None).await;
     assert_eq!(code, Code::OK);
     assert_eq!(body, json!({ "ok": true }));

@@ -57,7 +57,7 @@ pub(super) async fn complete(
             .get(&identity.worker_id)
             .and_then(|w| w.compat.as_ref())
         {
-            if binding.request.request_id == r.request_id {
+            if binding.matches_lease(&r.request_id, &r.lease_id) {
                 if !binding.claimed
                     || r.worker_id != binding.wire_worker_id
                     || r.capability != binding.wire_capability
@@ -99,7 +99,7 @@ pub(super) async fn complete(
             }
             let synth = w.synthetic.take().unwrap();
             if w.compat.as_ref().is_some_and(|b| {
-                b.target == CompatTarget::Synthetic && b.request.request_id == r.request_id
+                b.target == CompatTarget::Synthetic && b.matches_lease(&r.request_id, &r.lease_id)
             }) {
                 w.compat = None;
             }
@@ -139,12 +139,7 @@ pub(super) async fn complete(
             if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
                 w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
                 w.record_peak_rss_kb(r.peak_rss_kb);
-                if w.compat
-                    .as_ref()
-                    .is_some_and(|b| b.request.request_id == r.request_id)
-                {
-                    w.compat = None;
-                }
+                w.clear_compat(&r.request_id, &r.lease_id);
                 let lease_config_id = lease_config_id.as_deref();
                 w.record_check_outcome(r.outcome, r.failure_class, lease_config_id, t);
                 if terminal
@@ -221,7 +216,7 @@ pub(super) async fn complete(
             .quarantine
             .is_identity_quarantined(&fresh_id.worker_id, fresh_id.member_id.as_deref())
     {
-        clear_compat_binding(&cfg, &fresh_id.worker_id, &r.request_id);
+        clear_compat_binding(&cfg, &fresh_id.worker_id, &r.request_id, &r.lease_id);
         return Err(ApiError::new(Code::FORBIDDEN, "untrusted_verdict"));
     }
 
@@ -231,6 +226,7 @@ pub(super) async fn complete(
         .is_some_and(|v| v == "none");
     let worker_id = fresh_id.worker_id.clone();
     let request_id = r.request_id.clone();
+    let lease_id = r.lease_id.clone();
     run_blocking(cfg.clone(), move |c| {
         // spawn_blocking can outlive the HTTP request.
         let _dispatch = dispatch;
@@ -240,7 +236,7 @@ pub(super) async fn complete(
     .map(IntoResponse::into_response)
     .inspect_err(|err| {
         if matches!(err.status, Code::CONFLICT | Code::FORBIDDEN) {
-            clear_compat_binding(&cfg, &worker_id, &request_id);
+            clear_compat_binding(&cfg, &worker_id, &request_id, &lease_id);
         }
     })
 }

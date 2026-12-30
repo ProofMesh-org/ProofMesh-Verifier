@@ -7,7 +7,6 @@ impl QueueStore {
             lock_path: state_dir.join("queue.json.lock"),
             default_max_attempts: DEFAULT_MAX_ATTEMPTS,
             explicit_max_attempts: None,
-            stale_lock_age: DEFAULT_STALE_LOCK_AGE,
             sweep_diagnostics: Default::default(),
             snapshots: Default::default(),
         }
@@ -24,8 +23,8 @@ impl QueueStore {
         })
     }
 
-    pub fn with_stale_lock_age(mut self, age: Duration) -> Self {
-        self.stale_lock_age = age;
+    /// Kept for compatibility. The kernel releases locks when the owner exits.
+    pub fn with_stale_lock_age(self, _age: Duration) -> Self {
         self
     }
 
@@ -84,7 +83,7 @@ impl QueueStore {
     where
         F: FnOnce(&QueueState) -> Result<T, QueueError>,
     {
-        let _guard = FileLockGuard::acquire(self.lock_path.clone(), self.stale_lock_age)?;
+        let _guard = FileLockGuard::acquire(&self.lock_path)?;
         let snapshot = self.load_unlocked()?;
         f(&snapshot.state)
     }
@@ -133,7 +132,7 @@ impl QueueStore {
     where
         F: FnOnce(&mut QueueState) -> Result<(T, bool), QueueError>,
     {
-        let _guard = FileLockGuard::acquire(self.lock_path.clone(), self.stale_lock_age)?;
+        let _guard = FileLockGuard::acquire(&self.lock_path)?;
         // A callback may mutate even on a no-op or error. Never expose its
         // speculative state to readers of the last committed snapshot.
         let mut state = self.load_unlocked()?.state.clone();

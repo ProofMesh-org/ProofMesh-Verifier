@@ -7,6 +7,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
+fs4.workspace = true
 hex.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -35,6 +36,7 @@ rust-version = "1.88.0"
 license = "MIT"
 
 [workspace.dependencies]
+fs4 = "1.1"
 pm-verifier-domain = { path = "rust/crates/pm-verifier-domain" }
 getrandom = "0.2"
 hex = "0.4"

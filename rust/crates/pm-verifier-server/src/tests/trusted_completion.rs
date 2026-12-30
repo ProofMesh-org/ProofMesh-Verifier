@@ -464,7 +464,7 @@ async fn dropping_response_before_commit_still_accounts_once() {
 
     // Hold the queue until the blocking task has the permit, then cancel just
     // its HTTP caller. The transaction must finish even without an awaiter.
-    std::fs::File::create_new(cfg.queue.lock_path()).unwrap();
+    let lock = hold_queue_lock(&cfg.queue);
     let slots = cfg.slots.available_permits();
     let first = {
         let router = router.clone();
@@ -480,7 +480,7 @@ async fn dropping_response_before_commit_still_accounts_once() {
     .unwrap();
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
-    std::fs::remove_file(cfg.queue.lock_path()).unwrap();
+    drop(lock);
     let all = timeout(Duration::from_secs(5), cfg.slots.acquire_many(slots as u32))
         .await
         .unwrap()

@@ -76,7 +76,7 @@ pub(super) async fn start_execution(
     if cfg.supports_draft_queue() {
         let started_draft = {
             let mut dq = cfg.draft_queue.lock().unwrap();
-            if dq.contains_active(&r.request_id) {
+            if dq.matches_lease(&r.request_id, &r.lease_id, &identity.worker_id) {
                 dq.start_with_ack(&r.request_id, &r.lease_id, &identity.worker_id, t, ack)?;
                 true
             } else {
@@ -179,12 +179,7 @@ pub(super) async fn decline_resources(
                 } else {
                     w.synthetic_retry_until = t.saturating_add(30);
                 }
-                if w.compat
-                    .as_ref()
-                    .is_some_and(|b| b.request.request_id == r.request_id)
-                {
-                    w.compat = None;
-                }
+                w.clear_compat(&r.request_id, &r.lease_id);
                 reg.declined_synthetic
                     .insert(replay_key, t.saturating_add(RESOURCE_CAPACITY_TTL_SECS));
                 return Ok(Json(json!({"status":"declined"})));

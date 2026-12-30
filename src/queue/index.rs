@@ -143,7 +143,7 @@ impl QueueStore {
         let snapshot = match self.current_snapshot() {
             Some(s) => s,
             None => {
-                let _guard = FileLockGuard::acquire(self.lock_path.clone(), self.stale_lock_age)?;
+                let _guard = FileLockGuard::acquire(&self.lock_path)?;
                 self.load_unlocked()?
             }
         };

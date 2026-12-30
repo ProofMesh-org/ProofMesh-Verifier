@@ -11,7 +11,7 @@
 ## 离线协议工具
 
 - 默认无参数模式向后兼容：从 `stdin` 读取单个不超过 `16 KiB` 的 JSON，校验协议 v1 字段并返回 `execution=not_run`、`verdict=null`。
-- 队列子命令：`preview`、`enqueue`、`claim`、`renew`、`reap`、`complete`、`status`，使用跨进程锁与原子替换持久化到本地 `<state-dir>/queue.json`。
+- 队列子命令：`preview`、`enqueue`、`claim`、`renew`、`reap`、`complete`、`status`，使用跨进程锁与原子替换持久化到本地 `<state-dir>/queue.json`。共享同一状态目录的 CLI 和服务端须一起升级。运行期间请保留 `queue.json.lock`，内核会在持锁进程退出时自动释放锁。
 - **信任边界**：默认离线模式永不签发 `passed` 回执；`--trusted-executor <worker_id>` 仅对当次进程生效，绝不落盘到 `queue.json`。
 - **执行与故障契约**：不透明 22 字节 `lease_id`、单调 `epoch` 与时钟保护、`InfraFault` 在 `max_attempts` 内自动重排（达上限按终态 `completed` 落盘）、租约过期达上限自动进入 `exhausted` 防止队头饥饿。完整规则见 [docs/TRUSTED_LEAN_LANES.md](docs/TRUSTED_LEAN_LANES.md#租约重排与终态)。
 

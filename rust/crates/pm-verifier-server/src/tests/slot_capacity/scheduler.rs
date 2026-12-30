@@ -147,7 +147,7 @@ async fn eligible_arrival_between_scans_reserves_headroom_in_a_mixed_queue() {
         // Once its blocking permit returns, keep the HTTP future unpolled
         // until a runnable job arrives. No sleeps or production hooks.
         let permits = cfg.slots.available_permits();
-        std::fs::File::create_new(cfg.queue.lock_path()).unwrap();
+        let lock = hold_queue_lock(&cfg.queue);
         let headers = module_headers("worker-1", "Init");
         let request = send_req(
             &router,
@@ -173,7 +173,7 @@ async fn eligible_arrival_between_scans_reserves_headroom_in_a_mixed_queue() {
             result = &mut request => panic!("claim skipped the formal queue: {result:?}"),
             result = timeout(Duration::from_secs(2), scanning) => result.unwrap(),
         }
-        std::fs::remove_file(cfg.queue.lock_path()).unwrap();
+        drop(lock);
         drop(cfg.slots.acquire_many(permits as u32).await.unwrap());
         submit(&router, "z-runnable", "lean4:l1", "alice", Some("Init")).await;
         let (code, _, second) = request.await;

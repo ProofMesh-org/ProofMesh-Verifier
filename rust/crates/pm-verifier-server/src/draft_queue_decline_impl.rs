@@ -30,23 +30,17 @@ impl DraftQueue {
         }
         let active = self.active.remove(request_id).unwrap();
         let mut job = active.job;
-        let tracked_decline = if let Some(count) = job.decline_counts.get_mut(worker_id) {
-            *count = count.saturating_add(1);
-            true
-        } else if job.decline_counts.len() < MAX_TRACKED_WORKERS_PER_DRAFT {
-            job.decline_counts.insert(worker_id.to_owned(), 1);
-            true
-        } else {
-            false
-        };
         let mut settle_detail: Option<&'static str> = None;
         if permanent {
-            let tracked_permanent = insert_bounded(
-                &mut job.permanent_workers,
-                worker_id.to_owned(),
-                active.config_id.unwrap_or_default(),
-            );
-            if tracked_permanent && tracked_decline {
+            let count = job
+                .permanent_workers
+                .get(worker_id)
+                .map_or(1, |old| old.count + 1);
+            let decline = PermanentDecline {
+                config_id: active.config_id.expect("validated resource lease"),
+                count,
+            };
+            if insert_bounded(&mut job.permanent_workers, worker_id.to_owned(), decline) {
                 job.attempts = job.attempts.saturating_sub(1);
             } else {
                 settle_detail = Some("no compatible verifier worker available");

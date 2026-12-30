@@ -419,7 +419,7 @@ async fn change_before_transaction(
     );
     tokio::pin!(request);
     let permits = cfg.slots.available_permits();
-    std::fs::File::create_new(cfg.queue.lock_path()).unwrap();
+    let lock = hold_queue_lock(&cfg.queue);
     let blocked = timeout(Duration::from_secs(2), async {
         loop {
             let advertised = cfg.registry.lock().unwrap().workers[&wid]
@@ -438,7 +438,7 @@ async fn change_before_transaction(
     let gate = cfg.registry.lock().unwrap().workers[&wid].dispatch.clone();
     assert!(gate.try_lock().is_err(), "transaction lost dispatch gate");
     change().await;
-    std::fs::remove_file(cfg.queue.lock_path()).unwrap();
+    drop(lock);
     let (code, _, body) = request.await;
     (code, body)
 }
@@ -566,3 +566,104 @@ async fn sibling_quarantine_blocks_trusted_commit_and_signing() {
 
 mod scheduler;
 mod tres;
+
+#[tokio::test]
+async fn same_id_draft_and_trusted_leases_execute_independently() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(dir.path(), KEY_V1, None));
+    let claim = || post_ok(&router, WORKER_TOKEN, "/v1/resource-claim", None);
+    let renew = |job: &Value| post_ok(&router, WORKER_TOKEN, "/v1/renew", Some(binding(job)));
+    report(&router, WORKER_TOKEN, 2, 2).await;
+    enqueue(&router, "shared", "lean4:l1-draft").await;
+    let draft = claim().await;
+    start(&router, WORKER_TOKEN, &draft).await;
+    assert_eq!(renew(&draft).await["lease_id"], draft["lease"]["lease_id"]);
+
+    enqueue(&router, "shared", "lean4:l1").await;
+    let formal = claim().await;
+    assert_eq!(formal["request"]["capability"], "lean4:l1");
+    assert_ne!(formal["lease"]["lease_id"], draft["lease"]["lease_id"]);
+    for job in [&formal, &draft] {
+        let payload = post_ok(&router, WORKER_TOKEN, "/v1/payload", Some(binding(job))).await;
+        assert_eq!(payload["request"], job["request"]);
+    }
+    start(&router, WORKER_TOKEN, &formal).await;
+    assert_eq!(
+        renew(&formal).await["lease_id"],
+        formal["lease"]["lease_id"]
+    );
+    assert_eq!(renew(&draft).await["lease_id"], draft["lease"]["lease_id"]);
+    complete(&router, WORKER_TOKEN, &formal, false).await;
+    let status = post_ok(
+        &router,
+        HOST_TOKEN,
+        "/v1/status",
+        Some(json!({"request_id":"shared"})),
+    )
+    .await;
+    let signed: Value =
+        serde_json::from_str(status["signed"]["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(signed["lease_id"], formal["lease"]["lease_id"]);
+    assert_eq!(signed["attempt"], 1);
+    assert_eq!(renew(&draft).await["lease_id"], draft["lease"]["lease_id"]);
+    complete(&router, WORKER_TOKEN, &draft, false).await;
+}
+
+#[tokio::test]
+async fn same_id_declines_replay_only_in_their_own_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(dir.path(), KEY_V1, None));
+    let claim = || post_ok(&router, WORKER_TOKEN, "/v1/resource-claim", None);
+    let decline = |job: &Value| {
+        let mut body = binding(job);
+        body["reason"] = json!("temporary");
+        post_ok(&router, WORKER_TOKEN, "/v1/decline", Some(body))
+    };
+    report(&router, WORKER_TOKEN, 2, 2).await;
+    enqueue(&router, "shared", "lean4:l1-draft").await;
+    let draft = claim().await;
+    enqueue(&router, "shared", "lean4:l1").await;
+    let formal = claim().await;
+    assert_eq!(formal["request"]["capability"], "lean4:l1");
+    decline(&formal).await;
+    decline(&formal).await;
+    decline(&draft).await;
+    decline(&draft).await;
+    decline(&formal).await;
+    let state = stats(&router, 2, 0, 2, 2).await;
+    assert_eq!(state["queued_trusted_jobs"], 1);
+    assert_eq!(state["queued_draft_jobs"], 1);
+}
+
+#[tokio::test]
+async fn same_id_trusted_replay_preserves_a_legacy_draft_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = static_test_app(dir.path(), KEY_V1, None);
+    Arc::get_mut(&mut cfg).unwrap().enable_draft_compat = true;
+    let router = build_router(cfg);
+    let claim = || post_ok(&router, WORKER_TOKEN, "/v1/claim", None);
+    enqueue(&router, "shared", "lean4:l1").await;
+    let formal = claim().await;
+    complete(&router, WORKER_TOKEN, &formal, false).await;
+
+    enqueue(&router, "shared", "lean4:l1-draft").await;
+    post_ok(&router, WORKER_TOKEN, "/v1/draft/plan", None).await;
+    let draft = claim().await;
+    assert_eq!(draft["request"]["capability"], "lean4:l1");
+    let replay = post_ok(
+        &router,
+        WORKER_TOKEN,
+        "/v1/complete",
+        Some(make_receipt(&formal, "passed", None)),
+    )
+    .await;
+    assert_eq!(replay["status"], "replayed");
+    let result = post_ok(
+        &router,
+        WORKER_TOKEN,
+        "/v1/complete",
+        Some(make_receipt(&draft, "passed", None)),
+    )
+    .await;
+    assert_eq!(result["trusted"], false);
+}

@@ -62,6 +62,18 @@ const KEY_V1: &str = "receipt-key-v1-0123456789abcdef012345";
 const KEY_V2: &str = "receipt-key-v2-fedcba9876543210fedcba";
 const CALLBACK_TOKEN: &str = "callback-token-0123456789abcdef012345";
 
+fn hold_queue_lock(queue: &QueueStore) -> std::fs::File {
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(queue.lock_path())
+        .unwrap();
+    fs4::FileExt::try_lock(&file).unwrap();
+    file
+}
+
 fn static_test_app(dir: &Path, key: &str, kid: Option<&str>) -> App {
     let signer =
         ReceiptSigner::new(dir, key.as_bytes().to_vec(), kid.map(ToOwned::to_owned)).unwrap();

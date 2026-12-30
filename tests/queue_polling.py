@@ -6,11 +6,11 @@ I/O, including page-cache hits. Latency includes the HTTP round trip.
 """
 import argparse
 from contextlib import contextmanager
+import fcntl
 import hashlib
 from http.client import HTTPConnection
 import json
 import math
-import os
 from pathlib import Path
 import secrets
 import socket
@@ -123,21 +123,21 @@ def measure(call, counters, lock, samples):
         reads.append(rchar() - before)
 
     # Control for lock contention without changing the committed file.
-    with lock.open("x") as marker:
-        marker.write(f"pid={os.getpid()}\n")
-    released = threading.Event()
+    with lock.open("a") as marker:
+        fcntl.flock(marker, fcntl.LOCK_EX)
+        released = threading.Event()
 
-    def unlock():
-        released.set()
-        lock.unlink()
+        def unlock():
+            released.set()
+            fcntl.flock(marker, fcntl.LOCK_UN)
 
-    release = threading.Timer(HOLD_SECS, unlock)
-    release.start()
-    try:
-        held_ms = elapsed()
-        bypassed = not released.is_set()
-    finally:
-        release.join()
+        release = threading.Timer(HOLD_SECS, unlock)
+        release.start()
+        try:
+            held_ms = elapsed()
+            bypassed = not released.is_set()
+        finally:
+            release.join()
     return dict(samples=samples, median_rchar=median(reads), max_rchar=max(reads),
                 p95_ms=round(sorted(times)[math.ceil(0.95 * samples) - 1], 3),
                 lock_hold_ms=HOLD_SECS * 1000, contended_ms=round(held_ms, 3),

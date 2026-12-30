@@ -159,19 +159,18 @@ fn hardening_stale_lock_recovery_atomic_errors_and_offline_failed_rejection() {
         .active_lease
         .is_some());
 
-    // 3. Stale lockfile left by a crashed process is atomically recovered without deadlock.
+    // 3. A legacy PID marker is reused immediately, regardless of its age.
     let dir = TempDir::new("stale-lock");
-    let store = QueueStore::in_state_dir(&dir.path).with_stale_lock_age(Duration::from_millis(10));
+    let store = QueueStore::in_state_dir(&dir.path).with_stale_lock_age(Duration::MAX);
     store
         .transact(|q| q.enqueue(sample_request("survives-crash", "lean4:l1")))
         .unwrap();
     fs::write(store.lock_path(), b"pid=999999\n").unwrap();
-    std::thread::sleep(Duration::from_millis(25));
     let view = store
         .read(|q| q.status("survives-crash"))
         .expect("stale lock recovered on read");
     assert_eq!(view.state, JobState::Queued);
-    assert!(!store.lock_path().exists());
+    assert!(store.lock_path().is_file());
 
     // 4. Completed job missing receipt fails validate_invariants().
     let broken_dir = TempDir::new("missing-receipt");

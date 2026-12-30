@@ -19,6 +19,20 @@ pub(super) struct Renew {
     lease_id: String,
 }
 
+// Only after the durable lookup misses can a same-ID draft turn an
+// otherwise unknown request into a stale lease.
+fn lease_lookup_error(cfg: &Config, err: QueueError) -> QueueError {
+    match err {
+        QueueError::UnknownJob(id)
+            if cfg.supports_draft_queue()
+                && cfg.draft_queue.lock().unwrap().contains_active(&id) =>
+        {
+            QueueError::StaleLease(id)
+        }
+        other => other,
+    }
+}
+
 pub(super) async fn fetch_payload(
     State(cfg): State<App>,
     headers: HeaderMap,
@@ -62,7 +76,7 @@ pub(super) async fn fetch_payload(
     if cfg.supports_draft_queue() {
         let draft_payload = {
             let dq = cfg.draft_queue.lock().unwrap();
-            if dq.contains_active(&r.request_id) {
+            if dq.matches_lease(&r.request_id, &r.lease_id, &identity.worker_id) {
                 Some(dq.fetch_payload(&r.request_id, &r.lease_id, &identity.worker_id, t))
             } else {
                 None
@@ -83,7 +97,9 @@ pub(super) async fn fetch_payload(
     let wid = identity.worker_id.clone();
     let payload = run_blocking(cfg.clone(), move |c| {
         c.queue.read(|q| {
-            let view = q.status(&r.request_id)?;
+            let view = q
+                .status(&r.request_id)
+                .map_err(|e| lease_lookup_error(c, e))?;
             let valid_lease = view.state == JobState::Leased
                 && view.active_lease.as_ref().is_some_and(|lease| {
                     lease.lease_id == r.lease_id
@@ -163,15 +179,14 @@ pub(super) async fn fetch_runner_payload(
     Ok(Json(payload))
 }
 
-pub(super) fn clear_compat_binding(cfg: &Config, worker_id: &str, request_id: &str) {
-    let mut reg = cfg.registry.lock().unwrap();
-    if let Some(w) = reg.workers.get_mut(worker_id) {
-        if w.compat
-            .as_ref()
-            .is_some_and(|b| b.request.request_id == request_id)
-        {
-            w.compat = None;
-        }
+pub(super) fn clear_compat_binding(
+    cfg: &Config,
+    worker_id: &str,
+    request_id: &str,
+    lease_id: &str,
+) {
+    if let Some(w) = cfg.registry.lock().unwrap().workers.get_mut(worker_id) {
+        w.clear_compat(request_id, lease_id);
     }
 }
 
@@ -196,15 +211,6 @@ pub(super) async fn renew(
     }
     let t = now();
 
-    let compat_wire_id = {
-        let reg = cfg.registry.lock().unwrap();
-        reg.workers
-            .get(&identity.worker_id)
-            .and_then(|w| w.compat.as_ref())
-            .filter(|b| b.claimed && b.request.request_id == r.request_id)
-            .map(|b| b.wire_worker_id.clone())
-    };
-
     // 1. Synthetic probe / canary renewal.
     {
         let mut reg = cfg.registry.lock().unwrap();
@@ -217,13 +223,8 @@ pub(super) async fn renew(
                     }
                     synth.lease.expires_at = t.saturating_add(cfg.lease_ttl_secs);
                     let mut lease = synth.lease.clone();
-                    if let Some(binding) = w.compat.as_mut() {
-                        binding.lease = lease.clone();
-                    }
+                    w.renew_compat(&mut lease);
                     w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
-                    if let Some(wire) = compat_wire_id {
-                        lease.worker_id = wire;
-                    }
                     return Ok(Json(serde_json::to_value(lease).unwrap()));
                 }
             }
@@ -234,7 +235,7 @@ pub(super) async fn renew(
     if cfg.supports_draft_queue() {
         let draft_renew = {
             let mut dq = cfg.draft_queue.lock().unwrap();
-            if dq.contains_active(&r.request_id) {
+            if dq.matches_lease(&r.request_id, &r.lease_id, &identity.worker_id) {
                 Some(dq.renew(
                     &r.request_id,
                     &r.lease_id,
@@ -252,13 +253,8 @@ pub(super) async fn renew(
                 let mut reg = cfg.registry.lock().unwrap();
                 if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
                     w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
-                    if let Some(binding) = w.compat.as_mut() {
-                        binding.lease = lease.clone();
-                    }
+                    w.renew_compat(&mut lease);
                 }
-            }
-            if let Some(wire) = compat_wire_id {
-                lease.worker_id = wire;
             }
             return Ok(Json(serde_json::to_value(lease).unwrap()));
         }
@@ -279,21 +275,28 @@ pub(super) async fn renew(
             .quarantine
             .is_identity_quarantined(&fresh_id.worker_id, fresh_id.member_id.as_deref())
     {
-        clear_compat_binding(&cfg, &fresh_id.worker_id, &r.request_id);
+        clear_compat_binding(&cfg, &fresh_id.worker_id, &r.request_id, &r.lease_id);
         return Err(ApiError::new(Code::FORBIDDEN, "untrusted_verdict"));
     }
     let wid = fresh_id.worker_id.clone();
     let req_id_for_err = r.request_id.clone();
+    let lease_id_for_err = r.lease_id.clone();
     let mut lease = match run_blocking(cfg.clone(), move |c| {
         c.queue
             .transact(|q| q.renew(&r.request_id, &r.lease_id, &wid, now(), c.lease_ttl_secs))
+            .map_err(|e| lease_lookup_error(c, e))
     })
     .await
     {
         Ok(lease) => lease,
         Err(err) => {
             if err.status == Code::CONFLICT {
-                clear_compat_binding(&cfg, &fresh_id.worker_id, &req_id_for_err);
+                clear_compat_binding(
+                    &cfg,
+                    &fresh_id.worker_id,
+                    &req_id_for_err,
+                    &lease_id_for_err,
+                );
             }
             return Err(err);
         }
@@ -302,13 +305,8 @@ pub(super) async fn renew(
         let mut reg = cfg.registry.lock().unwrap();
         if let Some(w) = reg.workers.get_mut(&fresh_id.worker_id) {
             w.touch_active_capacity(now(), RESOURCE_CAPACITY_TTL_SECS);
-            if let Some(binding) = w.compat.as_mut() {
-                binding.lease = lease.clone();
-            }
+            w.renew_compat(&mut lease);
         }
-    }
-    if let Some(wire) = compat_wire_id {
-        lease.worker_id = wire;
     }
     Ok(Json(serde_json::to_value(lease).unwrap()))
 }

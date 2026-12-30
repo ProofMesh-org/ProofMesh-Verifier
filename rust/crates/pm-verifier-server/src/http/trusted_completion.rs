@@ -91,6 +91,7 @@ pub(super) fn settle(
     t: u64,
 ) -> Result<Json<Value>, QueueError> {
     let request_id = receipt.request_id.clone();
+    let lease_id = receipt.lease_id.clone();
     let (attempt, epoch) = (receipt.attempt, receipt.epoch);
     let (outcome, failure_class) = (receipt.outcome, receipt.failure_class);
     let (elapsed_ms, peak_rss_kb) = (receipt.elapsed_ms, receipt.peak_rss_kb);
@@ -162,12 +163,7 @@ pub(super) fn settle(
                 reg.remove_submitter(&request_id);
             }
             if let Some(w) = reg.workers.get_mut(&worker.worker_id) {
-                if w.compat
-                    .as_ref()
-                    .is_some_and(|b| b.request.request_id == request_id)
-                {
-                    w.compat = None;
-                }
+                w.clear_compat(&request_id, &lease_id);
             }
             if matches!(result, CompleteResult::Replayed { .. }) {
                 return;

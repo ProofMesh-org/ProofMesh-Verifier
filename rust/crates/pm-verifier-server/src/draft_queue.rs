@@ -30,7 +30,7 @@ pub const MAX_DRAFT_JOBS: usize = 2_048;
 pub const MAX_DRAFT_DECLINED_TOMBSTONES: usize = 1_024;
 pub const DRAFT_TTL_SECS: u64 = 1_800;
 pub const DRAFT_MAX_ATTEMPTS: u32 = 3;
-const MAX_DECLINES_PER_WORKER_PER_JOB: u32 = 2;
+const MAX_PERMANENT_DECLINES_PER_WORKER: u32 = 2;
 const MAX_TRACKED_WORKERS_PER_DRAFT: usize = 64;
 const MAX_TEMPORARY_DECLINES_PER_ATTEMPT: u32 = 8;
 const SAME_WORKER_RETRY_GRACE_SECS: u64 = 10;
@@ -62,6 +62,12 @@ fn random_lease_seq() -> u64 {
 mod ack;
 
 #[derive(Clone)]
+struct PermanentDecline {
+    config_id: String,
+    count: u32,
+}
+
+#[derive(Clone)]
 struct DraftJob {
     payload: LeanPayload,
     payload_digest: [u8; 32],
@@ -70,9 +76,8 @@ struct DraftJob {
     created_at: u64,
     attempts: u32,
     failed_workers: HashMap<String, u64>,
-    permanent_workers: HashMap<String, String>,
+    permanent_workers: HashMap<String, PermanentDecline>,
     retry_after: HashMap<String, u64>,
-    decline_counts: HashMap<String, u32>,
     temporary_declines: u32,
 }
 
@@ -216,7 +221,6 @@ impl DraftQueue {
             failed_workers: HashMap::new(),
             permanent_workers: HashMap::new(),
             retry_after: HashMap::new(),
-            decline_counts: HashMap::new(),
             temporary_declines: 0,
         });
         Ok("enqueued")
@@ -325,11 +329,10 @@ impl DraftQueue {
         let eligible = |j: &DraftJob| {
             sorry_compatible(j)
                 && (config_id.is_none() || mathlib || !j.requires_mathlib)
-                && j.decline_counts.get(worker_id).copied().unwrap_or(0)
-                    < MAX_DECLINES_PER_WORKER_PER_JOB
-                && j.permanent_workers
-                    .get(worker_id)
-                    .is_none_or(|old| config_id.is_some_and(|id| id != old))
+                && j.permanent_workers.get(worker_id).is_none_or(|old| {
+                    old.count < MAX_PERMANENT_DECLINES_PER_WORKER
+                        && config_id.is_some_and(|id| id != old.config_id)
+                })
                 && j.retry_after.get(worker_id).copied().unwrap_or(0) <= now
         };
         // Always enforce the failed-worker backoff. Prefer fresh pairings
@@ -410,7 +413,7 @@ impl DraftQueue {
     }
 
     pub fn tracks_decline(&self, request: &str, lease: &str, worker: &str, now: u64) -> bool {
-        self.contains_active(request)
+        self.matches_lease(request, lease, worker)
             || self
                 .declined
                 .get(&(request.to_owned(), worker.to_owned()))
@@ -437,6 +440,14 @@ impl DraftQueue {
 
     pub fn contains_active(&self, request_id: &str) -> bool {
         self.active.contains_key(request_id)
+    }
+
+    // Request IDs can coexist in the draft and Trusted queues. The matching
+    // queue owns expiry and start checks, even for a stale lease.
+    pub fn matches_lease(&self, request: &str, lease: &str, worker: &str) -> bool {
+        self.active
+            .get(request)
+            .is_some_and(|a| a.lease.lease_id == lease && a.lease.worker_id == worker)
     }
 
     pub fn renew(

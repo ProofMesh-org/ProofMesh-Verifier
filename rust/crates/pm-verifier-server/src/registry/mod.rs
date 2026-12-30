@@ -100,6 +100,11 @@ pub struct CompatBinding {
 }
 
 impl CompatBinding {
+    // The enclosing registry entry identifies the authenticated worker.
+    pub fn matches_lease(&self, request: &str, lease: &str) -> bool {
+        self.request.request_id == request && self.lease.lease_id == lease
+    }
+
     pub fn wire_request(&self) -> Request {
         Request {
             capability: self.wire_capability.clone(),

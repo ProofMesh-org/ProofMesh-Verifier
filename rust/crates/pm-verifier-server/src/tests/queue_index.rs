@@ -39,8 +39,7 @@ async fn idle_claim_and_draft_poll_do_not_wait_on_an_unchanged_snapshot_lock() {
             Ok(())
         })
         .unwrap();
-    let lock = cfg.queue.lock_path();
-    std::fs::write(lock, format!("pid={}\n", std::process::id())).unwrap();
+    let lock = hold_queue_lock(&cfg.queue);
     let result = timeout(Duration::from_secs(2), async {
         let idle = post(&router, "/v1/claim", WORKER_TOKEN, json!({})).await;
         assert_eq!(idle, (Code::OK, Value::Null));
@@ -60,7 +59,7 @@ async fn idle_claim_and_draft_poll_do_not_wait_on_an_unchanged_snapshot_lock() {
         assert_eq!(claimed["request"]["request_id"], "legacy");
     })
     .await;
-    std::fs::remove_file(lock).unwrap();
+    drop(lock);
     result.expect("idle claim and draft status must bypass the queue lock");
 }
 

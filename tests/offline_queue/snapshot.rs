@@ -255,7 +255,17 @@ fn failed_diagnostic_write_rolls_back_new_files_and_preserves_previous_snapshot(
             Ok(((), true))
         },
         |_| panic!("unexpected commit"),
-        |_| rolled_back = store.lock_path().exists(),
+        |_| {
+            let probe = fs::File::options()
+                .write(true)
+                .open(store.lock_path())
+                .unwrap();
+            assert!(matches!(
+                fs4::FileExt::try_lock(&probe),
+                Err(fs4::TryLockError::WouldBlock)
+            ));
+            rolled_back = true;
+        },
     );
     assert!(matches!(result, Err(QueueError::Io(_))));
     assert!(rolled_back);

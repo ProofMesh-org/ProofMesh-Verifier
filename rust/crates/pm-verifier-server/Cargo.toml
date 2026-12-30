@@ -27,4 +27,5 @@ tower = { version = "0.5", features = ["util"] }
 libc = "0.2"
 
 [dev-dependencies]
+fs4.workspace = true
 tempfile = "3"

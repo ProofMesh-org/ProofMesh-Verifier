@@ -283,6 +283,11 @@ fn trusted_executor_is_process_local_and_never_persisted() {
 }
 
 fn check_no_leftover_temps(dir: &Path) {
+    let lock = fs::File::options()
+        .write(true)
+        .open(dir.join("queue.json.lock"))
+        .unwrap();
+    fs4::FileExt::try_lock(&lock).expect("CLI must release the persistent queue lock");
     for entry in fs::read_dir(dir).expect("read state dir") {
         let name = entry
             .expect("entry")
@@ -290,7 +295,10 @@ fn check_no_leftover_temps(dir: &Path) {
             .to_string_lossy()
             .to_string();
         assert!(!name.contains(".tmp-"), "leftover temp file: {name}");
-        assert!(!name.ends_with(".lock"), "leftover lock file: {name}");
+        assert!(
+            !name.ends_with(".lock") || name == "queue.json.lock",
+            "unexpected lock file: {name}"
+        );
     }
 }
 

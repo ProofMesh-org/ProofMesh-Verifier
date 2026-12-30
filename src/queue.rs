@@ -4,7 +4,7 @@
 //! * Process-local [`TrustPolicy`] is NEVER persisted into `queue.json` (and
 //!   `#[serde(deny_unknown_fields)]` rejects tampered files carrying any
 //!   `trusted_executor` field).
-//! * Cross-process file locking (`<queue>.lock` via atomic `O_CREAT|O_EXCL`)
+//! * An exclusive kernel lock on the persistent `<queue>.lock` file
 //!   serializes concurrent CLI processes; writes use unique temporary siblings,
 //!   `sync_all()`, and atomic rename.
 //! * `open()` only creates an empty queue on `ErrorKind::NotFound` and fails
@@ -46,6 +46,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Retained for callers of the legacy stale lock API. Kernel locks do not age.
 pub const DEFAULT_STALE_LOCK_AGE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -397,7 +398,6 @@ pub struct QueueStore {
     lock_path: PathBuf,
     default_max_attempts: u32,
     explicit_max_attempts: Option<u32>,
-    stale_lock_age: Duration,
     sweep_diagnostics: std::sync::Arc<std::sync::Once>,
     snapshots: index::Cache,
 }

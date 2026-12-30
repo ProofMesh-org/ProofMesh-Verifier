@@ -1,6 +1,7 @@
-use super::lock::TEMP_SEQ;
 use super::*;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[test]
 fn legacy_claim_cannot_lease_declared_jobs() {
@@ -30,30 +31,46 @@ fn legacy_claim_cannot_lease_declared_jobs() {
     assert_eq!(q.jobs["declared"].attempts, 0);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn stale_lock_is_not_reaped_while_owner_process_is_alive() {
+fn legacy_lock_file_stays_locked_through_commit_and_is_reused() {
     let path = std::env::temp_dir().join(format!(
-        "pm-verifier-live-lock-{}-{}",
+        "pm-verifier-lock-{}-{}",
         std::process::id(),
         TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    fs::write(&path, format!("pid={}\n", std::process::id())).unwrap();
-    assert!(!FileLockGuard::try_reap_stale(&path, Duration::ZERO));
-    assert!(path.exists());
-    let _ = fs::remove_file(path);
-}
-
-#[test]
-fn stale_lock_with_dead_owner_is_reaped() {
-    let path = std::env::temp_dir().join(format!(
-        "pm-verifier-dead-lock-{}-{}",
-        std::process::id(),
-        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::write(&path, "pid=4294967295\n").unwrap();
-    assert!(FileLockGuard::try_reap_stale(&path, Duration::ZERO));
-    assert!(!path.exists());
+    fs::create_dir_all(&path).unwrap();
+    let store = QueueStore::in_state_dir(&path);
+    fs::write(store.lock_path(), "pid=4294967295\n").unwrap();
+    let probe = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(store.lock_path())
+        .unwrap();
+    let assert_locked = || {
+        assert!(matches!(
+            fs4::FileExt::try_lock(&probe),
+            Err(fs4::TryLockError::WouldBlock)
+        ));
+    };
+    store
+        .transact_maybe_then(
+            |_| {
+                assert_locked();
+                Ok(((), true))
+            },
+            |_| assert_locked(),
+        )
+        .unwrap();
+    fs4::FileExt::try_lock(&probe).unwrap();
+    fs4::FileExt::unlock(&probe).unwrap();
+    store
+        .read(|_| {
+            assert_locked();
+            Ok(())
+        })
+        .unwrap();
+    drop(probe);
+    fs::remove_dir_all(path).unwrap();
 }
 
 #[test]
@@ -243,7 +260,6 @@ fn transact_maybe_with_rollback_invokes_hook_while_lock_is_held_on_save_error() 
     fs::create_dir_all(&state_dir).unwrap();
     let store = QueueStore::in_state_dir(&state_dir);
     let mut rolled_back = false;
-    let mut lock_held_during_rollback = false;
     let mut committed_called = false;
     let res = store.transact_maybe_with_rollback(
         |q| {
@@ -255,12 +271,18 @@ fn transact_maybe_with_rollback_invokes_hook_while_lock_is_held_on_save_error() 
         |id| {
             assert_eq!(id, "sidecar-1");
             rolled_back = true;
-            lock_held_during_rollback = store.lock_path().exists();
+            let probe = fs::File::options()
+                .write(true)
+                .open(store.lock_path())
+                .unwrap();
+            assert!(matches!(
+                fs4::FileExt::try_lock(&probe),
+                Err(fs4::TryLockError::WouldBlock)
+            ));
         },
     );
     assert!(res.is_err());
     assert!(rolled_back);
-    assert!(lock_held_during_rollback);
     assert!(!committed_called);
     let _ = fs::remove_dir_all(state_dir);
 }
