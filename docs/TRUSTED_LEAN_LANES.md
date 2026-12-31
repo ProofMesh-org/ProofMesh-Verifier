@@ -57,7 +57,7 @@ PM_VERIFY_TOOLKIT_REPO=/srv/goldbach-proofs
 ### 持久队列（受信 L1 与五个专用档位）
 
 - **租约 TTL 与续租**：服务端通过 `PM_VERIFY_LEASE_TTL_SECS` 配置租约时长（默认 `120` 秒，范围 `5–3600`）。Worker 默认按 `(ttl / 3).clamp(1, 40).min(ttl - 1)` 自动周期性调用 `POST /v1/renew` 续租，也可通过 `--renew-secs` 或 `PM_VERIFY_RENEW_SECS` 在 `1–60` 秒内显式指定；长任务依靠自动续租保活，无需盲目拉大 TTL。`POST /v1/complete` 期间保持 `10s` 独立超时续约客户端活跃以保护短 TTL 租约。
-- **尝试上限与 `InfraFault` 重排**。持久队列默认允许 3 次尝试（范围 1–32，离线服务可通过 `--max-attempts` 调整）。每次执行故障消耗一次尝试。正式服务收到同一作业连续两次执行超时回执后，直接签发第二次的 `infra_fault / timeout` 回执，保留两次记录，不判定证明失败。租约过期和其他故障会打断连续计数。首次超时和环境故障仍在剩余尝试与派发期限内重排。首次资源不足时按[内存预算升级规则](RESOURCE_BUDGET.md#trusted-resource-limit-retries)优先选择更大预算的在线节点，否则允许其他同档或未上报内存的合格节点重试一次。没有合格节点时立即签发故障回执。连续两次资源不足时，只有第二次已提高内存上限且还有更高预算的可用节点，才允许继续重试。无效输入直接结束。草稿和离线队列保持原有重试规则。
+- **尝试上限与 `InfraFault` 重排**。持久队列默认允许 3 次尝试（范围 1–32，离线服务可通过 `--max-attempts` 调整）。每次执行故障消耗一次尝试。正式服务收到同一作业连续两次执行超时回执后，直接签发第二次的 `infra_fault / timeout` 回执，保留两次记录，不判定证明失败。租约过期和其他故障会打断连续计数。首次超时和环境故障仍在剩余尝试与派发期限内重排。首次资源不足时按[内存预算升级规则](RESOURCE_BUDGET.md#trusted-resource-limit-retries)优先选择更大预算的在线节点，否则允许其他同档或未上报内存的合格节点重试一次。没有合格节点时立即签发故障回执。连续两次资源不足时，只有第二次已提高内存上限且还有更高预算的可用节点，才允许继续重试。无效输入直接结束。草稿重试规则见下文，离线队列维持原有策略。
 - **租约过期回收**。服务启动时检查一次，此后每隔租期与 30 秒中较短的一段时间检查一次，领取也会触发回收。租约满足 `expires_at <= now` 时，`attempt_history` 追加一条 `infra_fault` / `timeout`（`detail="lease_expired"`）。若尝试与派发期限都有余量，则回到 `queued`，下一次领取换发 `epoch` 和 `lease_id`。否则进入 `exhausted`。离线队列继续支持主动调用 `POST /v1/reap`。
 - **执行前资源退回**。在 `POST /v1/start` 之前成功调用 `POST /v1/decline` 会退还本次尝试并重新排队。其他合格节点可立即接手。开始执行后不得退回，执行期故障走回执。
   - `temporary` 让当前 Worker 对该任务退避 30 秒，清零连续永久退回次数，保留已排除的配置。
@@ -75,7 +75,8 @@ PM_VERIFY_TOOLKIT_REPO=/srv/goldbach-proofs
 
 - **隔离与上限**：纯内存队列，不写 `queue.json`，不调用 `ReceiptSigner`，回执始终 `trusted: false`、`signed: null`。排队和在途合计上限 `2048`，满额时新请求返回 429 `draft_queue_capacity_exceeded`。排队任务自入队起 `1800` 秒（30 分钟）后过期，尝试上限固定为 `3` 次（`DRAFT_MAX_ATTEMPTS = 3`）。
 - **历史与重放**：结算后立即释放接单名额。历史独立保留最多 `2048` 条结果，每条从完成起最长保留 `1800` 秒。结算超限时先淘汰最早完成的结果，同秒按写入顺序淘汰。历史保存查询所需字段与完整载荷的 SHA-256 摘要，释放 Lean 源码。保留期内同 ID 同载荷返回 `replayed`，同 ID 异载荷返回 409 `request_conflict`，重放不会延长保留时间。结果过期或被淘汰后，该 ID 可重新入队。
-- **失败时间退避与健康节点唤醒（`#54` / `#58`）**：草稿任务收到 `InfraFault`（未达 3 次，重排至队尾）或租约过期回收（未达 3 次，重排至队头）时，均按**失败/回收时刻**记录该 Worker 的 `30` 秒退避（`FAILED_WORKER_BACKOFF_SECS = 30`），同时广播 `notify_draft.notify_waiters()` 唤醒等待中的健康节点立即认领，避免故障节点立即抢回同一任务。
+- **失败时间退避与健康节点唤醒（`#54` / `#58`）**：草稿任务收到可重试的 `InfraFault`（未达 3 次，重排至队尾）或可重试的租约过期回收（未达 3 次，重排至队头）时，均按**失败/回收时刻**记录该 Worker 的 `30` 秒退避（`FAILED_WORKER_BACKOFF_SECS = 30`），同时广播 `notify_draft.notify_waiters()` 唤醒等待中的健康节点立即认领，避免故障节点立即抢回同一任务。
+- **资源受限**。探针回执为 `infra_fault / resource_limit` 且诊断精确等于 `probe exceeded its diagnostic budget` 时直接返回原故障。其他资源受限在剩余次数内最多再执行一次。30 秒内只允许另一台已上报 CPU 和内存且满足[重试预算](RESOURCE_BUDGET.md#draft-resource-limit-retries)的 Worker 领取。没有合适节点或执行前退回耗尽时保留原回执。已领取的任务按租约继续执行，以本次实际回执或租约超时为终态。无效输入直接结束。
 - **执行前退回**：草稿同样支持 `POST /v1/start` 前的 `POST /v1/decline`（不消耗尝试次数并广播唤醒）；`temporary` 对该 Worker 退避 `10` 秒，`permanent` 排除当前 `config_id`。
 - **终态差异**：草稿达到 3 次上限时（无论是 `InfraFault` 回执还是租约过期回收），均进入 `state: "completed"` 并写入 `draft_result`（租约过期记为 `outcome="infra_fault"`、`failure_class="timeout"`、`detail="draft verification lease expired"`、`trusted=false`），**不使用 `exhausted` 状态**。
 

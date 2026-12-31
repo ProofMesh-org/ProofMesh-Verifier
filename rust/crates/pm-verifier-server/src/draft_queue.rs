@@ -12,6 +12,9 @@ mod ack;
 mod claim;
 mod history;
 mod lease;
+mod recovery;
+pub(crate) use recovery::resource_reason;
+use recovery::Recovery;
 #[cfg(test)]
 mod tests;
 
@@ -63,7 +66,7 @@ struct DraftJob {
     payload: LeanPayload,
     payload_digest: [u8; 32],
     requires_mathlib: bool,
-    resource_retry: bool,
+    recovery: Option<Box<Recovery>>,
     created_at: u64,
     attempts: u32,
     failed_workers: HashMap<String, u64>,
@@ -92,6 +95,8 @@ pub struct DraftQueue {
     pending: VecDeque<DraftJob>,
     active: HashMap<String, ActiveDraft>,
     settled: DraftHistory,
+    deferred_resource_failures: u64,
+    deferred_timeouts: u64,
     declined: HashMap<(String, String), (String, u64)>,
 }
 
@@ -134,7 +139,7 @@ impl DraftQueue {
             ));
         }
         self.pending.push_back(DraftJob {
-            resource_retry: false,
+            recovery: None,
             payload_digest: payload_digest(&payload),
             requires_mathlib: payload.requires_mathlib(),
             payload,
@@ -146,6 +151,15 @@ impl DraftQueue {
             temporary_declines: 0,
         });
         Ok("enqueued")
+    }
+
+    /// Reaping has no completion HTTP request. Count terminal jobs exactly
+    /// once at the next stats read without replaying any worker attempts.
+    pub fn take_deferred_failures(&mut self) -> (u64, u64) {
+        (
+            std::mem::take(&mut self.deferred_resource_failures),
+            std::mem::take(&mut self.deferred_timeouts),
+        )
     }
 
     pub fn queued_request_ids(&self) -> Vec<String> {

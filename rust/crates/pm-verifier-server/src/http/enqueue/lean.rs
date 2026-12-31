@@ -30,12 +30,16 @@ pub(in crate::http) async fn enqueue_lean(
             return Err(ApiError::new(Code::UNPROCESSABLE_ENTITY, "scope_mismatch"));
         }
         let request_id = payload.request.request_id.clone();
-        let status = cfg.draft_queue.lock().unwrap().enqueue(payload, now())?;
-        cfg.registry
-            .lock()
-            .unwrap()
-            .telemetry
-            .record_enqueue(&request_id, crate::telemetry::now_ms());
+        let mut drafts = cfg.draft_queue.lock().unwrap();
+        let status = drafts.enqueue(payload, now())?;
+        if status == "enqueued" {
+            // A reused ID starts a fresh interval even if the last queue
+            // entry expired without a worker completion. Ignore replays.
+            let mut reg = cfg.registry.lock().unwrap();
+            reg.telemetry
+                .record_fresh_draft(&request_id, crate::telemetry::now_ms());
+        }
+        drop(drafts);
         cfg.notify_draft.notify_waiters();
         return Ok(Json(json!({
             "status": status,

@@ -2,6 +2,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
+mod resource_recovery;
 mod retention;
 
 fn sample_draft(rid: &str, source: &str, allow_sorry: bool) -> LeanPayload {
@@ -190,9 +191,10 @@ fn infra_fault_backoff_uses_failure_time_not_created_at_and_routes_to_healthy_wo
         (DraftCompleteOutcome::Requeued, None)
     );
     assert!(q.claim("w2", true, 315, 120).is_none());
-    let (req3, lease3, _) = q
-        .claim("w1", true, 281 + FAILED_WORKER_BACKOFF_SECS, 120)
-        .unwrap();
+    assert!(resource_recovery::claim_reported(&mut q, "w1", 310, 16384).is_none());
+    let (req3, lease3, _) =
+        resource_recovery::claim_reported(&mut q, "w1", 281 + FAILED_WORKER_BACKOFF_SECS, 16384)
+            .unwrap();
     assert_eq!(req3.request_id, "draft-timeout");
     assert_eq!(lease3.attempt, 3);
 }

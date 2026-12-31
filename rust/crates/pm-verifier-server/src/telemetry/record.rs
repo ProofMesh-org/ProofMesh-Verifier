@@ -42,6 +42,19 @@ fn job_status_label(outcome: Outcome, failure_class: Option<FailureClass>) -> &'
 }
 
 impl TelemetryTracker {
+    pub fn record_fresh_draft(&mut self, request_id: &str, ts_ms: u64) {
+        self.enqueued_at_ms.remove(request_id);
+        self.record_enqueue(request_id, ts_ms);
+    }
+
+    pub fn record_deferred_failures(&mut self, limits: u64, timeouts: u64) {
+        for (status, count) in [("FAILED_RESOURCE", limits), ("FAILED_TRANSPORT", timeouts)] {
+            if count > 0 {
+                *self.jobs_by_status.entry(status.to_owned()).or_default() += count;
+            }
+        }
+    }
+
     pub fn record_capacity_eviction(&mut self) {
         self.capacity_evictions += 1;
     }

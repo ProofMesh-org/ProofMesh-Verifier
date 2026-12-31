@@ -55,7 +55,7 @@ impl DraftHistory {
 
     pub(super) fn record_receipt(
         &mut self,
-        job: DraftJob,
+        job: &DraftJob,
         worker_id: String,
         r: &crate::draft_queue::Receipt,
         now: u64,
@@ -74,7 +74,7 @@ impl DraftHistory {
 
     pub(super) fn record_timeout(&mut self, job: DraftJob, worker_id: String, now: u64) {
         self.record(
-            job,
+            &job,
             worker_id,
             Outcome::InfraFault,
             Some(FailureClass::Timeout),
@@ -88,7 +88,7 @@ impl DraftHistory {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record(
         &mut self,
-        job: DraftJob,
+        job: &DraftJob,
         worker_id: String,
         outcome: Outcome,
         failure_class: Option<FailureClass>,
@@ -97,7 +97,7 @@ impl DraftHistory {
         peak_rss_kb: Option<u64>,
         now: u64,
     ) {
-        let request = job.payload.request;
+        let request = job.payload.request.clone();
         let id = request.request_id.clone();
         debug_assert!(!self.by_id.contains_key(&id));
         self.by_time.entry(now).or_default().push_back(id.clone());

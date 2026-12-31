@@ -54,7 +54,7 @@ impl DraftQueue {
             );
             if next_temporary_declines >= MAX_TEMPORARY_DECLINES_PER_ATTEMPT {
                 job.temporary_declines = 0;
-                if job.attempts >= DRAFT_MAX_ATTEMPTS {
+                if job.recovery.is_some() || job.attempts >= DRAFT_MAX_ATTEMPTS {
                     settle_detail = Some("draft temporary decline budget exhausted");
                 }
             } else {
@@ -63,16 +63,27 @@ impl DraftQueue {
             }
         }
         if let Some(detail) = settle_detail {
-            self.settled.record(
-                job,
-                worker_id.to_owned(),
-                Outcome::InfraFault,
-                Some(FailureClass::ResourceLimit),
-                Some(detail.into()),
-                None,
-                None,
-                now,
-            );
+            self.deferred_resource_failures += 1;
+            if let Some(recovery) = &job.recovery {
+                job.attempts = recovery.receipt.attempt;
+                self.settled.record_receipt(
+                    &job,
+                    recovery.receipt.worker_id.clone(),
+                    &recovery.receipt,
+                    now,
+                );
+            } else {
+                self.settled.record(
+                    &job,
+                    worker_id.to_owned(),
+                    Outcome::InfraFault,
+                    Some(FailureClass::ResourceLimit),
+                    Some(detail.into()),
+                    None,
+                    None,
+                    now,
+                );
+            }
         } else {
             self.pending.push_front(job);
         }

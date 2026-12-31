@@ -1326,20 +1326,13 @@ fn scoped_request(
 }
 
 fn capacity_payload(cfg: &ServiceConfig, available_slots: u8, reason: &str) -> serde_json::Value {
-    let runner = cfg.local_runner.is_some()
-        || cfg
-            .capability
-            .as_deref()
-            .is_some_and(|cap| !cap.starts_with("lean4:"))
-        || (cfg.capability.is_none() && cfg.runner_allowlist.is_some());
-    let (budget, free) = if runner {
-        // Match current_capacity's lock order so the sample and the ledger
-        // ceiling come from the same refresh, even with concurrent polls.
+    // Lean and Runner share the same host/cgroup pressure and reservation
+    // ledger. Match current_capacity's lock order so a concurrent poll cannot
+    // mix the available memory from one refresh with another's ceiling.
+    let (budget, free) = {
         let pressure = cfg.pressure.lock().unwrap_or_else(|e| e.into_inner());
         cfg.ledger
             .dispatch_capacity_with_memory(pressure.available_bytes())
-    } else {
-        cfg.ledger.dispatch_capacity()
     };
     // Reassess exclusions from before aggregate Runner memory contention
     // was classified as temporary. Keep unrelated Lean fingerprints stable.

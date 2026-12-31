@@ -146,9 +146,12 @@ capacity header. The scheduler skips jobs above that ceiling and adds up to
 256 MiB of VM headroom per job, capped at the ceiling. Without the header it
 assumes the full 256 MiB.
 
-Runner workers report the smaller of the static ledger balance and the
+Lean and Runner workers report the smaller of the static ledger balance and the
 sampled free memory after subtracting outstanding commitments that have
 yet to appear in the sample. Both balances exclude reclaimable polling holds.
+The sample reflects host and cgroup constraints at refresh time. A keepalive
+may reuse it. Reservations without attributed usage remain fully charged.
+The worker still checks local admission before starting a job.
 The server reserves a single 1 GiB safety margin per Runner worker across
 all leases, including during backfill.
 
@@ -193,6 +196,24 @@ looks for that executable with `--stdin` under the current job only. A brief
 process or restricted procfs can leave the value unknown, and a final spike
 before exit can be missed. No additional sandbox permissions are required.
 Prewarmed probes continue to use their own measurement.
+
+### Draft resource-limit retries
+
+For `lean4:l1-draft`, the exact probe diagnostic
+`probe exceeded its diagnostic budget` with `infra_fault / resource_limit`
+ends the job immediately. Moving a probe does not change its output cap.
+Other resource limits allow at most one more execution within the original
+attempt cap. For up to 30 seconds, a different worker with a live CPU and
+memory report can claim it subject to the heavy minimum, the Host hint and
+free capacity. This is a placement estimate. It does not increase Lean's
+`-M` limit. Legacy workers can still claim first attempts.
+
+If no worker takes the retry, or pre-start declines exhaust the budget,
+the next queue refresh preserves the original fault. Declines do not extend
+the window. An active retry runs under its own lease and ends with its own
+result or lease timeout. Draft results stay unsigned. The completion event
+reports a bounded `resource_reason`, `requeued` and optional task `peak_rss_kb`.
+These fields do not measure the machine's memory capacity.
 
 ### Trusted resource-limit retries
 

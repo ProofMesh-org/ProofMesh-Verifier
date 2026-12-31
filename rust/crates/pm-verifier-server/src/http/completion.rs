@@ -4,7 +4,7 @@ use super::{
     RESOURCE_CAPACITY_TTL_SECS,
 };
 use crate::{
-    draft_queue::DraftCompleteOutcome,
+    draft_queue::{resource_reason, DraftCompleteOutcome},
     registry::{is_worker_fault, CompatTarget},
 };
 use axum::{
@@ -168,6 +168,9 @@ pub(super) async fn complete(
             "{}",
             json!({
                 "event": "draft_completed",
+                "resource_reason": resource_reason(&r),
+                "requeued": matches!(outcome, DraftCompleteOutcome::Requeued),
+                "peak_rss_kb": r.peak_rss_kb,
                 "worker_id": identity.worker_id,
                 "member_id": identity.member_id,
                 "request_id": r.request_id,

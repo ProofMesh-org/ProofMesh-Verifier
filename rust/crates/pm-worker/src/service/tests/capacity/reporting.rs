@@ -2,6 +2,8 @@
 fn capacity_reports_ledger_free_resources_without_charging_the_waiting_poll() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_cfg(dir.path().into(), None, None, None);
+    set_available(dir.path(), 32);
+    super::current_capacity(&cfg).unwrap();
     let mut reservation = cfg
         .ledger
         .try_reserve(
@@ -48,6 +50,45 @@ fn capacity_reports_ledger_free_resources_without_charging_the_waiting_poll() {
 }
 
 #[test]
+fn lean_reports_sampled_host_and_cgroup_headroom_without_rotating_readiness() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cfg = test_cfg(root.into(), Some("lean4:l1"), Some("lean436"), None);
+    fs::write(root.join("groups/memory.max"), (16u64 << 30).to_string()).unwrap();
+    let report = |host_gib: u64, used_gib: u64| {
+        set_available(root, host_gib);
+        fs::write(
+            root.join("groups/memory.current"),
+            (used_gib << 30).to_string(),
+        )
+        .unwrap();
+        super::current_capacity(&cfg).unwrap();
+        super::capacity_payload(&cfg, 1, "ready")
+    };
+    let host_bound = report(4, 2);
+    let cgroup_bound = report(24, 11);
+    assert_eq!(host_bound["tres"]["mem_mib_total"], 16384);
+    assert_eq!(host_bound["tres"]["mem_mib_available"], 4096);
+    assert_eq!(cgroup_bound["tres"]["mem_mib_available"], 5120);
+    assert_eq!(host_bound["config_id"], cgroup_bound["config_id"]);
+
+    fs::write(
+        root.join("groups/memory.current"),
+        ((16u64 << 30) - (100 << 20)).to_string(),
+    )
+    .unwrap();
+    assert!(super::current_capacity(&cfg).is_err());
+    // An overlapping poll must no longer advertise the static 16 GiB.
+    assert_eq!(
+        super::capacity_payload(&cfg, 1, "ready")["tres"]["mem_mib_available"],
+        0
+    );
+    assert!(super::capacity_payload(&cfg, 0, "paused")
+        .get("tres")
+        .is_none());
+}
+
+#[test]
 fn runner_capacity_advertises_the_operator_memory_ceiling() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_cfg(
@@ -75,15 +116,19 @@ fn runner_capacity_advertises_the_operator_memory_ceiling() {
 
 #[test]
 fn runner_report_uses_sampled_free_memory_and_only_outstanding_non_poll_bytes() {
+    check_sampled_report("lab725:holdout-check", "runner-v1");
+}
+
+#[test]
+fn lean_report_uses_sampled_free_memory_and_only_outstanding_non_poll_bytes() {
+    check_sampled_report("lean4:l1", "lean436");
+}
+
+fn check_sampled_report(capability: &str, environment: &str) {
     use pm_executor::capacity::ResourceNeed;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let mut cfg = test_cfg(
-        root.into(),
-        Some("lab725:holdout-check"),
-        Some("runner-v1"),
-        None,
-    );
+    let mut cfg = test_cfg(root.into(), Some(capability), Some(environment), None);
     cfg.max_concurrency = 2;
     cfg.runner_max_mem_bytes = 32 << 30;
     set_available(root, 29);
@@ -111,7 +156,7 @@ fn runner_report_uses_sampled_free_memory_and_only_outstanding_non_poll_bytes() 
     poll.set_waiting_for_claim(true);
     let reported =
         || super::capacity_payload(&cfg, 2, "ready")["tres"]["mem_mib_available"].clone();
-    // The server still needs to withhold its one shared GiB.
+    // The vector excludes commitments and leaves admission margins separate.
     assert_eq!(reported(), 29696 - 4352);
     running.fulfill_bytes(1024 << 20).unwrap();
     assert_eq!(reported(), 29696 - 3328);
@@ -121,4 +166,20 @@ fn runner_report_uses_sampled_free_memory_and_only_outstanding_non_poll_bytes() 
     set_available(root, 4);
     super::current_capacity(&cfg).unwrap();
     assert_eq!(reported(), 0);
+}
+
+#[test]
+fn lean_failed_cgroup_read_cannot_reuse_a_healthy_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cfg = test_cfg(root.into(), Some("lean4:l1"), Some("lean436"), None);
+    fs::write(root.join("groups/memory.max"), (16u64 << 30).to_string()).unwrap();
+    let usage = root.join("groups/memory.current");
+    fs::write(&usage, (2u64 << 30).to_string()).unwrap();
+    let free = || super::capacity_payload(&cfg, 1, "ready")["tres"]["mem_mib_available"].clone();
+    super::current_capacity(&cfg).unwrap();
+    assert_eq!(free(), 14336);
+    fs::write(&usage, "invalid").unwrap();
+    assert!(super::current_capacity(&cfg).is_err());
+    assert_eq!(free(), 0);
 }

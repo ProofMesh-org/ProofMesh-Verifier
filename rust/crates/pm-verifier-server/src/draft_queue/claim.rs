@@ -17,7 +17,7 @@ impl DraftJob {
         budget.estimate(
             &self.payload.request.capability,
             self.requires_mathlib,
-            self.resource_retry,
+            self.recovery.is_some(),
             ttl,
             self.payload.resource_hint,
         )
@@ -159,6 +159,9 @@ impl DraftQueue {
         };
         let eligible = |j: &DraftJob| {
             sorry_compatible(j)
+                && j.recovery
+                    .as_ref()
+                    .is_none_or(|retry| budget.is_some() && retry.receipt.worker_id != worker_id)
                 && (config_id.is_none() || mathlib || !j.requires_mathlib)
                 && j.permanent_workers.get(worker_id).is_none_or(|old| {
                     old.count < MAX_PERMANENT_DECLINES_PER_WORKER

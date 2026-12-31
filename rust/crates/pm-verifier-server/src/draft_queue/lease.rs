@@ -1,6 +1,7 @@
 use super::{
-    insert_bounded, ActiveDraft, ApiError, Code, DraftCompleteOutcome, DraftQueue, ExecutionLease,
-    FailureClass, LeanPayload, Outcome, Receipt, DRAFT_MAX_ATTEMPTS, DRAFT_TTL_SECS,
+    insert_bounded, resource_reason, ActiveDraft, ApiError, Code, DraftCompleteOutcome, DraftQueue,
+    ExecutionLease, FailureClass, LeanPayload, Outcome, Receipt, Recovery, DRAFT_MAX_ATTEMPTS,
+    DRAFT_TTL_SECS,
 };
 
 impl DraftQueue {
@@ -15,18 +16,29 @@ impl DraftQueue {
             .collect();
         for id in expired_ids {
             if let Some(a) = self.active.remove(&id) {
-                if a.job.attempts < DRAFT_MAX_ATTEMPTS {
+                if a.job.recovery.is_none() && a.job.attempts < DRAFT_MAX_ATTEMPTS {
                     let mut job = a.job;
                     job.temporary_declines = 0;
                     insert_bounded(&mut job.failed_workers, a.lease.worker_id, now);
                     self.pending.push_front(job);
                 } else {
                     self.settled.record_timeout(a.job, a.lease.worker_id, now);
+                    self.deferred_timeouts += 1;
                 }
             }
         }
-        self.pending
-            .retain(|j| now.saturating_sub(j.created_at) < DRAFT_TTL_SECS);
+        self.pending.retain(|j| {
+            let expired = now.saturating_sub(j.created_at) >= DRAFT_TTL_SECS;
+            if let Some(recovery) = &j.recovery {
+                if expired || now >= recovery.until {
+                    let r = &recovery.receipt;
+                    self.settled.record_receipt(j, r.worker_id.clone(), r, now);
+                    self.deferred_resource_failures += 1;
+                    return false;
+                }
+            }
+            !expired
+        });
     }
 
     pub fn tracks_decline(&self, request: &str, lease: &str, worker: &str, now: u64) -> bool {
@@ -116,11 +128,16 @@ impl DraftQueue {
         let ActiveDraft {
             mut job, config_id, ..
         } = self.active.remove(&receipt.request_id).unwrap();
-        if receipt.outcome == Outcome::InfraFault
+        let reason = resource_reason(receipt);
+        // Changing placement cannot lift the probe's fixed diagnostic cap.
+        // Other limits get one chance on a peer with reported headroom.
+        let stop = reason == Some("probe_output") || job.recovery.is_some();
+        if !stop
+            && receipt.outcome == Outcome::InfraFault
             && receipt.failure_class != Some(FailureClass::InvalidInput)
             && job.attempts < DRAFT_MAX_ATTEMPTS
         {
-            job.resource_retry |= receipt.failure_class == Some(FailureClass::ResourceLimit);
+            job.recovery = reason.map(|_| Recovery::new(receipt, now));
             job.temporary_declines = 0;
             insert_bounded(&mut job.failed_workers, worker_id.to_owned(), now);
             self.pending.push_back(job);
@@ -128,7 +145,7 @@ impl DraftQueue {
         }
         let passed = receipt.outcome == Outcome::Passed;
         self.settled
-            .record_receipt(job, worker_id.to_owned(), receipt, now);
+            .record_receipt(&job, worker_id.to_owned(), receipt, now);
         Ok((DraftCompleteOutcome::Completed { passed }, config_id))
     }
 }
