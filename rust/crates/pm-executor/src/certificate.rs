@@ -168,6 +168,7 @@ pub fn export(
             crate::LeanEnv {
                 path: Some(&paths),
                 sysroot: Some(sysroot),
+                probe_exe: None,
             },
             &[root],
         )

@@ -83,6 +83,7 @@ impl<'a> Budget<'a> {
             crate::LeanEnv {
                 path,
                 sysroot: None,
+                probe_exe: None,
             },
             &[],
         )
@@ -101,6 +102,7 @@ impl<'a> Budget<'a> {
             crate::LeanEnv {
                 path,
                 sysroot: None,
+                probe_exe: None,
             },
             writable_binds,
         )

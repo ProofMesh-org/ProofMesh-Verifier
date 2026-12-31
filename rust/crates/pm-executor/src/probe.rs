@@ -467,11 +467,18 @@ pub(crate) fn execute_targets(
         LeanEnv {
             path: lean_path,
             sysroot: None,
+            // Only a direct Lean invocation can rely on wait4. The uncached
+            // Lake path also has a wrapper, even with external isolation.
+            probe_exe: (lake.is_some() || matches!(sandbox, SandboxPolicy::Bubblewrap { .. }))
+                .then_some(probe.lean),
         },
     ) {
         Ok(o) => o,
         Err(e) => return fail(ExecutionClass::EnvFault, e.to_string()),
     };
+    // Only the verification itself owns this measurement. Neither Lake path
+    // resolution nor the fallback --version command can supply a missing peak.
+    crate::record_thread_peak_rss_kb(output.peak_rss_kb);
     let diagnostic = remap_stdin_lines(
         &String::from_utf8_lossy(&output.diagnostic),
         insert_after_line,
@@ -520,6 +527,7 @@ pub(crate) fn execute_targets(
             LeanEnv {
                 path: lean_path,
                 sysroot: None,
+                probe_exe: None,
             },
         ) else {
             return Ok(false);

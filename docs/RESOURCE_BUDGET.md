@@ -179,6 +179,21 @@ The server keeps hints in memory and rejects conflicting live replays.
 Lean resource hints stay out of worker payloads, sidecars and `queue.json`.
 After restart, recovered Lean jobs use the default estimates, even on replay.
 
+### Lean peak memory
+
+For a standard Linux Lean probe, `peak_rss_kb` measures the compiler's peak
+resident memory in KiB. A direct launch uses `wait4`. With Bubblewrap or
+`lake env lean`, the worker samples the compiler's `VmHWM` about every
+25 ms and again before terminating the job. The measurement excludes
+wrapper overhead, path discovery and version checks. It is a single process
+measurement. It cannot establish that the worker as a whole ran out of memory.
+
+Point `PM_VERIFY_LEAN_BIN` at the actual toolchain executable. The sampler
+looks for that executable with `--stdin` under the current job only. A brief
+process or restricted procfs can leave the value unknown, and a final spike
+before exit can be missed. No additional sandbox permissions are required.
+Prewarmed probes continue to use their own measurement.
+
 ### Trusted resource-limit retries
 
 On the first `infra_fault / resource_limit`, the server checks online

@@ -1,3 +1,5 @@
+mod peak;
+
 use super::{Output, RunOptions, SandboxPolicy, Termination};
 use std::{
     ffi::{OsStr, OsString},
@@ -247,6 +249,7 @@ pub(super) fn run(
     if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
         return Err(io::Error::last_os_error());
     }
+    let probe_exe = env.probe_exe;
     let mut command = match options.sandbox {
         SandboxPolicy::Direct { .. } => {
             let mut cmd = Command::new(program);
@@ -341,7 +344,10 @@ pub(super) fn run(
             Ok(())
         });
     }
-    let mut job = Job(Some(command.spawn()?));
+    let child = command.spawn()?;
+    let pid = child.id();
+    let mut job = Job(Some(child));
+    let mut probe_peak = probe_exe.map(|exe| peak::ProbePeak::new(pid, exe));
     drop(command);
     let mut bytes = [0u8; 8192];
     let mut read_chunk = || -> io::Result<Option<bool>> {
@@ -382,7 +388,11 @@ pub(super) fn run(
                 }
                 break result;
             }
-            Ok(false) => {}
+            Ok(false) => {
+                if let Some(peak) = &mut probe_peak {
+                    peak.poll();
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
                 job.0.take();
@@ -397,10 +407,18 @@ pub(super) fn run(
         }
     };
     if job.0.is_some() {
-        let (_, rss) = job.finish()?;
-        if peak_rss_kb.is_none() {
-            peak_rss_kb = rss;
+        // Cancellation, timeout and output overflow all kill the process
+        // group. Read the last available high-water mark before doing so.
+        if let Some(peak) = &mut probe_peak {
+            peak.sample();
         }
+        let (_, rss) = job.finish()?;
+        peak_rss_kb = rss;
+    }
+    // wait4 measures the wrapper in this case. Never substitute its RSS
+    // when procfs was unavailable or the probe exited between samples.
+    if let Some(peak) = probe_peak {
+        peak_rss_kb = peak.kib();
     }
     Ok(Output {
         termination,
@@ -426,6 +444,7 @@ mod tests {
             LeanEnv {
                 path: Some(OsStr::new("/a:/b")),
                 sysroot: Some(Path::new("/opt/lean")),
+                probe_exe: None,
             },
         );
         let ro_strs: Vec<&str> = ro_argv.iter().map(|s| s.to_str().unwrap()).collect();
@@ -470,6 +489,7 @@ mod tests {
             LeanEnv {
                 path: None,
                 sysroot: None,
+                probe_exe: None,
             },
         );
         let rw_strs: Vec<&str> = rw_argv.iter().map(|s| s.to_str().unwrap()).collect();
