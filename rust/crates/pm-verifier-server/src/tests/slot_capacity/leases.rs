@@ -191,3 +191,92 @@ async fn capacity_reduction_fences_waiting_claims_and_preserves_live_leases() {
     assert!(claim().await.is_null());
     stats(&router, 3, 2, 0, 0).await;
 }
+
+#[tokio::test]
+async fn formal_timeout_wakes_eligible_peer_behind_submitter() {
+    const OWNER: &str = "pmt_test_owner";
+    const INITIAL: &str = "pmt_test_initial";
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Mutex::new(MockHostState::default()));
+    for (token, member) in [(OWNER, "alice"), (INITIAL, "first"), (RACE_TOKEN, "bob")] {
+        host.lock().unwrap().tokens.insert(
+            token.into(),
+            (member.into(), vec!["trusted_verifier".into()]),
+        );
+    }
+    let cfg = unified_test_app(dir.path(), spawn_mock_host(host).await, 0, false);
+    let router = build_router(cfg.clone());
+    let claim = |token| post_ok(&router, token, "/v1/resource-claim", None);
+    for token in [OWNER, INITIAL, RACE_TOKEN] {
+        report(&router, token, 1, 1).await;
+        let probe = claim(token).await;
+        start(&router, token, &probe).await;
+        complete(&router, token, &probe, false).await;
+    }
+    enqueue(&router, "timeout-wake", "lean4:l1").await;
+    let first = claim(INITIAL).await;
+    assert_eq!(first["lease"]["attempt"], 1);
+    start(&router, INITIAL, &first).await;
+
+    // The submitter can wait for other jobs, but cannot take this retry.
+    // Wait for each worker to finish its initial scan before registering the next.
+    let poll = |token: &'static str| {
+        let router = router.clone();
+        tokio::spawn(async move {
+            send_req(
+                &router,
+                Method::POST,
+                "/v1/resource-claim",
+                Some(token),
+                &[("x-pm-wait-secs", "5")],
+                None,
+            )
+            .await
+        })
+    };
+    let wait_for_poll = async |member: &str| {
+        timeout(Duration::from_secs(1), async {
+            loop {
+                let gate = cfg
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .workers
+                    .values()
+                    .find(|w| w.member_id.as_deref() == Some(member) && w.long_poll_active == 1)
+                    .map(|w| w.dispatch.clone());
+                if let Some(gate) = gate {
+                    drop(gate.lock().await);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiting worker did not park");
+    };
+    let owner = poll(OWNER);
+    wait_for_poll("alice").await;
+    assert!(!owner.is_finished());
+    let peer = poll(RACE_TOKEN);
+    wait_for_poll("bob").await;
+    assert!(!peer.is_finished());
+    let mut fault = make_receipt(&first, "infra_fault", Some("timeout"));
+    fault["detail"] = json!("probe exceeded its time budget");
+    let result = post_ok(&router, INITIAL, "/v1/complete", Some(fault)).await;
+    assert_eq!(result["status"], "requeued");
+    let (code, _, second) = timeout(Duration::from_secs(1), peer)
+        .await
+        .expect("eligible peer missed the timeout requeue")
+        .unwrap();
+    assert!(!owner.is_finished());
+    owner.abort();
+    let _ = owner.await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(second["request"]["request_id"], "timeout-wake");
+    assert_eq!(second["lease"]["attempt"], 2);
+    assert_ne!(second["lease"]["lease_id"], first["lease"]["lease_id"]);
+    start(&router, RACE_TOKEN, &second).await;
+    complete(&router, RACE_TOKEN, &second, false).await;
+    assert!(claim(INITIAL).await.is_null());
+}

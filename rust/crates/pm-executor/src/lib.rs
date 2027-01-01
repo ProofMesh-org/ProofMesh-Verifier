@@ -26,9 +26,11 @@ pub mod preflight;
 pub mod prewarm;
 mod probe;
 mod probe_classify;
+mod reflector;
 pub mod resources;
 mod scope;
 pub mod settings;
+mod thread_budget;
 pub use probe::{run_trusted_probe, LeanProbe, ProbeOutcome};
 
 /// Sentinel for `Limits::address_space_bytes` meaning "inherit the process's
@@ -253,17 +255,16 @@ pub fn run_with_options(
         input,
         options,
         cancelled,
-        LeanEnv {
-            path: None,
-            sysroot: None,
-        },
+        LeanEnv::default(),
     )
 }
 
 /// Explicit allowlist, independent of the service process environment.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Default)]
 pub(crate) struct LeanEnv<'a> {
     pub(crate) path: Option<&'a OsStr>,
+    pub(crate) threads: Option<u16>,
     pub(crate) sysroot: Option<&'a Path>,
 }
 
@@ -279,6 +280,7 @@ pub(crate) fn run_with_lean_env(
     let limits = options.limits;
     if !program.is_absolute()
         || !directory.is_absolute()
+        || env.threads == Some(0)
         || limits.timeout.is_zero()
         || limits.output_bytes == 0
         || limits.address_space_bytes == 0

@@ -208,7 +208,10 @@ pub(super) fn settle(
     }
     if matches!(result, CompleteResult::Requeued { .. }) {
         // A single notification may wake only an excluded worker.
-        if declared_job || failure_class == Some(FailureClass::ResourceLimit) {
+        if declared_job
+            || failure_class == Some(FailureClass::ResourceLimit)
+            || (cfg.is_l1_pool() && failure_class == Some(FailureClass::Timeout))
+        {
             cfg.notify_trusted.notify_waiters();
         } else {
             cfg.notify_trusted.notify_one();

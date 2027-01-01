@@ -111,6 +111,23 @@ draft routes with that setting.** Upgrade the binary before changing the flag.
    retirement. Reconcile with the deployment inventory, including offline
    and pinned containers. Investigate `compat-v3`, v3.1/v3.2 and any plan use
    regardless of the reported version.
+   To share aggregate evidence, run the offline helper on full stats files
+   in time order from one instance. Supply Unix seconds for the first and
+   last sample and the corresponding ingress count for POST /v1/draft/plan.
+   Repeat separately for production. Keep the source files private.
+
+   ```sh
+   python3 deploy/draft_plan_inventory.py staging --since "$start" --until "$end" \
+     --ingress "$plan_posts" first.json last.json
+   ```
+
+   Exit 2 means invalid input, 1 flags findings, and 0 means no findings
+   in these samples. Always check process continuity and coverage manually.
+   A restart can reset even a zero counter. Worker versions are self-reported
+   and can differ from image tags. The report omits identities, groups
+   unrecognized versions under `unknown`, and checks the final sample for
+   work to drain. Never use it alone to authorize removal.
+
 2. Drain affected workers, allow renewal and completion, then upgrade them
    to the native `pm-worker --service` image. Check the Engine and Client
    Compose pins, Daemon proxy and smoke tests, and Web and Engine ingress

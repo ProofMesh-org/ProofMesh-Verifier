@@ -16,6 +16,7 @@ jobs:
           persist-credentials: false
       - run: rustup default stable
       - run: cargo fmt --all --check
+      - run: python3 tests/test_draft_plan_inventory.py
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo test --workspace --locked
 
@@ -25,6 +26,8 @@ jobs:
           sudo apt-get install -y elan
           elan toolchain install leanprover/lean4:v4.36.0
           cargo build --locked --workspace --bins
+          PM_EXECUTOR_LEAN_BIN="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin" \
+            cargo test --locked -p pm-executor --test verification lean_thread_limit_recovers_with_real_compiler -- --ignored --exact
           PM_EXECUTOR_LEAN_BIN="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin" \
             cargo test --locked -p pm-executor --features closure-e2e --test closure -- --nocapture
           python3 tests/service_e2e.py target/debug/pm-verifier-server target/debug/pm-worker "$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"

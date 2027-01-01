@@ -35,7 +35,8 @@ const PRINTENV_BIN: &str = "/usr/bin/printenv";
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) enum Resolution {
-    Cached(OsString),
+    /// Carry a one-thread fallback into this probe only, never future cache hits.
+    Cached(OsString, u16),
     /// Optimization is explicitly unsupported on this host/configuration; fall
     /// back cleanly to `lake env <lean>`.
     Unsupported,
@@ -190,7 +191,7 @@ pub(crate) fn resolve(
         let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.get(&key) {
             if entry.is_valid() {
-                return Resolution::Cached(entry.lean_path.clone());
+                return Resolution::Cached(entry.lean_path.clone(), v.threads);
             }
             guard.remove(&key);
         }
@@ -201,18 +202,33 @@ pub(crate) fn resolve(
         output_bytes: limits.output_bytes.min(MAX_PRINTENV_OUTPUT_BYTES),
         ..limits
     };
-    let out = match crate::run(
-        lake,
-        &[
-            OsStr::new("env"),
-            OsStr::new(PRINTENV_BIN),
-            OsStr::new("LEAN_PATH"),
-        ],
-        v.directory,
-        b"",
-        probe_limits,
-        stop,
-    ) {
+    // Lake initializes Lean before a forwarded -j can take effect.
+    let mut effective_threads = v.threads;
+    let out = match crate::thread_budget::run(v.threads, probe_limits, stop, |threads, limits| {
+        effective_threads = threads;
+        crate::run_with_lean_env(
+            lake,
+            &[
+                OsStr::new("env"),
+                OsStr::new(PRINTENV_BIN),
+                OsStr::new("LEAN_PATH"),
+            ],
+            v.directory,
+            b"",
+            &crate::RunOptions {
+                limits,
+                sandbox: &v.sandbox,
+                readonly_stdin: false,
+                writable_binds: &[],
+                ro_binds: &[],
+            },
+            stop,
+            crate::LeanEnv {
+                threads: Some(threads),
+                ..Default::default()
+            },
+        )
+    }) {
         Ok(out) => out,
         Err(e) => {
             return Resolution::EnvFault(format!("failed to resolve LEAN_PATH via lake env: {e}"))
@@ -251,7 +267,12 @@ pub(crate) fn resolve(
                 guard.clear();
             }
             guard.insert(key, entry);
-            Resolution::Cached(joined)
+            Resolution::Cached(joined, effective_threads)
+        }
+        Termination::Exited(status)
+            if crate::thread_budget::exhausted(&status, &out.diagnostic) =>
+        {
+            Resolution::ResourceLimit(crate::probe_classify::THREAD_LIMIT)
         }
         Termination::Exited(status) => Resolution::EnvFault(format!(
             "failed to resolve LEAN_PATH via lake env ({status})"

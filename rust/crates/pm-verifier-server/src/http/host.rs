@@ -216,7 +216,7 @@ pub(super) async fn stats(
         let (draft_queued, draft_leased, draft_active_by_worker) = if c.supports_draft_queue() {
             let mut dq = c.draft_queue.lock().unwrap();
             let (q, l) = dq.counts(t);
-            queued_ids.extend(dq.queued_request_ids());
+            queued_ids.extend(dq.queued_request_ids().map(crate::telemetry::draft_key));
             let mut by_worker = HashMap::new();
             let mut reg = c.registry.lock().unwrap();
             let (limits, timeouts) = dq.take_deferred_failures();

@@ -15,6 +15,12 @@ pub const CHRONIC_RECENT_WINDOW: usize = 24;
 pub const CHRONIC_RECENT_MIN_SAMPLES: usize = 10;
 pub const CHRONIC_RECENT_MIN_ENV_FAULTS: usize = 6;
 
+/// Trusted timestamps use the raw request ID. The protocol forbids '/' in
+/// IDs, so this in-memory key keeps a same-ID draft in a separate namespace.
+pub fn draft_key(request_id: &str) -> String {
+    format!("draft/{request_id}")
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

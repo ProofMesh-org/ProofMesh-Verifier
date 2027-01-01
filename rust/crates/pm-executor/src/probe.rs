@@ -403,6 +403,11 @@ pub(crate) fn execute_targets(
     };
     let (mut source, insert_after_line, injected_lines) =
         insert_frozen_bindings(probe.source, frozen_checks);
+    let semantic = if frozen_checks.is_empty() {
+        crate::reflector::Mode::Disabled
+    } else {
+        crate::reflector::expand(&mut source, targets, probe.source)
+    };
     if !frozen_checks.is_empty() {
         source.push_str(
             "section\nset_option linter.unusedVariables false\nset_option linter.deprecated false\n",
@@ -424,49 +429,53 @@ pub(crate) fn execute_targets(
     }
     source.push_str(version_command);
     let memory = probe.memory_mb.to_string();
-    let threads = probe.threads.to_string();
-    let args = [
-        "-M",
-        &memory,
-        "-j",
-        &threads,
-        "-DmaxHeartbeats=400000",
-        "-DautoImplicit=false",
-        "--stdin",
-    ]
-    .map(OsStr::new);
-    let mut command = Vec::new();
-    if lake.is_some() {
-        command.extend([OsStr::new("env"), probe.lean.as_os_str()]);
-    }
-    command.extend(args);
     let started = std::time::Instant::now();
     let readonly_stdin = lake.is_none() && sandbox.readonly_stdin();
     let mut ro_paths: Vec<&Path> = ro_binds.to_vec();
     if lake.is_some() {
         ro_paths.push(probe.lean);
     }
-    let output = match run_with_lean_env(
-        lake.unwrap_or(probe.lean),
-        &command,
-        probe.directory,
-        source.as_bytes(),
-        &RunOptions {
-            limits,
-            sandbox,
-            readonly_stdin,
-            writable_binds: &[],
-            ro_binds: &ro_paths,
-        },
-        cancelled,
-        LeanEnv {
-            path: lean_path,
-            sysroot: None,
-        },
-    ) {
-        Ok(o) => o,
-        Err(e) => return fail(ExecutionClass::EnvFault, e.to_string()),
-    };
+    let output =
+        match crate::thread_budget::run(probe.threads, limits, cancelled, |threads, limits| {
+            let count = threads.to_string();
+            let args = [
+                "-M",
+                &memory,
+                "-j",
+                &count,
+                "-DmaxHeartbeats=400000",
+                "-DautoImplicit=false",
+                "--stdin",
+            ]
+            .map(OsStr::new);
+            let mut command = Vec::new();
+            if lake.is_some() {
+                command.extend([OsStr::new("env"), probe.lean.as_os_str()]);
+            }
+            command.extend(args);
+            run_with_lean_env(
+                lake.unwrap_or(probe.lean),
+                &command,
+                probe.directory,
+                source.as_bytes(),
+                &RunOptions {
+                    limits,
+                    sandbox,
+                    readonly_stdin,
+                    writable_binds: &[],
+                    ro_binds: &ro_paths,
+                },
+                cancelled,
+                LeanEnv {
+                    path: lean_path,
+                    threads: Some(threads),
+                    sysroot: None,
+                },
+            )
+        }) {
+            Ok(o) => o,
+            Err(e) => return fail(ExecutionClass::EnvFault, e.to_string()),
+        };
     let diagnostic = remap_stdin_lines(
         &String::from_utf8_lossy(&output.diagnostic),
         insert_after_line,
@@ -514,6 +523,7 @@ pub(crate) fn execute_targets(
             cancelled,
             LeanEnv {
                 path: lean_path,
+                threads: Some(1),
                 sysroot: None,
             },
         ) else {
@@ -620,11 +630,8 @@ pub(crate) fn execute_targets(
             }) {
                 return fail(ExecutionClass::LeanDiag, diagnostic);
             }
-            Ok(audit_axiom_reports(
-                &diagnostic,
-                targets,
-                expected_version.is_some(),
-            ))
+            let verdict = audit_axiom_reports(&diagnostic, targets, expected_version.is_some());
+            Ok(crate::reflector::settle(verdict, semantic, &diagnostic))
         }
     }
 }

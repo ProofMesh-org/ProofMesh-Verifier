@@ -81,6 +81,7 @@ impl<'a> Budget<'a> {
             program,
             args,
             crate::LeanEnv {
+                threads: Some(self.v.threads),
                 path,
                 sysroot: None,
             },
@@ -99,6 +100,7 @@ impl<'a> Budget<'a> {
             program,
             args,
             crate::LeanEnv {
+                threads: Some(self.v.threads),
                 path,
                 sysroot: None,
             },
@@ -134,6 +136,11 @@ impl<'a> Budget<'a> {
             Termination::Cancelled => Err(Transport),
             Termination::TimedOut | Termination::OutputLimit => Err(ResourceLimit),
             Termination::Exited(s) if s.success() => Ok(out.diagnostic),
+            Termination::Exited(status)
+                if crate::thread_budget::exhausted(&status, &out.diagnostic) =>
+            {
+                Err(ResourceLimit)
+            }
             _ => Err(EnvFault),
         }
     }

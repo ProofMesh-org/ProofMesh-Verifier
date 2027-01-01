@@ -36,8 +36,10 @@ pub(in crate::http) async fn enqueue_lean(
             // A reused ID starts a fresh interval even if the last queue
             // entry expired without a worker completion. Ignore replays.
             let mut reg = cfg.registry.lock().unwrap();
-            reg.telemetry
-                .record_fresh_draft(&request_id, crate::telemetry::now_ms());
+            reg.telemetry.record_fresh_draft(
+                &crate::telemetry::draft_key(&request_id),
+                crate::telemetry::now_ms(),
+            );
         }
         drop(drafts);
         cfg.notify_draft.notify_waiters();

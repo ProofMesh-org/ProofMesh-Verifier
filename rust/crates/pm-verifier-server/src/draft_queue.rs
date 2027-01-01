@@ -162,11 +162,10 @@ impl DraftQueue {
         )
     }
 
-    pub fn queued_request_ids(&self) -> Vec<String> {
+    pub fn queued_request_ids(&self) -> impl Iterator<Item = &str> {
         self.pending
             .iter()
-            .map(|j| j.payload.request.request_id.clone())
-            .collect()
+            .map(|j| j.payload.request.request_id.as_str())
     }
 
     pub fn status(&mut self, request_id: &str, now: u64) -> Option<Value> {
