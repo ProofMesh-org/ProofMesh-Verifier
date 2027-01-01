@@ -4,7 +4,10 @@
 #
 # Protocol:
 #   SSH_ORIGINAL_COMMAND = "status"
-#     Read-only query; prints current 40-char SHA from pm-verifier-server.release (or "none").
+#     Read-only query; prints the deployed SHA or "none" for a fresh install.
+#     Exits unsuccessfully if the live binary and release record disagree.
+#   SSH_ORIGINAL_COMMAND = "status-fresh"
+#     Prints "fresh" only when both the binary and the record are absent.
 #   SSH_ORIGINAL_COMMAND = "<40-char lowercase hex git SHA>"
 #     Force-deploys stdin gzipped tar archive containing:
 #     bin/pm-verifier-server         (x86_64 static ELF binary)
@@ -20,22 +23,31 @@ LOCK_FILE="${BASE_DIR}/.deploy-verifier.lock"
 
 cmd="${SSH_ORIGINAL_COMMAND:-}"
 cmd="$(printf '%s' "$cmd" | tr -d '\r\n')"
-if [ "$cmd" = "status" ]; then
-  release_file="${BASE_DIR}/pm-verifier-server.release"
-  if [ -f "$release_file" ]; then
-    live_sha="$(awk -F= '$1=="sha" {print tolower($2); exit}' "$release_file" | tr -d '\r\n')"
-    if [[ "$live_sha" =~ ^[0-9a-f]{40}$ ]]; then
-      printf '%s\n' "$live_sha"
-      exit 0
-    fi
+live_bin="${BASE_DIR}/pm-verifier-server"
+release_file="${BASE_DIR}/pm-verifier-server.release"
+if [[ "$cmd" == status || "$cmd" == status-fresh ]]; then
+  if [[ ! -e "$release_file" && ! -L "$release_file" && ! -e "$live_bin" && ! -L "$live_bin" ]]; then
+    if [[ "$cmd" == status-fresh ]]; then echo fresh; else echo none; fi
+    exit 0
   fi
-  printf 'none\n'
+  if [[ "$cmd" == status-fresh ]]; then exit 1; fi
+  if [[ ! -f "$release_file" || ! -L "$live_bin" || ! -x "$live_bin" ]]; then
+    echo "Cannot read a consistent verifier release" >&2
+    exit 1
+  fi
+  live_sha="$(awk -F= '$1=="sha" {n++; print tolower(substr($0,5))} END {if(n!=1) exit 1}' "$release_file")"
+  binary="$(awk -F= '$1=="binary" {n++; print substr($0,8)} END {if(n!=1) exit 1}' "$release_file")"
+  if [[ ! "$live_sha" =~ ^[0-9a-f]{40}$ || "$binary" != "$live_bin-${live_sha:0:12}-"* || "$binary" != "$(readlink "$live_bin")" ]]; then
+    echo "Verifier release metadata does not match the live binary" >&2
+    exit 1
+  fi
+  printf '%s\n' "$live_sha"
   exit 0
 fi
 
 sha="$cmd"
 if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-  echo "Rejected deploy: expected 'status' or 40-char lowercase hex SHA in SSH_ORIGINAL_COMMAND" >&2
+  echo "Rejected deploy: expected 'status', 'status-fresh' or 40-char lowercase hex SHA in SSH_ORIGINAL_COMMAND" >&2
   exit 1
 fi
 short_sha="${sha:0:12}"
@@ -162,8 +174,6 @@ chmod 0755 "${stage}/bin/pm-verifier-server"
 ts="$(date -u +%Y%m%dT%H%M%SZ)"
 deployed_at="${ts:0:4}-${ts:4:2}-${ts:6:2}T${ts:9:2}:${ts:11:2}:${ts:13:2}Z"
 
-live_bin="${BASE_DIR}/pm-verifier-server"
-release_file="${BASE_DIR}/pm-verifier-server.release"
 prev_release_backup="${stage}/prev-pm-verifier-server.release"
 if [ -f "$release_file" ]; then
   cp -p "$release_file" "$prev_release_backup"
@@ -206,6 +216,13 @@ rollback() {
     ln -sfn "$prev_bin" "${BASE_DIR}/.pm-verifier-server.rollback"
     mv -Tf "${BASE_DIR}/.pm-verifier-server.rollback" "$live_bin"
     systemctl restart "$SERVICE_NAME" || true
+  elif [[ -z "$prev_bin" && "$(readlink "$live_bin")" == "$target_bin" ]]; then
+    # A failed first install is fresh again only if the failed process stopped.
+    # Otherwise leave the link so status refuses to claim an empty installation.
+    if systemctl stop "$SERVICE_NAME" &&
+        [[ "$(systemctl show --property=ActiveState --value "$SERVICE_NAME")" == inactive ]]; then
+      unlink "$live_bin"
+    fi
   fi
   exit 1
 }

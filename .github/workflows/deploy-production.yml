@@ -10,6 +10,8 @@ on:
     paths:
       - '.github/workflows/deploy-production.yml'
       - 'deploy/proofmesh-verifier-deploy.sh'
+      - 'deploy/production-upload.sh'
+      - 'tests/production-upload.sh'
   workflow_dispatch:
     inputs:
       target_sha:
@@ -46,6 +48,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Exercise production upgrade guard offline
+        run: bash tests/production-upload.sh
       - name: Resolve and validate target commit SHA
         id: resolve
         env:
@@ -165,6 +169,11 @@ jobs:
           except ValueError:
               raise SystemExit("PROOFMESH_PRODUCTION_ORIGIN has an invalid port")
           PY
+      # Use the workflow revision for the guard, never the requested pin.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: pm-verifier-production-release
@@ -207,24 +216,7 @@ jobs:
             -p "$port"
           )
 
-          # Best-effort audit query only; never skips deployment (mandatory force-upgrade).
-          previous_sha="$(ssh "${ssh_opts[@]}" "${user}@${host}" status 2>/dev/null | tr -d '\r\n' || true)"
-          if [[ ! "$previous_sha" =~ ^([0-9a-f]{40}|none)$ ]]; then
-            previous_sha="unknown"
-          fi
-          echo "Force-upgrading pm-verifier-server: ${previous_sha} -> ${TARGET_SHA}"
-
-          for attempt in 1 2; do
-            if ssh "${ssh_opts[@]}" "${user}@${host}" "${TARGET_SHA}" < "$archive"; then
-              break
-            fi
-            if [ "$attempt" -lt 2 ]; then
-              echo "SSH deploy attempt ${attempt} failed; retrying in 10s..." >&2
-              sleep 10
-            else
-              exit 1
-            fi
-          done
+          previous_sha="$(bash deploy/production-upload.sh "$TARGET_SHA" "$archive" "${ssh_opts[@]}" "${user}@${host}")"
           {
             echo "### Production Verifier Force-Upgrade"
             echo ""

@@ -4,6 +4,26 @@
 
 The retired `pm-draft-server` and `pm-legacy-verifier-bridge` binaries have been removed. Dedicated heavy lanes (`AXIOMS`, `L2`, `BUILD_L1`, `BUILD_L2`, `CERTIFICATE`) continue running separate single-listener `pm-verifier-server` instances without `PM_VERIFY_HOST_URL`.
 
+## Production upgrade checks
+
+After `prod-deploy` approval the serialized production job queries the live
+release before each upload. An existing SHA must be an ancestor of the target
+or equal to it. A matching SHA still triggers a restart. A stale pin, missing
+history, failed status query or inconsistent release stops the job. Verify the
+Host release manifest and the deployed version before requesting a new run.
+
+Install the updated forced-command receiver on the server separately. Its
+`status` command checks the release record against the live symlink. For a
+first install the job also requires `status-fresh` to confirm both are absent.
+An older receiver can report a valid deployed SHA but cannot confirm an empty
+installation. Keep all normal publishers in the same production concurrency
+group. Do not overlap manual maintenance or resume pre-guard deployment runs.
+
+The receiver still restores the previous release if its health check fails.
+An intentional downgrade requires a coordinated operator rollback with
+drained queues and compatible state backups, outside the automatic job.
+Run `bash tests/production-upload.sh` on Linux to exercise the checks offline.
+
 ## Dual-listener L1 pool configuration
 
 Build with `cargo build --locked --release -p pm-verifier-server --bin pm-verifier-server` and install under `/opt/proofmesh-verifier/`. Configure `/etc/proofmesh/pm-verifier-server.env`:
