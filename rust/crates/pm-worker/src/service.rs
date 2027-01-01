@@ -39,7 +39,8 @@ use pm_executor::capacity::{
 };
 use pm_verifier_contract::protocol::{
     is_valid_identifier, is_valid_sha256_hex, ExecutionLease, FailureClass, Outcome, Receipt,
-    Request, WorkerTres, ELAPSED_MS_HEADER, PEAK_RSS_KB_HEADER,
+    Request, WorkerTres, COMPILE_MS_HEADER, ELAPSED_MS_HEADER, MEMORY_LIMIT_MB_HEADER,
+    PEAK_RSS_KB_HEADER,
 };
 use reqwest::blocking::Client;
 use serde::Deserialize;
@@ -2858,6 +2859,12 @@ fn tick_with_retry(
         .json(&receipt);
     if let Some(ms) = out.elapsed_ms {
         complete_req = complete_req.header(ELAPSED_MS_HEADER, ms);
+    }
+    if let Some(ms) = out.compile_ms {
+        complete_req = complete_req.header(COMPILE_MS_HEADER, ms);
+    }
+    if let Some(limit) = out.memory_limit_mb {
+        complete_req = complete_req.header(MEMORY_LIMIT_MB_HEADER, limit);
     }
     if let Some(kb) = out.peak_rss_kb {
         complete_req = complete_req.header(PEAK_RSS_KB_HEADER, kb);

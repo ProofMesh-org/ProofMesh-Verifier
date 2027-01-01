@@ -298,9 +298,6 @@ pub(crate) fn invalidate_directory(directory: &Path) {
     guard.retain(|key, _| key.directory != directory);
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn invalidate_directory(_directory: &Path) {}
-
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::parse_lean_path;

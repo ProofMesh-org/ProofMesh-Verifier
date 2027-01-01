@@ -123,19 +123,21 @@ pub(super) async fn complete(
         .await;
     }
 
+    let report = crate::telemetry::job::Worker::report(&headers, &r);
     // 2. Draft L1 completion (never touches QueueStore or ReceiptSigner).
     if r.capability == "lean4:l1-draft" {
         if !cfg.supports_draft_queue() {
             return Err(ApiError::new(Code::FORBIDDEN, "scope_mismatch"));
         }
-        let (outcome, lease_config_id) =
-            cfg.draft_queue
-                .lock()
-                .unwrap()
-                .complete(&identity.worker_id, &r, t)?;
+        // Publish before a status read can observe settlement. As in claim
+        // and stats, take the draft queue before the registry.
+        let mut drafts = cfg.draft_queue.lock().unwrap();
+        let (outcome, lease_config_id) = drafts.complete(&identity.worker_id, &r, t)?;
         {
             let mut reg = cfg.registry.lock().unwrap();
             let terminal = matches!(outcome, DraftCompleteOutcome::Completed { .. });
+            reg.telemetry.drafts.complete_draft(&r, terminal, report);
+            drop(drafts);
             if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
                 w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
                 w.record_peak_rss_kb(r.peak_rss_kb);
@@ -233,7 +235,7 @@ pub(super) async fn complete(
     run_blocking(cfg.clone(), move |c| {
         // spawn_blocking can outlive the HTTP request.
         let _dispatch = dispatch;
-        trusted_completion::settle(c, &fresh_id, r, retry_same_worker, t)
+        trusted_completion::settle(c, &fresh_id, r, retry_same_worker, t, report)
     })
     .await
     .map(IntoResponse::into_response)

@@ -61,6 +61,7 @@ pub(super) async fn status(
                 body["scheduling"]["reason"] = json!("queue_wait_timeout");
                 body["scheduling"]["timed_out_at"] = json!(at);
             }
+            c.registry.lock().unwrap().telemetry.trusted.attach(&req_id, &mut body);
             Ok((body, kid))
         })
     })
@@ -80,12 +81,18 @@ pub(super) async fn status(
             status: Code::NOT_FOUND,
             ..
         }) if cfg.supports_draft_queue() => {
-            if let Some(body) = cfg
+            if let Some(mut body) = cfg
                 .draft_queue
                 .lock()
                 .unwrap()
                 .status(&id.request_id, now())
             {
+                cfg.registry
+                    .lock()
+                    .unwrap()
+                    .telemetry
+                    .drafts
+                    .attach(&id.request_id, &mut body);
                 Ok(Json(body).into_response())
             } else {
                 Err(ApiError::new(Code::NOT_FOUND, "not_found"))

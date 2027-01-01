@@ -140,6 +140,7 @@ pub(in crate::http) fn claim_trusted(
                 }
                 reg.telemetry
                     .record_claim(&request.request_id, crate::telemetry::now_ms());
+                reg.telemetry.trusted.claim(&request.request_id);
                 if let Some(w) = reg.workers.get_mut(wid) {
                     w.record_grant(trusted_budget.as_ref(), lease, resource_mode);
                     if generation.is_none_or(|g| w.capacity_generation == g) {

@@ -1,4 +1,4 @@
-use crate::{http::DEFAULT_MIN_QUERY_GRACE_SECS, StartupError, MAX_INTERNAL_CONNECTIONS};
+use crate::{http::DEFAULT_MIN_QUERY_GRACE_SECS, StartupError};
 use pm_verifier_contract::protocol::is_valid_identifier;
 use std::{env, net::SocketAddr};
 use subtle::ConstantTimeEq;
@@ -198,7 +198,7 @@ fn clamp_worker_connections_to_nofile(requested: usize) -> usize {
         && rlim.rlim_cur != libc::RLIM_INFINITY
     {
         // Reserve FDs for internal listener, loopback PatHostAuth pool, queue/temp files, stdio.
-        let reserve = MAX_INTERNAL_CONNECTIONS + 256;
+        let reserve = crate::MAX_INTERNAL_CONNECTIONS + 256;
         let safe_cap = (rlim.rlim_cur as usize)
             .saturating_sub(reserve)
             .max(MIN_WORKER_CONNECTIONS);

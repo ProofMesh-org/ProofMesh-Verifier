@@ -9,6 +9,7 @@ use std::{
 };
 
 mod baseline;
+mod diagnostics;
 pub use baseline::{run_baseline_probe, TrustedBaseline};
 pub mod capacity;
 #[cfg(target_os = "linux")]

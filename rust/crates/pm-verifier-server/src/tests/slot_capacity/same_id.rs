@@ -46,6 +46,51 @@ async fn same_id_draft_and_trusted_leases_execute_independently() {
 }
 
 #[tokio::test]
+async fn deferred_draft_replay_keeps_the_original_observation() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = static_test_app(dir.path(), KEY_V1, None);
+    let router = build_router(cfg.clone());
+    let status = || post_ok(&router, HOST_TOKEN, "/v1/status", Some(json!({"request_id":"held"})));
+    report(&router, WORKER_TOKEN, 1, 1).await;
+    enqueue(&router, "held", "lean4:l1-draft").await;
+    let claimed = post_ok(&router, WORKER_TOKEN, "/v1/resource-claim", None).await;
+    start(&router, WORKER_TOKEN, &claimed).await;
+    let leased = status().await;
+    assert!(leased["metrics"]["queue_wait_ms"].is_u64());
+    enqueue(&router, "held", "lean4:l1-draft").await;
+    assert_eq!(status().await["metrics"], leased["metrics"]);
+
+    let (code, _, reply) = send_req(
+        &router,
+        Method::POST,
+        "/v1/complete",
+        Some(WORKER_TOKEN),
+        &[
+            ("x-pm-compile-ms", "37"),
+            ("x-pm-elapsed-ms", "50"),
+            ("x-pm-peak-rss-kb", "1025"),
+            ("x-pm-memory-limit-mb", "1024"),
+        ],
+        Some(make_receipt(&claimed, "infra_fault", Some("resource_limit"))),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(reply["status"], "requeued");
+    assert!(status().await.get("metrics").is_none());
+    // No peer claims the retry. Reaping settles the first receipt without
+    // another HTTP completion.
+    cfg.draft_queue.lock().unwrap().reap(crate::http::now() + 31);
+    let done = status().await;
+    assert_eq!(done["state"], "completed");
+    assert_eq!(done["metrics"]["compile_ms"], 37);
+    assert_eq!(done["metrics"]["memory_limit_mb"], 1024);
+    assert_eq!(done["metrics"]["peak_rss_mb"], 1025.0 / 1024.0);
+    assert_eq!(done["metrics"]["queue_wait_ms"], leased["metrics"]["queue_wait_ms"]);
+    enqueue(&router, "held", "lean4:l1-draft").await;
+    assert_eq!(status().await["metrics"], done["metrics"]);
+}
+
+#[tokio::test]
 async fn same_id_trusted_claim_and_completion_preserve_draft_queue_wait() {
     let dir = tempfile::tempdir().unwrap();
     let router = build_router(static_test_app(dir.path(), KEY_V1, None));

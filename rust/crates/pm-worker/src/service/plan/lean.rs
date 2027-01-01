@@ -183,6 +183,14 @@ pub(super) fn execute_lean(
         return DispatchOutcome::new(outcome, failure, detail)
             .with_metrics(started.elapsed(), None);
     }
+    // Attribute only the process peak, never memory.current or group OOM counts.
+    // Report the smaller of the Lean -M setting and any visible finite ceiling.
+    let sample = pm_executor::capacity::sample_memory(&cfg.proc_path, &cfg.cgroups_path);
+    let memory_limit_mb = sample
+        .total_bytes
+        .filter(|_| sample.cgroup_limited == Some(true) && !sample.cgroup_read_error)
+        .map(|bytes| (bytes >> 20).min(u64::from(plan.memory_mb)) as u32)
+        .unwrap_or(plan.memory_mb);
     if plan.allow_sorry {
         let result = verifier.verify_template(&module, cancel);
         let detail = detail_from_diagnostic(&result.diagnostic);
@@ -194,7 +202,11 @@ pub(super) fn execute_lean(
             let class = failure_class_for_non_diag(result.execution_class, &result.diagnostic);
             DispatchOutcome::new(Outcome::InfraFault, Some(class), detail)
         };
-        out.with_metrics(result.elapsed, result.peak_rss_kb)
+        DispatchOutcome {
+            compile_ms: result.compile.map(|d| d.as_millis() as u64),
+            memory_limit_mb: result.compile.map(|_| memory_limit_mb),
+            ..out.with_metrics(result.elapsed, result.peak_rss_kb)
+        }
     } else {
         let result = verifier.verify(&module, cancel);
         let detail = detail_from_diagnostic(&result.diagnostic);
@@ -224,7 +236,11 @@ pub(super) fn execute_lean(
                 ..DispatchOutcome::new(Outcome::InfraFault, Some(class), detail)
             }
         };
-        out.with_metrics(result.elapsed, result.peak_rss_kb)
+        DispatchOutcome {
+            compile_ms: result.compile.map(|d| d.as_millis() as u64),
+            memory_limit_mb: result.compile.map(|_| memory_limit_mb),
+            ..out.with_metrics(result.elapsed, result.peak_rss_kb)
+        }
     }
 }
 

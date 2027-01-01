@@ -166,6 +166,7 @@ pub(super) async fn claim_draft(
                 &crate::telemetry::draft_key(&request.request_id),
                 crate::telemetry::now_ms(),
             );
+            reg.telemetry.drafts.claim(&request.request_id);
             if let Some(w) = reg.workers.get_mut(&wid) {
                 w.record_grant(budget.as_ref(), &lease, resource_mode);
                 w.affinity.record(key, t);

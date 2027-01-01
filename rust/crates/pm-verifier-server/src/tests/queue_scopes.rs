@@ -72,6 +72,16 @@ async fn runner_v1_enqueue_dispatch_on_mathlib_false_worker_payload_and_cleanup(
     .await;
     assert_eq!(code, Code::OK);
     assert_eq!(claimed["request"]["request_id"], "runner-e2e-1");
+    let (code, _, status) = send_json(
+        &internal,
+        Method::POST,
+        "/v1/status",
+        Some(HOST_TOKEN),
+        Some(json!({"request_id":"runner-e2e-1"})),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+    assert!(status["metrics"]["queue_wait_ms"].is_u64());
 
     let (code, renewed_headers, renewed) = send_json(
         &worker,

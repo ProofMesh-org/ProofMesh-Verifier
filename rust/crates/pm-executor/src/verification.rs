@@ -44,6 +44,8 @@ pub struct Verdict {
     pub diagnostic: String,
     pub lean_error_digest: String,
     pub elapsed: Duration,
+    /// Time spent in the Lean probe, excluding admission and workspace setup.
+    pub compile: Option<Duration>,
     pub peak_rss_kb: Option<u64>,
 }
 impl Verdict {
@@ -131,6 +133,8 @@ pub struct TemplateResult {
     pub diagnostic: String,
     pub lean_error_digest: String,
     pub elapsed: Duration,
+    /// Time spent in the Lean probe, excluding admission and workspace setup.
+    pub compile: Option<Duration>,
     pub peak_rss_kb: Option<u64>,
 }
 
@@ -303,6 +307,7 @@ impl Verifier<'_> {
             diagnostic: r.diagnostic,
             lean_error_digest: r.lean_error_digest,
             elapsed: r.elapsed,
+            compile: r.compile,
             peak_rss_kb: r.peak_rss_kb,
         }
     }
@@ -318,6 +323,7 @@ impl Verifier<'_> {
         use ExecutionClass::*;
         crate::reset_thread_peak_rss_kb();
         let start = Instant::now();
+        let compile = std::cell::Cell::new(None);
         let finish =
             |guard_ok, compiler_checked, class: Option<ExecutionClass>, message: &str| Verdict {
                 ok: class.is_none() && guard_ok && compiler_checked,
@@ -334,6 +340,7 @@ impl Verifier<'_> {
                     .take(300)
                     .collect(),
                 elapsed: start.elapsed(),
+                compile: compile.get(),
                 peak_rss_kb: crate::take_thread_peak_rss_kb(),
             };
         let timeout = |message: &str| Verdict {
@@ -589,6 +596,7 @@ impl Verifier<'_> {
         if let Some(root) = overlay_root {
             ro_binds.push(root);
         }
+        let mut probe_started = Instant::now();
         let prewarm_outcome = match (prewarm, mode) {
             (Some(pool), Check::Strict | Check::Template) => pool.try_execute_targets(
                 &request,
@@ -610,6 +618,7 @@ impl Verifier<'_> {
             }
             Some(Err((_timed_out, peak_rss_kb))) => {
                 crate::record_thread_peak_rss_kb(peak_rss_kb);
+                compile.set(Some(probe_started.elapsed()));
                 return timeout("probe exceeded its time budget");
             }
             None => {
@@ -620,6 +629,7 @@ impl Verifier<'_> {
                 if limits.timeout.is_zero() {
                     return timeout("verification deadline exceeded");
                 }
+                probe_started = Instant::now();
                 match probe::execute_targets(
                     &request,
                     limits,
@@ -633,13 +643,17 @@ impl Verifier<'_> {
                     &ro_binds,
                 ) {
                     Ok(outcome) => outcome,
-                    Err(probe::TimedOut) => return timeout("probe exceeded its time budget"),
+                    Err(probe::TimedOut) => {
+                        compile.set(Some(probe_started.elapsed()));
+                        return timeout("probe exceeded its time budget");
+                    }
                 }
             }
         };
         if stop.load(Ordering::Acquire) {
             return finish(true, false, Some(Transport), "verification cancelled");
         }
+        compile.set(Some(probe_started.elapsed()));
         match result {
             ProbeOutcome::Checked => finish(true, true, None, ""),
             ProbeOutcome::Failed { class, diagnostic } => {
@@ -648,6 +662,11 @@ impl Verifier<'_> {
                     .filter(|line| !line.starts_with("ProofMeshSelfcheckLean:"))
                     .collect::<Vec<_>>()
                     .join("\n");
+                let message = if class == LeanDiag {
+                    crate::diagnostics::errors_first(&message)
+                } else {
+                    message
+                };
                 finish(true, class == LeanDiag, Some(class), &message)
             }
         }

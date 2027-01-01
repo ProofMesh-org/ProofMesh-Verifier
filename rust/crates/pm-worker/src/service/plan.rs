@@ -391,6 +391,8 @@ pub(super) struct DispatchOutcome {
     pub(super) withdraw_modules: BTreeSet<String>,
     pub(super) elapsed_ms: Option<u64>,
     pub(super) peak_rss_kb: Option<u64>,
+    pub(super) compile_ms: Option<u64>,
+    pub(super) memory_limit_mb: Option<u32>,
 }
 
 impl DispatchOutcome {
@@ -402,6 +404,8 @@ impl DispatchOutcome {
             withdraw_modules: BTreeSet::new(),
             elapsed_ms: None,
             peak_rss_kb: None,
+            compile_ms: None,
+            memory_limit_mb: None,
         }
     }
     pub(super) fn env_fault(detail: Option<String>) -> Self {

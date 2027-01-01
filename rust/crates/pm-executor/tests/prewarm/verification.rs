@@ -88,6 +88,7 @@ pub(super) fn check_audit_and_template_parity() {
     let v1 = verifier.verify_with_prewarm(&module, &pool, &stop);
     assert!(v1.ok && v1.guard_ok && v1.compiler_checked, "{v1:?}");
     assert_eq!(v1.peak_rss_kb, Some(77_414));
+    assert!(v1.compile.is_some_and(|compile| compile <= v1.elapsed));
     assert_eq!(spawns.load(Ordering::SeqCst), 1);
     let sent = seen_sources.lock().unwrap()[0].clone();
     assert!(
@@ -264,6 +265,9 @@ pub(super) fn check_timeout_classification_and_peak_rss_parity() {
             "expected resource-limit timeout: {verdict:?}"
         );
         assert_eq!(verdict.peak_rss_kb, peak_rss_kb);
+        assert!(verdict
+            .compile
+            .is_some_and(|compile| compile <= verdict.elapsed));
         assert!(!verdict.diagnostic.is_empty());
         assert!(!verdict.lean_error_digest.is_empty());
         let diagnostic = verdict.diagnostic.to_ascii_lowercase();
@@ -278,6 +282,9 @@ pub(super) fn check_timeout_classification_and_peak_rss_parity() {
             );
             assert_eq!(verdict.execution_class, Some(class));
             assert_eq!(verdict.peak_rss_kb, peak_rss_kb);
+            assert!(verdict
+                .compile
+                .is_some_and(|compile| compile <= verdict.elapsed));
             assert!(!verdict.lean_error_digest.is_empty());
             assert!(verdict.diagnostic.to_ascii_lowercase().contains(marker));
         };

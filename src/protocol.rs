@@ -43,6 +43,8 @@ pub const SCHEMA_VERSION: u8 = 1;
 pub const SERVER_TIME_MS_HEADER: &str = "x-pm-server-time-ms";
 /// Optional completion headers keep v1 receipt JSON readable by strict older servers.
 pub const ELAPSED_MS_HEADER: &str = "x-pm-elapsed-ms";
+pub const COMPILE_MS_HEADER: &str = "x-pm-compile-ms";
+pub const MEMORY_LIMIT_MB_HEADER: &str = "x-pm-memory-limit-mb";
 pub const PEAK_RSS_KB_HEADER: &str = "x-pm-peak-rss-kb";
 pub const MAX_IDENTIFIER_LEN: usize = 128;
 pub const MAX_PREVIEW_BYTES: usize = 16_384;

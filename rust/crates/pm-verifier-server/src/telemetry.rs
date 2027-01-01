@@ -5,6 +5,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub(crate) mod job;
 mod record;
 mod stats;
 #[cfg(test)]
@@ -33,6 +34,8 @@ pub fn kb_to_mb(kb: u64) -> f64 {
 
 #[derive(Default)]
 pub struct TelemetryTracker {
+    pub(crate) trusted: job::Jobs,
+    pub(crate) drafts: job::Jobs,
     capacity_evictions: u64,
     enqueued_at_ms: HashMap<String, u64>,
     claimed_at_ms: HashMap<String, u64>,

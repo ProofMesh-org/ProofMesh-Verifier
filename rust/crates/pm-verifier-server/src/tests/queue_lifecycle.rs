@@ -211,3 +211,62 @@ async fn pruning_and_reenqueueing_same_id_preserves_fresh_lean_sidecars() {
         Some("fresh-submitter")
     );
 }
+
+#[tokio::test]
+async fn status_telemetry_is_per_attempt_and_replays_cannot_replace_it() {
+    let td = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(td.path(), KEY_V1, Some("key-v1")));
+    let (_, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue",
+        Some(HOST_TOKEN),
+        Some(sample_job("metrics", 'c')),
+    )
+    .await;
+    let (code, _, claim) =
+        send_json(&router, Method::POST, "/v1/claim", Some(WORKER_TOKEN), None).await;
+    assert_eq!(code, Code::OK);
+    let status = || {
+        send_json(
+            &router,
+            Method::POST,
+            "/v1/status",
+            Some(HOST_TOKEN),
+            Some(json!({"request_id":"metrics"})),
+        )
+    };
+    let (_, _, leased) = status().await;
+    assert_eq!(leased["state"], "leased");
+    assert!(leased["metrics"]["queue_wait_ms"].is_u64());
+    assert!(leased["metrics"].get("compile_ms").is_none());
+    for compile in ["101", "222"] {
+        let (code, _, _) = send_req(
+            &router,
+            Method::POST,
+            "/v1/complete",
+            Some(WORKER_TOKEN),
+            &[
+                ("x-pm-compile-ms", compile),
+                ("x-pm-elapsed-ms", "333"),
+                ("x-pm-peak-rss-kb", "2048"),
+                ("x-pm-memory-limit-mb", "8192"),
+            ],
+            Some(make_receipt(&claim, "passed", None)),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        let (_, _, completed) = status().await;
+        assert_eq!(completed["state"], "completed");
+        assert_eq!(
+            completed["metrics"]["queue_wait_ms"],
+            leased["metrics"]["queue_wait_ms"]
+        );
+        assert_eq!(completed["metrics"]["compile_ms"], 101);
+        assert_eq!(completed["metrics"]["peak_rss_mb"], 2.0);
+        let signed: Value =
+            serde_json::from_str(completed["signed"]["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(signed["elapsed_ms"], 333);
+        assert!(signed.get("compile_ms").is_none());
+    }
+}

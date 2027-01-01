@@ -49,12 +49,13 @@ pub(super) async fn enqueue(
                 .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))?;
                 Ok(((val, cleanup), true))
             },
-            |(_, cleanup)| {
+            |(result, cleanup)| {
                 cleanup.commit(c, None);
-                c.registry
-                    .lock()
-                    .unwrap()
-                    .telemetry
+                let mut reg = c.registry.lock().unwrap();
+                if result["status"] == "enqueued" {
+                    reg.telemetry.trusted.enqueue(&request_id_for_tel);
+                }
+                reg.telemetry
                     .record_enqueue(&request_id_for_tel, crate::telemetry::now_ms());
             },
         )?;

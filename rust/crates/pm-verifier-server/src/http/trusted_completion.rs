@@ -92,6 +92,7 @@ pub(super) fn settle(
     receipt: Receipt,
     retry_same_worker: bool,
     t: u64,
+    report: crate::telemetry::job::Worker,
 ) -> Result<Json<Value>, QueueError> {
     let request_id = receipt.request_id.clone();
     let lease_id = receipt.lease_id.clone();
@@ -171,6 +172,9 @@ pub(super) fn settle(
             if matches!(result, CompleteResult::Replayed { .. }) {
                 return;
             }
+            reg.telemetry
+                .trusted
+                .complete(&request_id, terminal, report);
             if *early_stop {
                 let count = &mut reg.scheduler.resource_limit_early_stops;
                 *count = count.saturating_add(1);

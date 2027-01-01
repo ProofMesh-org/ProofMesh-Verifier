@@ -73,12 +73,13 @@ pub(in crate::http) async fn enqueue_runner(
                 }
                 Ok(((val, cleanup, write_payload), true))
             },
-            |(_, cleanup, _)| {
+            |(result, cleanup, _)| {
                 cleanup.commit(c, Some(&request_id_for_cleanup));
-                c.registry
-                    .lock()
-                    .unwrap()
-                    .telemetry
+                let mut reg = c.registry.lock().unwrap();
+                if result["status"] == "enqueued" {
+                    reg.telemetry.trusted.enqueue(&request_id_for_cleanup);
+                }
+                reg.telemetry
                     .record_enqueue(&request_id_for_cleanup, crate::telemetry::now_ms());
             },
             |(_, _, wrote_new_payload)| {

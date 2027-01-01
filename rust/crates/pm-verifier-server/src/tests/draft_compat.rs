@@ -118,7 +118,12 @@ async fn t7_t8_compat_draft_plan_and_queue_prune_completed() {
         Method::POST,
         "/v1/complete",
         Some(pat_legacy),
-        &[],
+        &[
+            ("x-pm-compile-ms", "37"),
+            ("x-pm-elapsed-ms", "50"),
+            ("x-pm-peak-rss-kb", "1025"),
+            ("x-pm-memory-limit-mb", "1024"),
+        ],
         Some(make_receipt(&dclaim, "passed", None)),
     )
     .await;
@@ -136,6 +141,11 @@ async fn t7_t8_compat_draft_plan_and_queue_prune_completed() {
     assert_eq!(dstatus["state"], "completed");
     assert_eq!(dstatus["draft_result"]["outcome"], "passed");
     assert_eq!(dstatus["draft_result"]["trusted"], false);
+    assert!(dstatus["metrics"]["queue_wait_ms"].is_u64());
+    assert_eq!(dstatus["metrics"]["compile_ms"], 37);
+    assert_eq!(dstatus["metrics"]["peak_rss_mb"], 1025.0 / 1024.0);
+    assert_eq!(dstatus["metrics"]["memory_limit_mb"], 1024);
+    assert!(dstatus["metrics"].get("memory_signal").is_none());
     assert!(dstatus["draft_result"]["worker_id"]
         .as_str()
         .unwrap()

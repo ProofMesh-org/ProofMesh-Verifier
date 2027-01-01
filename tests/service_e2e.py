@@ -213,6 +213,19 @@ with tempfile.TemporaryDirectory() as td:
             receipt = json.loads(signed["payload"])
             assert all(receipt[k] == v for k, v in job.items())
             assert receipt["trusted"] and receipt["outcome"] == outcome, receipt
+            # Measurement headers are process-local. Verify them separately from
+            # the complete durable status that must survive key rotation below.
+            metrics = result.pop("metrics")
+            assert type(metrics["queue_wait_ms"]) is int and metrics["queue_wait_ms"] >= 0
+            assert "metrics" not in receipt and "compile_ms" not in receipt
+            if n == 1:  # rejected by the source guard before invoking Lean
+                assert set(metrics) == {"queue_wait_ms"}, metrics
+            else:
+                assert type(metrics["compile_ms"]) is int
+                assert 0 <= metrics["compile_ms"] <= receipt["elapsed_ms"], metrics
+                assert 0 < metrics["memory_limit_mb"] <= 1024, metrics
+                assert metrics["peak_rss_mb"] == receipt["peak_rss_kb"] / 1024, metrics
+                assert "memory_signal" not in metrics, metrics
             if n == 0:
                 args = observed.read_text().splitlines()
                 assert args[args.index("-M") + 1] == "1024", args
@@ -241,6 +254,7 @@ with tempfile.TemporaryDirectory() as td:
         )
         proc = start(addr, rotated_env)
         reloaded, reloaded_headers = post_with_headers(addr, "status", {"request_id": rid}, submit)
+        assert "metrics" not in reloaded, reloaded
         assert reloaded == result, (reloaded, result)
         reloaded_hdrs_lower = {k.lower(): v for k, v in reloaded_headers.items()}
         assert reloaded_hdrs_lower.get("x-pm-signature-kid") == "key-v1", reloaded_hdrs_lower

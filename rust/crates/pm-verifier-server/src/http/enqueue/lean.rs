@@ -36,6 +36,7 @@ pub(in crate::http) async fn enqueue_lean(
             // A reused ID starts a fresh interval even if the last queue
             // entry expired without a worker completion. Ignore replays.
             let mut reg = cfg.registry.lock().unwrap();
+            reg.telemetry.drafts.enqueue(&request_id);
             reg.telemetry.record_fresh_draft(
                 &crate::telemetry::draft_key(&request_id),
                 crate::telemetry::now_ms(),
@@ -118,9 +119,12 @@ pub(in crate::http) async fn enqueue_lean(
                 };
                 Ok(((val, cleanup, wrote_new_payload), true))
             },
-            |(_, cleanup, wrote_new_payload)| {
+            |(result, cleanup, wrote_new_payload)| {
                 cleanup.commit(c, Some(&request_id_for_map));
                 let mut reg = c.registry.lock().unwrap();
+                if result["status"] == "enqueued" {
+                    reg.telemetry.trusted.enqueue(&request_id_for_map);
+                }
                 // Replays never change demand, including after restart or settlement.
                 if *wrote_new_payload {
                     reg.record_submitter(&request_id_for_map, submitter.as_deref());
