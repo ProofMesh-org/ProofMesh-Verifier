@@ -470,8 +470,15 @@ pub(crate) fn execute_targets(
                     path: lean_path,
                     threads: Some(threads),
                     sysroot: None,
+                    // Only direct Lean can rely on wait4. Lake also wraps Lean
+                    // when isolation is provided externally.
+                    probe_exe: (lake.is_some()
+                        || matches!(sandbox, SandboxPolicy::Bubblewrap { .. }))
+                    .then_some(probe.lean),
                 },
             )
+            // Record each main probe before a retry can fail to start.
+            .inspect(|out| crate::record_thread_peak_rss_kb(out.peak_rss_kb))
         }) {
             Ok(o) => o,
             Err(e) => return fail(ExecutionClass::EnvFault, e.to_string()),
@@ -525,6 +532,7 @@ pub(crate) fn execute_targets(
                 path: lean_path,
                 threads: Some(1),
                 sysroot: None,
+                probe_exe: None,
             },
         ) else {
             return Ok(false);

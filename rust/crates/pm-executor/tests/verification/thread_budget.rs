@@ -92,10 +92,9 @@ echo "'goal' does not depend on any axioms"
         Some(EnvFault)
     );
     v.lake = Some(&lake);
-    assert_eq!(
-        check(&v, "lake_fail", "lake:12\nlake:1\n").execution_class,
-        Some(ResourceLimit)
-    );
+    let lake_failure = check(&v, "lake_fail", "lake:12\nlake:1\n");
+    assert_eq!(lake_failure.execution_class, Some(ResourceLimit));
+    assert_eq!(lake_failure.peak_rss_kb, None, "{lake_failure:?}");
     assert!(check(&v, "recover", "lake:12\nlake:1\nlean:1\n").ok);
     // The cached path must not lower the budget for the next job.
     assert!(check(&v, "recover", "lean:12\nlean:1\n").ok);
@@ -104,6 +103,56 @@ echo "'goal' does not depend on any axioms"
         check(&v, "always", "lean:1\n").execution_class,
         Some(ResourceLimit)
     );
+}
+
+#[test]
+fn thread_exhaustion_preserves_the_first_peak_when_the_retry_cannot_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let lock = dir.join("workspace.lock");
+    fs::write(dir.join("lean-toolchain"), PIN).unwrap();
+    fs::write(dir.join("lake-manifest.json"), "{}").unwrap();
+    fs::write(dir.join(".proofmesh-revision"), FIXTURE_REVISION).unwrap();
+    let sha = format!("{:x}", Sha256::digest(b"{}"));
+    let lean = dir.join("lean");
+    fs::write(
+        &lean,
+        r#"#!/bin/sh
+set -eu
+[ "$3" = -j ] && [ "$4" = 4 ] && [ "$LEAN_NUM_THREADS" = 4 ] && [ "$7" = --stdin ] || exit 2
+/bin/cat > /dev/null
+/bin/mv "$0" lean.started
+# Touch memory in the direct process so even a short run has a measurable RSS.
+rss=x
+while [ "${#rss}" -lt 4194304 ]; do rss=$rss$rss; done
+echo 'lean::exception: failed to create thread: Resource temporarily unavailable' >&2
+exit 134
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&lean, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut v = verifier(dir, &lean, &lock, &sha);
+    v.threads = 4;
+    let module = Module {
+        source: GOOD,
+        signatures: SIG,
+        allowed_imports: &BTreeSet::new(),
+        target_module: None,
+    };
+    let stop = AtomicBool::new(false);
+    let missing = std::io::Error::from_raw_os_error(libc::ENOENT).to_string();
+    let retry = v.verify(&module, &stop);
+    assert!(dir.join("lean.started").is_file(), "{retry:?}");
+    assert_eq!(retry.execution_class, Some(EnvFault), "{retry:?}");
+    assert_eq!(retry.diagnostic, missing);
+    assert!(retry.peak_rss_kb.is_some_and(|kb| kb > 0), "{retry:?}");
+
+    // The same thread now fails before it has a process to measure.
+    let next = v.verify(&module, &stop);
+    assert_eq!(next.execution_class, Some(EnvFault), "{next:?}");
+    assert_eq!(next.diagnostic, missing);
+    assert_eq!(next.peak_rss_kb, None, "{next:?}");
 }
 
 #[test]

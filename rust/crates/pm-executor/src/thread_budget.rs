@@ -158,6 +158,45 @@ mod tests {
     }
 
     #[test]
+    fn retry_keeps_largest_known_peak_and_only_final_diagnostic() {
+        let limits = Limits {
+            timeout: Duration::from_secs(3),
+            output_bytes: 4096,
+            address_space_bytes: 123456,
+        };
+        let stop = AtomicBool::new(false);
+        for (first, second, expected) in [
+            (Some(91), Some(37), Some(91)),
+            (Some(37), Some(91), Some(91)),
+            (Some(91), None, Some(91)),
+            (None, Some(37), Some(37)),
+            (None, None, None),
+        ] {
+            let mut attempts = vec![];
+            let result = run(12, limits, &stop, |threads, _| {
+                attempts.push(threads);
+                if threads == 12 {
+                    return Ok(Output {
+                        peak_rss_kb: first,
+                        ..aborted()
+                    });
+                }
+                Ok(Output {
+                    termination: Termination::Exited(ExitStatus::from_raw(0)),
+                    diagnostic: b"retry".to_vec(),
+                    elapsed: Duration::ZERO,
+                    peak_rss_kb: second,
+                })
+            })
+            .unwrap();
+            assert_eq!(attempts, [12, 1]);
+            assert!(matches!(result.termination, Termination::Exited(s) if s.success()));
+            assert_eq!(result.diagnostic.as_slice(), b"retry");
+            assert_eq!(result.peak_rss_kb, expected, "{first:?} then {second:?}");
+        }
+    }
+
+    #[test]
     fn local_snapshot_only_includes_numeric_counters() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();

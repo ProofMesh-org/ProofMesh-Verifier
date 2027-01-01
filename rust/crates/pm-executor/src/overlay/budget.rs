@@ -84,6 +84,7 @@ impl<'a> Budget<'a> {
                 threads: Some(self.v.threads),
                 path,
                 sysroot: None,
+                probe_exe: None,
             },
             &[],
         )
@@ -103,6 +104,7 @@ impl<'a> Budget<'a> {
                 threads: Some(self.v.threads),
                 path,
                 sysroot: None,
+                probe_exe: None,
             },
             writable_binds,
         )

@@ -266,6 +266,8 @@ pub(crate) struct LeanEnv<'a> {
     pub(crate) path: Option<&'a OsStr>,
     pub(crate) threads: Option<u16>,
     pub(crate) sysroot: Option<&'a Path>,
+    /// Host executable to track when a wrapper starts the primary Lean probe.
+    pub(crate) probe_exe: Option<&'a Path>,
 }
 
 pub(crate) fn run_with_lean_env(
@@ -302,9 +304,7 @@ pub(crate) fn run_with_lean_env(
     }
     #[cfg(target_os = "linux")]
     {
-        let out = linux::run(program, args, directory, input, options, cancelled, env)?;
-        record_thread_peak_rss_kb(out.peak_rss_kb);
-        Ok(out)
+        linux::run(program, args, directory, input, options, cancelled, env)
     }
     #[cfg(not(target_os = "linux"))]
     {

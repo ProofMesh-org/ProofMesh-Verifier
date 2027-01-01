@@ -169,6 +169,7 @@ pub fn export(
                 threads: Some(v.threads),
                 path: Some(&paths),
                 sysroot: Some(sysroot),
+                probe_exe: None,
             },
             &[root],
         )

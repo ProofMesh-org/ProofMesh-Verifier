@@ -182,6 +182,27 @@ The server keeps hints in memory and rejects conflicting live replays.
 Lean resource hints stay out of worker payloads, sidecars and `queue.json`.
 After restart, recovered Lean jobs use the default estimates, even on replay.
 
+### Lean peak memory
+
+For a standard Linux Lean probe, `peak_rss_kb` measures the compiler's peak
+resident memory in KiB. A direct launch uses `wait4`. With Bubblewrap or
+`lake env lean`, the worker samples the compiler's `VmHWM` about every
+25 ms and again before terminating the job. The measurement excludes
+wrapper overhead, path discovery and version checks. Each run measures a
+single process, the main Lean compiler. Its peak cannot establish the
+worker's memory capacity or whether the worker as a whole ran out of memory.
+
+If thread exhaustion triggers a single-thread retry of the same probe,
+`peak_rss_kb` is the maximum of the known peaks from both runs. A single
+reading still counts, even if the retry fails to start. If neither run
+yields a reading, the peak remains unknown. Each lease is measured separately.
+
+Point `PM_VERIFY_LEAN_BIN` at the actual toolchain executable. The sampler
+looks for that executable with `--stdin` under the current job only. A brief
+process or restricted procfs can leave the value unknown, and a final spike
+before exit can be missed. No additional sandbox permissions are required.
+Prewarmed probes continue to use their own measurement.
+
 ### Draft resource-limit retries
 
 For `lean4:l1-draft`, the exact probe diagnostic
