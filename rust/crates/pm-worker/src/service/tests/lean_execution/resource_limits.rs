@@ -102,7 +102,7 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
     )
     .unwrap();
     fs::set_permissions(&oom_stub, fs::Permissions::from_mode(0o755)).unwrap();
-    let oom_plan = LeanPlan {
+    let resource_plan = |lean| LeanPlan {
         request: req.clone(),
         source: src.into(),
         signatures: vec!["theorem goal : True".into()],
@@ -110,7 +110,7 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         required_modules: BTreeSet::new(),
         lake: None,
         target_module: None,
-        lean: oom_stub,
+        lean,
         directory: dir.path().to_path_buf(),
         revision: rev.clone(),
         toolchain: toolchain.into(),
@@ -122,7 +122,7 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         mathlib_required: false,
         allow_sorry: false,
     };
-    let res = dispatch_plan(Plan::Lean(oom_plan), &req, &cfg, &stop).unwrap();
+    let res = dispatch_plan(Plan::Lean(resource_plan(oom_stub)), &req, &cfg, &stop).unwrap();
     assert_eq!(
         (res.outcome, res.failure, !res.withdraw_modules.is_empty()),
         (
@@ -132,6 +132,28 @@ fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
         ),
         "{:?}",
         res.detail
+    );
+
+    // A repeated Lean EAGAIN must be eligible for peer resource recovery,
+    // without blaming the proof or withdrawing the worker's modules.
+    let exhausted = dir.path().join("thread-limit.sh");
+    fs::write(
+        &exhausted,
+        r#"#!/bin/sh
+echo "$LEAN_NUM_THREADS" >> thread-counts
+echo 'lean::exception: failed to create thread: Resource temporarily unavailable' >&2
+exit 134
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&exhausted, fs::Permissions::from_mode(0o755)).unwrap();
+    let res = dispatch_plan(Plan::Lean(resource_plan(exhausted)), &req, &cfg, &stop).unwrap();
+    assert_eq!(res.outcome, Outcome::InfraFault);
+    assert_eq!(res.failure, Some(FailureClass::ResourceLimit));
+    assert!(res.withdraw_modules.is_empty());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("thread-counts")).unwrap(),
+        "2\n1\n"
     );
 
     // Stub 3: Timeout -> FailureClass::Timeout (NOT Environment).

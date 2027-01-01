@@ -532,10 +532,14 @@ impl Verifier<'_> {
         let use_lean_path_cache = !matches!(mode, Check::Overlay(_) | Check::Preflight(_));
         #[cfg(not(target_os = "linux"))]
         let use_lean_path_cache = true;
+        let mut threads = self.threads;
         let cached_lean_path = if use_lean_path_cache && lean_path.is_none() {
             if let Some(lake) = self.lake {
                 match crate::lean_path::resolve(self, lake, limits, stop) {
-                    crate::lean_path::Resolution::Cached(path) => Some(path),
+                    crate::lean_path::Resolution::Cached(path, effective_threads) => {
+                        threads = effective_threads;
+                        Some(path)
+                    }
                     crate::lean_path::Resolution::Unsupported => None,
                     crate::lean_path::Resolution::EnvFault(msg) => {
                         return finish(true, false, Some(EnvFault), &msg)
@@ -572,7 +576,7 @@ impl Verifier<'_> {
             source: module.source,
             declaration: targets[0],
             memory_mb: self.memory_mb,
-            threads: self.threads,
+            threads,
         };
         let make_audit = || {
             if template {
@@ -749,7 +753,9 @@ impl Verifier<'_> {
             } else {
                 &[]
             };
-            let Ok(out) = crate::run_with_options(
+            // Cap both Lake and the Lean processes it starts. A writable
+            // build may already have changed the workspace, so never replay it.
+            let Ok(out) = crate::run_with_lean_env(
                 lake,
                 &argv,
                 self.directory,
@@ -762,6 +768,10 @@ impl Verifier<'_> {
                     ro_binds: &[],
                 },
                 stop,
+                crate::LeanEnv {
+                    threads: Some(self.threads),
+                    ..Default::default()
+                },
             ) else {
                 return fail(EnvFault, "Lake unavailable");
             };

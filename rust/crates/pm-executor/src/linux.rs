@@ -145,6 +145,11 @@ pub(super) fn build_bwrap_args(
         argv.push(OsString::from("LEAN_SYSROOT"));
         argv.push(root.as_os_str().to_os_string());
     }
+    if let Some(threads) = env.threads {
+        argv.push(OsString::from("--setenv"));
+        argv.push(OsString::from("LEAN_NUM_THREADS"));
+        argv.push(OsString::from(threads.to_string()));
+    }
     argv.push(OsString::from("--"));
     argv.push(program.as_os_str().to_os_string());
     for &arg in args {
@@ -254,6 +259,9 @@ pub(super) fn run(
         SandboxPolicy::Direct { .. } => {
             let mut cmd = Command::new(program);
             cmd.args(args).env_clear().current_dir(directory);
+            if let Some(threads) = env.threads {
+                cmd.env("LEAN_NUM_THREADS", threads.to_string());
+            }
             if let Some(path) = env.path {
                 cmd.env("LEAN_PATH", path);
             }
@@ -443,6 +451,7 @@ mod tests {
             &[],
             LeanEnv {
                 path: Some(OsStr::new("/a:/b")),
+                threads: Some(3),
                 sysroot: Some(Path::new("/opt/lean")),
                 probe_exe: None,
             },
@@ -472,6 +481,9 @@ mod tests {
         assert!(ro_strs
             .windows(3)
             .any(|w| w == ["--setenv", "LEAN_SYSROOT", "/opt/lean"]));
+        assert!(ro_strs
+            .windows(3)
+            .any(|w| w == ["--setenv", "LEAN_NUM_THREADS", "3"]));
         assert!(
             !ro_strs.contains(&"--bind"),
             "read-only probe must not bind writable paths: {ro_strs:?}"
@@ -486,11 +498,7 @@ mod tests {
             Path::new("/project"),
             &[Path::new("/project")],
             &[],
-            LeanEnv {
-                path: None,
-                sysroot: None,
-                probe_exe: None,
-            },
+            LeanEnv::default(),
         );
         let rw_strs: Vec<&str> = rw_argv.iter().map(|s| s.to_str().unwrap()).collect();
         assert!(rw_strs

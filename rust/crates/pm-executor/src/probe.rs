@@ -429,56 +429,60 @@ pub(crate) fn execute_targets(
     }
     source.push_str(version_command);
     let memory = probe.memory_mb.to_string();
-    let threads = probe.threads.to_string();
-    let args = [
-        "-M",
-        &memory,
-        "-j",
-        &threads,
-        "-DmaxHeartbeats=400000",
-        "-DautoImplicit=false",
-        "--stdin",
-    ]
-    .map(OsStr::new);
-    let mut command = Vec::new();
-    if lake.is_some() {
-        command.extend([OsStr::new("env"), probe.lean.as_os_str()]);
-    }
-    command.extend(args);
     let started = std::time::Instant::now();
     let readonly_stdin = lake.is_none() && sandbox.readonly_stdin();
     let mut ro_paths: Vec<&Path> = ro_binds.to_vec();
     if lake.is_some() {
         ro_paths.push(probe.lean);
     }
-    let output = match run_with_lean_env(
-        lake.unwrap_or(probe.lean),
-        &command,
-        probe.directory,
-        source.as_bytes(),
-        &RunOptions {
-            limits,
-            sandbox,
-            readonly_stdin,
-            writable_binds: &[],
-            ro_binds: &ro_paths,
-        },
-        cancelled,
-        LeanEnv {
-            path: lean_path,
-            sysroot: None,
-            // Only a direct Lean invocation can rely on wait4. The uncached
-            // Lake path also has a wrapper, even with external isolation.
-            probe_exe: (lake.is_some() || matches!(sandbox, SandboxPolicy::Bubblewrap { .. }))
-                .then_some(probe.lean),
-        },
-    ) {
-        Ok(o) => o,
-        Err(e) => return fail(ExecutionClass::EnvFault, e.to_string()),
-    };
-    // Only the verification itself owns this measurement. Neither Lake path
-    // resolution nor the fallback --version command can supply a missing peak.
-    crate::record_thread_peak_rss_kb(output.peak_rss_kb);
+    let output =
+        match crate::thread_budget::run(probe.threads, limits, cancelled, |threads, limits| {
+            let count = threads.to_string();
+            let args = [
+                "-M",
+                &memory,
+                "-j",
+                &count,
+                "-DmaxHeartbeats=400000",
+                "-DautoImplicit=false",
+                "--stdin",
+            ]
+            .map(OsStr::new);
+            let mut command = Vec::new();
+            if lake.is_some() {
+                command.extend([OsStr::new("env"), probe.lean.as_os_str()]);
+            }
+            command.extend(args);
+            run_with_lean_env(
+                lake.unwrap_or(probe.lean),
+                &command,
+                probe.directory,
+                source.as_bytes(),
+                &RunOptions {
+                    limits,
+                    sandbox,
+                    readonly_stdin,
+                    writable_binds: &[],
+                    ro_binds: &ro_paths,
+                },
+                cancelled,
+                LeanEnv {
+                    path: lean_path,
+                    threads: Some(threads),
+                    sysroot: None,
+                    // Only direct Lean can rely on wait4. Lake also wraps Lean
+                    // when isolation is provided externally.
+                    probe_exe: (lake.is_some()
+                        || matches!(sandbox, SandboxPolicy::Bubblewrap { .. }))
+                    .then_some(probe.lean),
+                },
+            )
+            // Record each main probe before a retry can fail to start.
+            .inspect(|out| crate::record_thread_peak_rss_kb(out.peak_rss_kb))
+        }) {
+            Ok(o) => o,
+            Err(e) => return fail(ExecutionClass::EnvFault, e.to_string()),
+        };
     let diagnostic = remap_stdin_lines(
         &String::from_utf8_lossy(&output.diagnostic),
         insert_after_line,
@@ -526,6 +530,7 @@ pub(crate) fn execute_targets(
             cancelled,
             LeanEnv {
                 path: lean_path,
+                threads: Some(1),
                 sysroot: None,
                 probe_exe: None,
             },

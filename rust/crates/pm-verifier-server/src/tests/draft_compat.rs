@@ -202,7 +202,7 @@ async fn plan_cutover_keeps_installer_identity_and_readiness() {
         pat.into(),
         ("alice".into(), vec!["trusted_verifier".into()]),
     );
-    let host_url = spawn_mock_host(host_state).await;
+    let host_url = spawn_mock_host(host_state.clone()).await;
     let mut cfg = unified_test_app(td.path(), host_url, 0, false);
     Arc::get_mut(&mut cfg).unwrap().enable_draft_compat = false;
     let worker = build_worker_router(cfg.clone());
@@ -248,6 +248,16 @@ async fn plan_cutover_keeps_installer_identity_and_readiness() {
     .await;
     assert_eq!(code, Code::OK);
     check_enrollment(true).await;
+
+    // A reinstall must recheck the PAT even while the previous probe is fresh.
+    host_state.lock().unwrap().tokens.remove(pat);
+    for path in ["/v1/enroll", alias] {
+        let (code, _, body) =
+            send_json(&worker, Method::POST, path, Some(pat), Some(json!({}))).await;
+        assert_eq!(code, Code::UNAUTHORIZED);
+        assert!(body.get("worker_alias").is_none());
+        assert!(body.get("ready").is_none());
+    }
     assert_eq!(cfg.registry.lock().unwrap().draft_plan_requests, 0);
 }
 

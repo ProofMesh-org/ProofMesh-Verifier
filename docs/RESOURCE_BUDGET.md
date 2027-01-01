@@ -188,8 +188,14 @@ For a standard Linux Lean probe, `peak_rss_kb` measures the compiler's peak
 resident memory in KiB. A direct launch uses `wait4`. With Bubblewrap or
 `lake env lean`, the worker samples the compiler's `VmHWM` about every
 25 ms and again before terminating the job. The measurement excludes
-wrapper overhead, path discovery and version checks. It is a single process
-measurement. It cannot establish that the worker as a whole ran out of memory.
+wrapper overhead, path discovery and version checks. Each run measures a
+single process, the main Lean compiler. Its peak cannot establish the
+worker's memory capacity or whether the worker as a whole ran out of memory.
+
+If thread exhaustion triggers a single-thread retry of the same probe,
+`peak_rss_kb` is the maximum of the known peaks from both runs. A single
+reading still counts, even if the retry fails to start. If neither run
+yields a reading, the peak remains unknown. Each lease is measured separately.
 
 Point `PM_VERIFY_LEAN_BIN` at the actual toolchain executable. The sampler
 looks for that executable with `--stdin` under the current job only. A brief

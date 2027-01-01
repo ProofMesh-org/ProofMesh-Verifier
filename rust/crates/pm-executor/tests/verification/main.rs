@@ -48,3 +48,4 @@ include!("workspace_lifecycle.rs");
 include!("real_compilers.rs");
 include!("guards_and_verdicts.rs");
 include!("lean_path_cache.rs");
+include!("thread_budget.rs");

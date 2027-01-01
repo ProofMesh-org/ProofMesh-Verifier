@@ -10,6 +10,20 @@ fn touch(mib: usize) {
     // Release the allocation before the wait so VmRSS alone is insufficient.
 }
 
+fn retry_allocation(first_mib: usize, second_mib: usize) -> (usize, bool) {
+    let threads = env::var("LEAN_NUM_THREADS").unwrap();
+    let args: Vec<_> = env::args().skip(1).collect();
+    assert_eq!(args.last().map(String::as_str), Some("--stdin"));
+    let mut counts = args.windows(2).filter(|pair| pair[0] == "-j");
+    assert_eq!(counts.next().unwrap()[1], threads);
+    assert!(counts.next().is_none());
+    match threads.as_str() {
+        "4" => (first_mib, true),
+        "1" => (second_mib, false),
+        _ => panic!("unexpected retry thread count: {}", threads),
+    }
+}
+
 fn main() {
     match env::args().nth(1).as_deref() {
         Some("env") => {
@@ -26,14 +40,24 @@ fn main() {
         _ => assert!(env::args().any(|arg| arg == "--stdin")),
     }
 
-    touch(64);
+    let mode = fs::read_to_string("mode").unwrap();
+    let (mib, exhausted) = match mode.as_str() {
+        "retry-first" => retry_allocation(64, 32),
+        "retry-second" => retry_allocation(32, 48),
+        _ => (64, false),
+    };
+    touch(mib);
     thread::sleep(Duration::from_millis(300));
-    match fs::read_to_string("mode").unwrap().as_str() {
+    if exhausted {
+        eprintln!("failed to create thread: Resource temporarily unavailable");
+        process::exit(1);
+    }
+    match mode.as_str() {
         "error" => {
             println!("<stdin>:1:1: error: synthetic diagnostic");
             process::exit(1);
         }
-        "success" => {
+        "success" | "retry-first" | "retry-second" => {
             println!("'goal' depends on axioms: [propext]");
             println!("ProofMeshSelfcheckLean:4.36.0");
         }

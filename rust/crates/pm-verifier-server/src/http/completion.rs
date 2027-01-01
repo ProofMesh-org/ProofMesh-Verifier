@@ -150,7 +150,7 @@ pub(super) async fn complete(
                 }
             }
             reg.telemetry.record_completion(
-                &r.request_id,
+                &crate::telemetry::draft_key(&r.request_id),
                 &identity.worker_id,
                 identity.member_id.as_deref(),
                 r.outcome,

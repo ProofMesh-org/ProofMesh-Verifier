@@ -38,6 +38,32 @@ async fn same_id_draft_and_trusted_leases_execute_independently() {
     assert_eq!(signed["attempt"], 1);
     assert_eq!(renew(&draft).await["lease_id"], draft["lease"]["lease_id"]);
     complete(&router, WORKER_TOKEN, &draft, false).await;
+
+    // Neither receipt supplies elapsed_ms. Each queue must keep its own claim time.
+    let state = stats(&router, 2, 0, 2, 2).await;
+    assert_eq!(state["worker_attempt_ms"]["samples"], 2);
+    assert_eq!(state["jobs"]["DONE"], 2);
+}
+
+#[tokio::test]
+async fn same_id_trusted_claim_and_completion_preserve_draft_queue_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = build_router(static_test_app(dir.path(), KEY_V1, None));
+    report(&router, WORKER_TOKEN, 1, 1).await;
+    enqueue(&router, "shared", "lean4:l1-draft").await;
+    enqueue(&router, "shared", "lean4:l1").await;
+
+    let formal = post_ok(&router, WORKER_TOKEN, "/v1/resource-claim", None).await;
+    assert_eq!(formal["request"]["capability"], "lean4:l1");
+    start(&router, WORKER_TOKEN, &formal).await;
+    let running = stats(&router, 1, 1, 0, 0).await;
+    assert_eq!(running["queued_draft_jobs"], 1);
+    assert!(running["queued"]["max_wait_ms"].is_u64());
+
+    complete(&router, WORKER_TOKEN, &formal, false).await;
+    let settled = stats(&router, 1, 0, 1, 1).await;
+    assert_eq!(settled["queued_draft_jobs"], 1);
+    assert!(settled["queued"]["max_wait_ms"].is_u64());
 }
 
 #[tokio::test]

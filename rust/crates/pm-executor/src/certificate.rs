@@ -166,6 +166,7 @@ pub fn export(
             &checker,
             args,
             crate::LeanEnv {
+                threads: Some(v.threads),
                 path: Some(&paths),
                 sysroot: Some(sysroot),
                 probe_exe: None,
