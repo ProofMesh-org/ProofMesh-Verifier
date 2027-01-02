@@ -44,7 +44,8 @@ pub struct LeanPayload {
 }
 
 impl LeanPayload {
-    /// Approximate heap byte footprint for bounding in-memory draft queues.
+    /// Approximate string-length footprint of the dominant payload fields for
+    /// bounding in-memory draft queues (not an exact RSS measurement).
     pub fn approx_bytes(&self) -> usize {
         self.source.len()
             + self.signatures.iter().map(String::len).sum::<usize>()

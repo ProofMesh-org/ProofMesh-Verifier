@@ -284,6 +284,51 @@ fn draft_queue_enforces_single_active_lease_and_decline_cap() {
     assert_eq!(w2_lease.attempt, 1);
 }
 
+#[test]
+fn draft_queue_byte_budget_rejects_overflow_and_recovers_after_completion() {
+    let mut q = DraftQueue::default();
+    let chunk = "a".repeat(2_400_000);
+    let mut accepted = 0usize;
+    let mut rejected = None;
+    for i in 0..40 {
+        let payload = sample_draft(&format!("big-draft-{i}"), &chunk, false);
+        match q.enqueue(payload, 100) {
+            Ok("enqueued") => accepted += 1,
+            Ok(other) => panic!("unexpected enqueue status {other}"),
+            Err(err) => {
+                rejected = Some((i, err));
+                break;
+            }
+        }
+    }
+    assert!(
+        accepted > 0 && accepted < MAX_DRAFT_JOBS,
+        "byte budget should trigger well before MAX_DRAFT_JOBS (accepted={accepted})"
+    );
+    let (overflow_idx, err) = rejected.expect("expected byte budget rejection");
+    assert_eq!(err.status, Code::TOO_MANY_REQUESTS);
+    assert_eq!(err.code, "draft_queue_capacity_exceeded");
+
+    // Replaying an already-queued draft still succeeds even when the byte budget is full.
+    let replay = sample_draft("big-draft-0", &chunk, false);
+    assert_eq!(q.enqueue(replay, 101).unwrap(), "replayed");
+
+    // Claiming moves a draft from pending -> active, so its bytes still count until completion.
+    let (req, lease, _) = q.claim("w1", true, 102, 120).unwrap();
+    let overflow_payload = sample_draft(&format!("big-draft-{overflow_idx}"), &chunk, false);
+    let still_full = q.enqueue(overflow_payload.clone(), 103).unwrap_err();
+    assert_eq!(still_full.status, Code::TOO_MANY_REQUESTS);
+    assert_eq!(still_full.code, "draft_queue_capacity_exceeded");
+
+    // Completing the active draft frees its payload from live memory, allowing a new draft.
+    let receipt = Receipt::from_request_and_lease(&req, &lease, Outcome::Passed, None, true, None);
+    assert_eq!(
+        q.complete("w1", &receipt, 104).unwrap(),
+        (DraftCompleteOutcome::Completed { passed: true }, None)
+    );
+    assert_eq!(q.enqueue(overflow_payload, 105).unwrap(), "enqueued");
+}
+
 mod p1_fix_tests {
     include!("../draft_queue_p1_fix_tests.rs");
 }
