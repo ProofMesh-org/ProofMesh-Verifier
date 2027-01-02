@@ -29,6 +29,11 @@ use std::{
 };
 
 pub const MAX_DRAFT_JOBS: usize = 2_048;
+/// Approximate aggregate payload string-footprint budget for live (pending +
+/// active) drafts. This bounds the dominant Lean source/signature strings
+/// rather than acting as a hard process/queue RSS ceiling (collection
+/// overhead, request structs, leases, and recovery state are not all counted).
+pub const MAX_DRAFT_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_DRAFT_DECLINED_TOMBSTONES: usize = 1_024;
 pub const DRAFT_TTL_SECS: u64 = 1_800;
 pub const DRAFT_MAX_ATTEMPTS: u32 = 3;
@@ -133,6 +138,20 @@ impl DraftQueue {
             };
         }
         if self.pending.len() + self.active.len() >= MAX_DRAFT_JOBS {
+            return Err(ApiError::new(
+                Code::TOO_MANY_REQUESTS,
+                "draft_queue_capacity_exceeded",
+            ));
+        }
+        let live_bytes: usize = self
+            .pending
+            .iter()
+            .map(|j| j.payload.approx_bytes())
+            .chain(self.active.values().map(|a| a.job.payload.approx_bytes()))
+            .sum();
+        if live_bytes.saturating_add(payload.approx_bytes()) > MAX_DRAFT_QUEUE_BYTES {
+            // Reuse the existing `draft_queue_capacity_exceeded` wire code so
+            // Host treats the 429 as confirmed-unsent (`UNSENT_UPSTREAM`).
             return Err(ApiError::new(
                 Code::TOO_MANY_REQUESTS,
                 "draft_queue_capacity_exceeded",

@@ -44,6 +44,21 @@ pub struct LeanPayload {
 }
 
 impl LeanPayload {
+    /// Approximate string-length footprint of the dominant payload fields for
+    /// bounding in-memory draft queues (not an exact RSS measurement).
+    pub fn approx_bytes(&self) -> usize {
+        self.source.len()
+            + self.signatures.iter().map(String::len).sum::<usize>()
+            + self
+                .allowed_imports
+                .as_ref()
+                .map_or(0, |s| s.iter().map(String::len).sum())
+            + self.required_modules.iter().map(String::len).sum::<usize>()
+            + self.target_module.as_ref().map_or(0, String::len)
+            + self.submitter_member_id.as_ref().map_or(0, String::len)
+            + self.request.request_id.len()
+    }
+
     /// Strips host-only scheduling metadata before
     /// sending the data-only payload across the worker boundary.
     pub fn for_worker(&self) -> Self {
