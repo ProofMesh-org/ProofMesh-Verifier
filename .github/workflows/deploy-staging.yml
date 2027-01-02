@@ -7,7 +7,6 @@ on:
     branches: [dev]
     paths:
       - '.github/workflows/deploy-staging.yml'
-      - 'deploy/proofmesh-verifier-deploy.sh'
   workflow_dispatch:
 
 permissions:
@@ -38,8 +37,6 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: pm-verifier-server-musl-release
-      - name: Validate receiver script syntax
-        run: bash -n deploy/proofmesh-verifier-deploy.sh
       - name: Run unit tests for pm-verifier-server
         run: cargo test --locked -p pm-verifier-server
       - name: Build static pm-verifier-server release binary
@@ -99,7 +96,7 @@ jobs:
         with:
           name: pm-verifier-staging-release
           path: ${{ runner.temp }}
-      - name: Deploy pm-verifier-server archive over SSH
+      - name: Deploy verifier to staging Compose over SSH
         env:
           STAGING_HOST: ${{ secrets.STAGING_HOST }}
           STAGING_PORT: ${{ secrets.STAGING_PORT }}
@@ -133,7 +130,7 @@ jobs:
               -o Compression=no \
               -p "$port" \
               "${user}@${host}" \
-              "${GITHUB_SHA}" < "$archive"; then
+              "compose-v1 verifier ${GITHUB_SHA}" < "$archive"; then
               break
             fi
             if [ "$attempt" -lt 2 ]; then
