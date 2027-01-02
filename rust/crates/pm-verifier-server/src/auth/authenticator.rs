@@ -97,6 +97,11 @@ impl Authenticator {
             }
         }
 
+        let _health_slot = pat_host
+            .acquire_health_slot()
+            .await
+            .ok_or(Code::TOO_MANY_REQUESTS)?;
+
         let resp = pat_host
             .http
             .get(format!("{}/api/health", pat_host.host_url))

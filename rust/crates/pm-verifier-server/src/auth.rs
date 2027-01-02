@@ -23,6 +23,8 @@ const PAT_CACHE_TTL: Duration = Duration::from_secs(10);
 const PAT_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_PAT_CACHE_ENTRIES: usize = 4096;
 const MAX_PAT_NEGATIVE_CACHE_ENTRIES: usize = 4096;
+const MAX_CONCURRENT_HOST_HEALTH_CHECKS: usize = 16;
+const HOST_HEALTH_SLOT_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerIdentity {
@@ -60,6 +62,7 @@ pub struct PatHostAuth {
     negative_cache: Mutex<HashMap<[u8; 32], Instant>>,
     negative_cache_ttl: Duration,
     max_negative_entries: usize,
+    health_slots: tokio::sync::Semaphore,
 }
 
 impl PatHostAuth {
@@ -77,7 +80,15 @@ impl PatHostAuth {
             negative_cache: Mutex::new(HashMap::new()),
             negative_cache_ttl: PAT_NEGATIVE_CACHE_TTL,
             max_negative_entries: MAX_PAT_NEGATIVE_CACHE_ENTRIES,
+            health_slots: tokio::sync::Semaphore::new(MAX_CONCURRENT_HOST_HEALTH_CHECKS),
         })
+    }
+
+    pub(super) async fn acquire_health_slot(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        tokio::time::timeout(HOST_HEALTH_SLOT_WAIT, self.health_slots.acquire())
+            .await
+            .ok()
+            .and_then(Result::ok)
     }
 
     #[cfg(test)]
