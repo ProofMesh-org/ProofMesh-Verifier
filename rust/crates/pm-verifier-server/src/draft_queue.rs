@@ -29,6 +29,7 @@ use std::{
 };
 
 pub const MAX_DRAFT_JOBS: usize = 2_048;
+pub const MAX_DRAFT_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_DRAFT_DECLINED_TOMBSTONES: usize = 1_024;
 pub const DRAFT_TTL_SECS: u64 = 1_800;
 pub const DRAFT_MAX_ATTEMPTS: u32 = 3;
@@ -136,6 +137,18 @@ impl DraftQueue {
             return Err(ApiError::new(
                 Code::TOO_MANY_REQUESTS,
                 "draft_queue_capacity_exceeded",
+            ));
+        }
+        let live_bytes: usize = self
+            .pending
+            .iter()
+            .map(|j| j.payload.approx_bytes())
+            .chain(self.active.values().map(|a| a.job.payload.approx_bytes()))
+            .sum();
+        if live_bytes.saturating_add(payload.approx_bytes()) > MAX_DRAFT_QUEUE_BYTES {
+            return Err(ApiError::new(
+                Code::TOO_MANY_REQUESTS,
+                "draft_queue_memory_exceeded",
             ));
         }
         self.pending.push_back(DraftJob {
