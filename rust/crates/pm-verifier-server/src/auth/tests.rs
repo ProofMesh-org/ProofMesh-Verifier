@@ -270,3 +270,105 @@ fn negative_cache_enforces_bounded_capacity() {
     last[0] = 24;
     assert!(host.lookup_negative(&last));
 }
+
+#[tokio::test]
+async fn health_check_concurrency_limit_returns_429_and_recovers() {
+    use axum::{extract::State, routing::get, Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio::sync::{Barrier, Notify};
+
+    #[derive(Clone)]
+    struct SlowState {
+        barrier: Arc<Barrier>,
+        release: Arc<Notify>,
+        gate_open: Arc<std::sync::atomic::AtomicBool>,
+        hits: Arc<AtomicUsize>,
+    }
+
+    async fn slow_health(State(s): State<SlowState>) -> (Code, Json<Value>) {
+        s.hits.fetch_add(1, Ordering::SeqCst);
+        if !s.gate_open.load(Ordering::SeqCst) {
+            s.barrier.wait().await;
+            s.release.notified().await;
+        }
+        (
+            Code::OK,
+            Json(json!({ "ok": true, "member_id": "alice", "roles": ["draft_verifier"] })),
+        )
+    }
+
+    let barrier = Arc::new(Barrier::new(MAX_CONCURRENT_HOST_HEALTH_CHECKS + 1));
+    let release = Arc::new(Notify::new());
+    let gate_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/api/health", get(slow_health))
+        .with_state(SlowState {
+            barrier: barrier.clone(),
+            release: release.clone(),
+            gate_open: gate_open.clone(),
+            hits: hits.clone(),
+        });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let auth = Arc::new(Authenticator::new(
+        [0u8; 32],
+        None,
+        Some(PatHostAuth::new(format!("http://{addr}")).unwrap()),
+    ));
+
+    // Pre-populate one cached PAT before saturating health slots.
+    gate_open.store(true, Ordering::SeqCst);
+    let cached_headers = bearer_headers("pmt_cached_worker");
+    assert!(auth
+        .authenticate_worker(&cached_headers, false)
+        .await
+        .is_ok());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Block all MAX_CONCURRENT_HOST_HEALTH_CHECKS slots on slow /api/health calls.
+    gate_open.store(false, Ordering::SeqCst);
+    let mut in_flight = Vec::new();
+    for i in 0..MAX_CONCURRENT_HOST_HEALTH_CHECKS {
+        let auth = auth.clone();
+        in_flight.push(tokio::spawn(async move {
+            let h = bearer_headers(&format!("pmt_slot_worker_{i}"));
+            auth.authenticate_worker(&h, false).await
+        }));
+    }
+    // Wait until all 16 requests have entered the slow handler (holding all permits).
+    barrier.wait().await;
+
+    // A cached PAT still succeeds immediately while all 16 Host health slots are busy.
+    assert!(auth
+        .authenticate_worker(&cached_headers, false)
+        .await
+        .is_ok());
+
+    // The 17th uncached PAT times out waiting for a permit and gets 429 TOO_MANY_REQUESTS.
+    let overflow_headers = bearer_headers("pmt_overflow_worker");
+    assert_eq!(
+        auth.authenticate_worker(&overflow_headers, false).await,
+        Err(Code::TOO_MANY_REQUESTS)
+    );
+
+    // Release all 16 blocked health checks and open the gate.
+    gate_open.store(true, Ordering::SeqCst);
+    release.notify_waiters();
+    for handle in in_flight {
+        assert!(handle.await.unwrap().is_ok());
+    }
+
+    // After slots are released, the previously rejected PAT authenticates cleanly.
+    let id = auth
+        .authenticate_worker(&overflow_headers, false)
+        .await
+        .unwrap();
+    assert_eq!(id.member_id.as_deref(), Some("alice"));
+}
