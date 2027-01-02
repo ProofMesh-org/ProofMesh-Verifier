@@ -1,6 +1,6 @@
 # 受信 Lean 验证服务
 
-`pm-verifier-server` 和 `pm-worker --service` 共用 v1 绑定协议。统一的 L1/草稿验证池由双监听 `pm-verifier-server`（内部回环 + Worker 监听端口）承载；专用重档位（`AXIOMS`/`L2`/`BUILD_*`/`CERTIFICATE`）与独立的 725 Runner 仍各跑独立单监听实例并遵守原有权限边界。组织者无需让普通成员重装客户端来增加这些槽位。
+`pm-verifier-server` 和 `pm-worker --service` 共用 v1 绑定协议。统一的 L1/草稿验证池由双监听 `pm-verifier-server`（内部回环 + Worker 监听端口）承载；专用重档位（`AXIOMS`/`L2`/`BUILD_*`/`CERTIFICATE`）与独立的 LAMPAS Runner 仍各跑独立单监听实例并遵守原有权限边界。组织者无需让普通成员重装客户端来增加这些槽位。
 
 | 档位 | capability | 必备条件与通过含义 |
 | --- | --- | --- |

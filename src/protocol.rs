@@ -56,7 +56,7 @@ pub const LEASE_ID_PREFIX: &str = "lease-";
 pub const LEASE_ID_LEN: usize = 22;
 
 /// Canonical capability matrix aligned with `ProofMesh-Bench-Lean4` and
-/// `ProofMesh-Bench-725`.
+/// `ProofMesh-Bench-LAMPAS`.
 pub const PARITY_CAPABILITIES: [&str; 8] = [
     "lean4:l1",
     "lean4:l1-glue",

@@ -1,10 +1,10 @@
 # 验证器能力对齐与迁移记录（#1 / #3）
 
-本仓提供独立验证服务的协议校验、执行租约队列与回执状态机（`src/protocol.rs`、`src/queue.rs`），**默认离线模式不执行 Lean / 725 核验，也不签发任何通过判定**。进程内显式 `--trusted-executor <worker_id>` 仅在当次进程生效，绝不持久化到 `queue.json`。
+本仓提供独立验证服务的协议校验、执行租约队列与回执状态机（`src/protocol.rs`、`src/queue.rs`），**默认离线模式不执行 Lean / LAMPAS 核验，也不签发任何通过判定**。进程内显式 `--trusted-executor <worker_id>` 仅在当次进程生效，绝不持久化到 `queue.json`。
 
 受信服务的执行要求、五个专用档位、灰度检查与回滚见 [受信 Lean 验证服务](TRUSTED_LEAN_LANES.md)。下表中的离线行为仅描述协议工具。
 
-## 能力对齐矩阵（Lean4 + 725）
+## 能力对齐矩阵（Lean4 + LAMPAS）
 
 | 阶段 | capability | 对应研究台 / 权威实现 | 本仓离线行为 | 迁移与回滚 |
 | --- | --- | --- | --- | --- |
@@ -14,7 +14,7 @@
 | 模块构建 | `lean4:module-build` | `build_bound_module`，按签名环境区分两个档位 | 同上 | 同上 |
 | L2 完整复验 | `lean4:l2` | `preflight` 与本地 toolkit | 同上 | 同上 |
 | 证书 / 通过回执 | `lean4:certificate` | `certificate::export` 与本地 checklemma | 离线永久拒绝 `passed`；仅进程内受信任执行端可写入 | 撤销受控执行端参数即回退离线 |
-| 725 留出复核 | `lab725:holdout-check` | `ProofMesh-Bench-725`（`bench.json`） | 同上，独立绑定 `content_sha256` 且不自动晋升 | 同上 |
+| LAMPAS 留出复核 | `lab725:holdout-check` | `ProofMesh-Bench-LAMPAS`（`bench.json`） | 同上，独立绑定 `content_sha256` 且不自动晋升 | 同上 |
 
 ## 回执分类与重试契约
 
